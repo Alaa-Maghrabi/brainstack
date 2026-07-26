@@ -1,0 +1,10 @@
+# brainstack base image — extras on top of the pytorch/pytorch cu128 image.
+#
+# torch / torchvision are NOT listed: they come from the base image and are
+# already the cu128 (sm_120) builds. Re-installing them from PyPI would silently
+# pull a non-Blackwell wheel. See ENVIRONMENT.md.
+#
+# flash-attn is deliberately NOT in the shared base — see base/README.md for the
+# pinned prebuilt-wheel recipe and the libnvptxcompiler JIT gap it works around.
+
+pyrealsense2==2.58.3.10794

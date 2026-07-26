@@ -14,9 +14,16 @@ NAS_CHECKPOINTS?= /mnt/nas/checkpoints/brainstack
 
 GITEA_REMOTE   ?= https://github.com/Alaa-Maghrabi/brainstack.git
 
+# Shared Blackwell base image — every later phase stack builds FROM this.
+REGISTRY       ?= registry.example.internal
+IMAGE_NAME     ?= mag/brainstack-base
+BASE_TAG       ?= cu128-torch2.8.0
+BASE_IMAGE     ?= brainstack-base:latest
+REMOTE_IMAGE   ?= $(REGISTRY)/$(IMAGE_NAME)
+
 STACKS := phase0-lerobot worldmodels isaac groot tracking
 
-.PHONY: help verify smoke models.pull nas.dirs gitea.push
+.PHONY: help verify smoke models.pull nas.dirs gitea.push base.build base.push base.shell
 
 help: ## List available targets
 	@echo "brainstack — targets:"
@@ -24,8 +31,40 @@ help: ## List available targets
 		| sort \
 		| awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
-verify: ## Check the environment: repo layout, NFS mounts, GPU / Blackwell constraints
-	@scripts/verify.sh
+verify: ## Check the environment: repo layout, NFS, Blackwell GPU stack, base image
+	@BRAINSTACK_BASE_IMAGE=$(BASE_IMAGE) scripts/verify.sh
+
+base.build: ## Build the shared Blackwell base image (linux/amd64)
+	docker build --platform linux/amd64 \
+		-t $(BASE_IMAGE) \
+		-t $(REMOTE_IMAGE):$(BASE_TAG) \
+		-t $(REMOTE_IMAGE):latest \
+		base/
+
+base.push: base.build ## Push the base image to the Gitea registry on the NAS
+	@# Gitea serves the registry over plain HTTP, which dockerd refuses unless the
+	@# host opts in. That is a root-level host change, so it is a human's call.
+	@if ! docker info 2>/dev/null | grep -q '$(REGISTRY)'; then \
+		echo "ERROR: $(REGISTRY) is not in dockerd's insecure-registries."; \
+		echo "Gitea serves its container registry over plain HTTP, so dockerd will"; \
+		echo "refuse with 'server gave HTTP response to HTTPS client'."; \
+		echo; \
+		echo "A human with root needs to do this once on gpu-worker:"; \
+		echo "  1. add to /etc/docker/daemon.json (keep the existing runtimes key):"; \
+		echo '       "insecure-registries": ["$(REGISTRY)"]'; \
+		echo "  2. sudo systemctl restart docker   # bounces running containers"; \
+		echo "  3. docker login $(REGISTRY)        # user mag, token from"; \
+		echo "                                     # ~/.config/robolab/git-credentials"; \
+		echo; \
+		echo "Then re-run 'make base.push'. See ENVIRONMENT.md."; \
+		exit 1; \
+	fi
+	docker push $(REMOTE_IMAGE):$(BASE_TAG)
+	docker push $(REMOTE_IMAGE):latest
+
+base.shell: ## Interactive shell in the base image with the GPU attached
+	docker run --rm -it --platform linux/amd64 --gpus all \
+		-v $(PWD):/workspace $(BASE_IMAGE) bash
 
 smoke: ## End-to-end smoke test across the stacks (stub until phase 1)
 	@echo "make smoke: not implemented yet."
