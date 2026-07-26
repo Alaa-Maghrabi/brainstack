@@ -1,0 +1,40 @@
+# brainstack — isaac (phases 3–4)
+#
+# Isaac Sim / Isaac Lab scenes, domain randomisation and sim data harvesting.
+# PLACEHOLDER: the image and command are filled in by the phase-3 objective.
+# Runs on gpu-worker only.
+#
+# Isaac Sim must be 5.1 or newer — 4.5 cannot drive 50-series hardware at all.
+#
+# Port 8603 — sim bridge / HTTP control. Bound to 127.0.0.1 and published to the
+# tailnet with `tailscale serve`. Never expose to the internet, never use Funnel.
+
+name: brainstack-isaac
+
+services:
+  isaac-sim:
+    image: nvidia/cuda:12.8.0-runtime-ubuntu24.04 # placeholder — phase 3 swaps in isaac-sim:5.1+
+    platform: linux/amd64
+    container_name: brainstack-isaac-sim
+    command: ["sleep", "infinity"]
+    ports:
+      - "127.0.0.1:8603:8603"
+    volumes:
+      - /mnt/nas/datasets/brainstack:/data
+      - /mnt/nas/checkpoints/brainstack:/checkpoints
+    env_file:
+      # created from ../.env.example; optional so the stack still parses before setup
+      - path: ../.env
+        required: false
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - ACCEPT_EULA=Y
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    shm_size: "16gb"
+    restart: unless-stopped

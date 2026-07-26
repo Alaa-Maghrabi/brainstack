@@ -1,0 +1,29 @@
+# brainstack — tracking (all phases)
+#
+# Experiment and milestone tracking for this project. PLACEHOLDER: the tracking
+# backend is chosen and configured by a later objective.
+#
+# CPU-only, so this could move to the NAS later. It is pinned to gpu-worker for now
+# to keep it clear of the sibling "Experiment + milestone tracking service" objective,
+# which claims its own ports on the NAS.
+#
+# Port 8600 — tracking UI. Bound to 127.0.0.1 and published to the tailnet with
+# `tailscale serve`. Never expose to the internet, never use Funnel.
+
+name: brainstack-tracking
+
+services:
+  tracking:
+    image: python:3.12-slim # placeholder — a later objective picks the real backend
+    platform: linux/amd64
+    container_name: brainstack-tracking
+    command: ["sleep", "infinity"]
+    ports:
+      - "127.0.0.1:8600:8600"
+    volumes:
+      - /mnt/nas/projects/code/brainstack/tracking-data:/data
+    env_file:
+      # created from ../.env.example; optional so the stack still parses before setup
+      - path: ../.env
+        required: false
+    restart: unless-stopped

@@ -1,0 +1,37 @@
+# brainstack — groot (phases 4–5)
+#
+# The System 1 VLA: a GR00T-class policy fine-tuned on real + synthetic data and
+# served for the System 2 reasoner to drive. PLACEHOLDER: the image and command are
+# filled in by the phase-4 objective. Runs on gpu-worker only.
+#
+# Port 8604 — policy server. Bound to 127.0.0.1 and published to the tailnet with
+# `tailscale serve`. Never expose to the internet, never use Funnel.
+
+name: brainstack-groot
+
+services:
+  policy-server:
+    image: nvidia/cuda:12.8.0-runtime-ubuntu24.04 # placeholder — phase 4 replaces this
+    platform: linux/amd64
+    container_name: brainstack-groot
+    command: ["sleep", "infinity"]
+    ports:
+      - "127.0.0.1:8604:8604"
+    volumes:
+      - /mnt/nas/datasets/brainstack:/data
+      - /mnt/nas/checkpoints/brainstack:/checkpoints
+    env_file:
+      # created from ../.env.example; optional so the stack still parses before setup
+      - path: ../.env
+        required: false
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    shm_size: "16gb"
+    restart: unless-stopped
