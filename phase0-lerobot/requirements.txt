@@ -1,0 +1,17 @@
+# phase0-lerobot — LeRobot + SmolVLA + LIBERO.
+#
+# WHY 0.4.4 AND NOT LATEST (0.6.0):
+#   0.4.4 is the last release that supports Python 3.10/3.11. The Blackwell base
+#   image (pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel) is CPython 3.11.13, and
+#   lerobot >=0.5.0 requires >=3.12.
+#   It is also the earliest release whose torch constraint (<2.11.0,>=2.2.1)
+#   accepts the base's torch 2.8.0 — 0.4.1-0.4.3 cap at torch<2.8.0 and would
+#   drag torch backwards off the sm_120 build.
+#   0.4.4 is therefore the only version that gets smolvla + libero extras onto
+#   this base without touching torch. Recorded so the next person does not
+#   "helpfully" bump it: moving to 0.5+ means moving the base to Python 3.12.
+#
+# LeRobot module paths move between releases (lerobot.common.policies.* ->
+# lerobot.policies.*). smoke_smolvla.py resolves the import at run time and
+# prints which path it used, so a version bump reports instead of crashing.
+lerobot[smolvla,libero]==0.4.4

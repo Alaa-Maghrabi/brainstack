@@ -1,0 +1,14 @@
+# Hard floor under the Blackwell pins.
+#
+# The base image's torch/torchvision are the cu128 builds that carry sm_120
+# kernels. If pip ever decides to move them, it will fetch the default-index
+# wheels, which do NOT have sm_120 — they import cleanly and then die at the
+# first kernel launch on the RTX 5090.
+#
+# PEP 440: `==2.8.0` matches the local version `2.8.0+cu128`, so this pins the
+# release without forcing a reinstall of the CUDA-specific build.
+#
+# The Dockerfile additionally asserts the exact build after install, so a swap
+# is a build failure rather than a runtime surprise three phases later.
+torch==2.8.0
+torchvision==0.23.0

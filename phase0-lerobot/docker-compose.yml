@@ -1,30 +1,60 @@
 # brainstack — phase0-lerobot (phases 0–1)
 #
-# LeRobot teleop and real-demonstration dataset capture. PLACEHOLDER: the image and
-# command are filled in by the phase-1 objective. Runs on gpu-worker only.
+# LeRobot + SmolVLA + LIBERO on the Blackwell base. Phase 0 is setup and smoke
+# only: the default command runs one forward pass and exits. Teleop capture and
+# fine-tuning are phase 1 — see README.md for the commands, which are documented
+# and deliberately NOT wired to run automatically.
 #
 # Port 8602 — dataset viewer. Bound to 127.0.0.1 and published to the tailnet with
 # `tailscale serve`. Never expose to the internet, never use Funnel.
+#
+# Runs on gpu-worker only.
 
 name: brainstack-phase0-lerobot
 
+x-nfs-volumes: &nfs-volumes
+  # Everything durable lives on the NAS. Nothing in this stack writes to local
+  # disk — see ENVIRONMENT.md for the verified mounts (nas.local).
+  - /mnt/nas/datasets/brainstack:/data
+  - /mnt/nas/checkpoints/brainstack:/checkpoints
+  - /mnt/nas/checkpoints/brainstack/models:/models:ro
+
+x-nfs-env: &nfs-env
+  # LeRobot reads these; they must resolve inside the container to the NFS binds
+  # above, never to a container-local path.
+  #
+  # HF_LEROBOT_HOME only — do NOT add LEROBOT_HOME. LeRobot 0.4.4 raises
+  # ValueError on the deprecated name rather than warning, so setting it breaks
+  # every `import lerobot`.
+  HF_LEROBOT_HOME: /data/lerobot
+  HF_HOME: /checkpoints/hf
+  SMOLVLA_CHECKPOINT: /models/smolvla-450m
+  LIBERO_DATASET: /models/libero
+  OUTPUT_DIR: /checkpoints/phase0-lerobot
+  MUJOCO_GL: egl
+  HF_HUB_DISABLE_TELEMETRY: "1"
+
 services:
-  lerobot:
-    image: nvidia/cuda:12.8.0-runtime-ubuntu24.04 # placeholder — phase 1 replaces this
+  # Default service: the phase-0 smoke test. Runs once and exits non-zero on
+  # failure, so `docker compose up` is a pass/fail gate rather than a daemon.
+  smoke:
+    image: ${LEROBOT_IMAGE:-brainstack-lerobot:latest}
     platform: linux/amd64
-    container_name: brainstack-lerobot
-    command: ["sleep", "infinity"]
-    ports:
-      - "127.0.0.1:8602:8602"
-    volumes:
-      - /mnt/nas/datasets/brainstack:/data
-      - /mnt/nas/checkpoints/brainstack:/checkpoints
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-brainstack-base:latest}
+    container_name: brainstack-lerobot-smoke
+    command: ["python", "/opt/brainstack/smoke_smolvla.py"]
+    volumes: *nfs-volumes
     env_file:
       # created from ../.env.example; optional so the stack still parses before setup
       - path: ../.env
         required: false
     environment:
-      - NVIDIA_VISIBLE_DEVICES=all
+      <<: *nfs-env
+      NVIDIA_VISIBLE_DEVICES: all
+    restart: "no"
     deploy:
       resources:
         reservations:
@@ -32,4 +62,29 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
+
+  # Long-lived shell for phase-1 teleop / capture / fine-tuning. Started only on
+  # demand: `docker compose --profile phase1 up -d lerobot`.
+  lerobot:
+    image: ${LEROBOT_IMAGE:-brainstack-lerobot:latest}
+    platform: linux/amd64
+    profiles: ["phase1"]
+    container_name: brainstack-lerobot
+    command: ["sleep", "infinity"]
+    ports:
+      - "127.0.0.1:8602:8602"
+    volumes: *nfs-volumes
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      <<: *nfs-env
+      NVIDIA_VISIBLE_DEVICES: all
     restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

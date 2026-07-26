@@ -23,8 +23,11 @@ REMOTE_IMAGE   ?= $(REGISTRY)/$(IMAGE_NAME)
 
 STACKS := phase0-lerobot worldmodels isaac groot tracking
 
+LEROBOT_IMAGE  ?= brainstack-lerobot:latest
+
 .PHONY: help verify smoke nas.dirs gitea.push base.build base.push base.shell \
-        models.pull models.list models.status models.check
+        models.pull models.list models.status models.check \
+        lerobot.build lerobot.smoke lerobot.shell
 
 help: ## List available targets
 	@echo "brainstack — targets:"
@@ -83,6 +86,25 @@ models.status: ## Show which manifest entries are already on the NFS store
 
 models.check: ## Dry run: confirm access to every entry (incl. NGC) without downloading
 	@scripts/models_pull.sh --all --dry-run
+
+lerobot.build: ## Build the phase0-lerobot image (LeRobot + SmolVLA + LIBERO)
+	docker build --platform linux/amd64 \
+		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
+		-t $(LEROBOT_IMAGE) \
+		-t $(REGISTRY)/mag/brainstack-lerobot:latest \
+		phase0-lerobot/
+
+lerobot.smoke: ## SmolVLA smoke test: one action-chunk inference, no training
+	@scripts/lerobot_smoke.sh $(ARGS)
+
+lerobot.shell: ## Interactive shell in the phase0-lerobot image, NFS mounted
+	docker run --rm -it --platform linux/amd64 --gpus all \
+		-v /mnt/nas/datasets/brainstack:/data \
+		-v /mnt/nas/checkpoints/brainstack:/checkpoints \
+		-v /mnt/nas/checkpoints/brainstack/models:/models:ro \
+		-e HF_LEROBOT_HOME=/data/lerobot -e HF_HOME=/checkpoints/hf \
+		-e OUTPUT_DIR=/checkpoints/phase0-lerobot -e MUJOCO_GL=egl \
+		$(LEROBOT_IMAGE) bash
 
 nas.dirs: ## Create this project's subpaths on the NFS mounts
 	@set -e; for d in "$(NAS_PROJECTS)" "$(NAS_DATASETS)" "$(NAS_CHECKPOINTS)"; do \
