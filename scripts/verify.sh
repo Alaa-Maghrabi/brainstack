@@ -38,7 +38,8 @@ echo "brainstack verify"
 # --------------------------------------------------------------------------- #
 head_ "repo layout"
 # --------------------------------------------------------------------------- #
-for f in AGENTS.md README.md ENVIRONMENT.md Makefile base/Dockerfile base/gpu_verify.py; do
+for f in AGENTS.md README.md ENVIRONMENT.md Makefile base/Dockerfile base/gpu_verify.py \
+         models/manifest.yaml scripts/models_pull.py; do
     [[ -f "$f" ]] && ok "$f" || fail "$f missing"
 done
 for d in "${STACKS[@]}"; do
@@ -67,6 +68,22 @@ else
     ok ".env not tracked"
 fi
 [[ -f .env.example ]] && ok ".env.example present" || warn ".env.example missing"
+
+# Scan what git actually tracks for real credential shapes. The .gitignore is the
+# first line of defence; this is the one that catches a token pasted into a doc.
+#   hf_<37+>       Hugging Face user token
+#   nvapi-<many>   NGC API key
+#   ghp_/github_pat_  GitHub
+if git -C . rev-parse --git-dir >/dev/null 2>&1; then
+    leak_re='(hf_[A-Za-z0-9]{34,}|nvapi-[A-Za-z0-9_-]{30,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})'
+    # -I skips binaries; the pathspec drops this script, which contains the patterns.
+    if leaks="$(git -C . grep -InE "$leak_re" -- . ':!scripts/verify.sh' 2>/dev/null)"; then
+        fail "a credential appears in tracked files:"
+        sed 's/^/        /' <<<"$leaks" | head -5
+    else
+        ok "no HF / NGC / GitHub tokens in tracked files"
+    fi
+fi
 
 # --------------------------------------------------------------------------- #
 head_ "storage — NFS from $NFS_SERVER_EXPECT"
