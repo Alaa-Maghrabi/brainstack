@@ -1,0 +1,38 @@
+# secrets — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*token*
+*credentials*
+
+# large artifacts live on NFS, never in git
+datasets/
+checkpoints/
+outputs/
+runs/
+wandb/
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+*.mp4
+*.hdf5
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# editors / os
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Published copy: documentation other than the landing README is not included.
+*.md
+!.github/README.md
