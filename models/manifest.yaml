@@ -54,6 +54,26 @@ entries:
       originals are physical-intelligence/libero (32.5 GiB, CC-BY-4.0) and
       openvla/modified_libero_rlds (3.8 GiB, MIT) if raw RLDS is ever needed.
 
+  - name: libero-assets
+    repo: lerobot/libero-assets
+    repo_type: dataset
+    revision: 0b3ea86be5fe169d0fd036ae63d1070ec09e90f6
+    gated: false
+    default: true
+    phase: "1 — LIBERO simulation assets"
+    approx_size_gib: 0.39
+    license:
+      id: not-declared
+      note: >-
+        No licence on the dataset card. These are the LIBERO benchmark's object
+        and scene meshes, mirrored by the LeRobot org; upstream LIBERO is MIT.
+      url: https://huggingface.co/datasets/lerobot/libero-assets
+    note: >-
+      The meshes/scenes LIBERO's MuJoCo envs need. Without them `libero` silently
+      downloads to ~/.cache/libero on first use — inside a container that is a
+      throwaway layer, so it re-downloads every run. phase0-lerobot points
+      LIBERO's `assets` key at this NFS copy instead.
+
   - name: openvla-7b
     repo: openvla/openvla-7b
     repo_type: model
