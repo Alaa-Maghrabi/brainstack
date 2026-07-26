@@ -23,7 +23,8 @@ REMOTE_IMAGE   ?= $(REGISTRY)/$(IMAGE_NAME)
 
 STACKS := phase0-lerobot worldmodels isaac groot tracking
 
-.PHONY: help verify smoke models.pull nas.dirs gitea.push base.build base.push base.shell
+.PHONY: help verify smoke nas.dirs gitea.push base.build base.push base.shell \
+        models.pull models.list models.status models.check
 
 help: ## List available targets
 	@echo "brainstack — targets:"
@@ -71,10 +72,17 @@ smoke: ## End-to-end smoke test across the stacks (stub until phase 1)
 	@echo "  Phase 1 wires this to a LeRobot capture -> dataset -> replay round trip."
 	@echo "  See README.md for the phase roadmap."
 
-models.pull: ## Fetch model weights onto NFS (stub until phase 2)
-	@echo "make models.pull: not implemented yet."
-	@echo "  Phase 2 pulls world-model and GR00T weights into $(NAS_CHECKPOINTS)."
-	@echo "  Weights never land in git — they go to NFS."
+models.pull: ## Fetch manifest weights onto NFS. Usage: models.pull [NAME=x|ARGS=...]
+	@scripts/models_pull.sh $(NAME) $(ARGS)
+
+models.list: ## Show the model manifest — versions, licences, gating
+	@scripts/models_pull.sh --list
+
+models.status: ## Show which manifest entries are already on the NFS store
+	@scripts/models_pull.sh --status
+
+models.check: ## Dry run: confirm access to every entry (incl. NGC) without downloading
+	@scripts/models_pull.sh --all --dry-run
 
 nas.dirs: ## Create this project's subpaths on the NFS mounts
 	@set -e; for d in "$(NAS_PROJECTS)" "$(NAS_DATASETS)" "$(NAS_CHECKPOINTS)"; do \

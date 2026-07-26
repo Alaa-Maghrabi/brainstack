@@ -1,0 +1,167 @@
+# brainstack — model / dataset supply chain manifest
+#
+# One entry per artefact any phase needs. `scripts/models_pull.py` reads this and
+# nothing else: to add a model, add it here, don't edit the script.
+#
+# Every field below was read off the live Hugging Face API on 2026-07-27 — repo
+# ids, commit shas, gating state, licences and sizes are observed, not assumed.
+# Re-check with `make models.status`.
+#
+# Weights NEVER land in git. `root` is on NFS (see ENVIRONMENT.md).
+
+version: 1
+
+# Destination root. Overridable with MODELS_ROOT, but the default must stay on the
+# NAS — the desktop's local disk is not where 60+ GiB of checkpoints belong.
+root: /mnt/nas/checkpoints/brainstack/models
+
+# Where to go when a gated repo says no.
+access:
+  huggingface_token_url: https://huggingface.co/settings/tokens
+  ngc_api_key_url: https://org.ngc.nvidia.com/setup/api-key
+
+entries:
+  # ---------------------------------------------------------------- phase 1 --
+  - name: smolvla-450m
+    repo: lerobot/smolvla_base
+    repo_type: model
+    revision: c83c3163b8ca9b7e67c509fffd9121e66cb96205
+    gated: false
+    default: true          # pulled by a bare `make models.pull`
+    phase: "1 — System 1 VLA baseline"
+    approx_size_gib: 0.85
+    license:
+      id: not-declared
+      note: >-
+        The model card declares no licence. SmolVLA ships as part of the LeRobot
+        project, which is Apache-2.0; treat that as the intent but confirm before
+        any redistribution.
+      url: https://huggingface.co/lerobot/smolvla_base
+
+  - name: libero
+    repo: lerobot/libero
+    repo_type: dataset
+    revision: a1aaacb7f6cd6ee5fb43120f673cebb0cfea7dd4
+    gated: false
+    default: true
+    phase: "1 — imitation benchmark"
+    approx_size_gib: 1.80
+    license:
+      id: apache-2.0
+      url: https://huggingface.co/datasets/lerobot/libero
+    note: >-
+      The LeRobot-native conversion, which is what this stack consumes. The
+      originals are physical-intelligence/libero (32.5 GiB, CC-BY-4.0) and
+      openvla/modified_libero_rlds (3.8 GiB, MIT) if raw RLDS is ever needed.
+
+  - name: openvla-7b
+    repo: openvla/openvla-7b
+    repo_type: model
+    revision: 47a0ec7fc4ec123775a391911046cf33cf9ed83f
+    gated: false
+    default: false         # 14 GiB — opt in explicitly
+    phase: "1 — VLA comparison baseline"
+    approx_size_gib: 14.05
+    license:
+      id: mit
+      url: https://huggingface.co/openvla/openvla-7b
+
+  # ---------------------------------------------------------------- phase 2 --
+  - name: vjepa2
+    repo: facebook/vjepa2-vitl-fpc64-256
+    repo_type: model
+    revision: b3c1679b7c34d3255ef3547f27c7b226aefab26f
+    gated: false
+    default: false         # 6 GiB
+    phase: "2 — world-model video encoder"
+    approx_size_gib: 5.99
+    license:
+      id: mit
+      url: https://huggingface.co/facebook/vjepa2-vitl-fpc64-256
+    note: >-
+      ViT-L/256 is the 32 GiB-friendly pick; vitg-fpc64-384 (Apache-2.0) is the
+      larger sibling if headroom allows.
+
+  - name: cosmos-predict2-2b
+    repo: nvidia/Cosmos-Predict2-2B-Video2World
+    repo_type: model
+    revision: f50c09f5d8ab133a90cac3f4886a6471e9ba3f18
+    gated: true
+    default: false
+    tbd: true              # provisional — the world-model objective confirms it
+    phase: "2 — world model (video2world)"
+    approx_size_gib: 35.52
+    request_url: https://huggingface.co/nvidia/Cosmos-Predict2-2B-Video2World
+    license:
+      id: other
+      name: NVIDIA Open Model License Agreement
+      url: https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/
+    # The repo carries six interchangeable checkpoint variants (480p/720p x
+    # 10/16fps x natten) totalling 35.5 GiB. Only the diffusers-layout components
+    # are needed, which cuts it to ~14 GiB. PROVISIONAL — confirm against the
+    # inference stack the world-model objective settles on.
+    allow_patterns:
+      - "*.json"
+      - "*.md"
+      - "transformer/*"
+      - "vae/*"
+      - "text_encoder/*"
+      - "tokenizer/*"
+      - "scheduler/*"
+    note: >-
+      2B chosen over 14B for the 32 GiB RTX 5090. The exact variant is the
+      world-model objective's call — this entry is a placeholder it should update
+      (and clear `tbd`) once decided.
+
+  # ---------------------------------------------------------------- phase 4 --
+  - name: groot-n1.7-3b
+    repo: nvidia/GR00T-N1.7-3B
+    repo_type: model
+    revision: 2fc962b973bccdd5d8ce4f67cc63b264d6886495
+    gated: false           # VERIFIED ungated 2026-07-27 — see note
+    default: false         # 6.5 GiB
+    phase: "4 — System 1 VLA"
+    approx_size_gib: 6.45
+    request_url: https://huggingface.co/nvidia/GR00T-N1.7-3B
+    license:
+      id: other
+      name: NVIDIA Open Model License Agreement
+      url: https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/
+    note: >-
+      The project brief expected this to be gated. It is NOT, as of 2026-07-27:
+      the API reports gated=false and an unauthenticated HEAD of config.json
+      returns 200. Its Cosmos-Reason2-2B VLM backbone IS gated, which is probably
+      where the expectation came from. If NVIDIA re-gates it the puller will say
+      so and print the request_url above — no manifest change needed.
+
+  - name: cosmos-reason2-2b
+    repo: nvidia/Cosmos-Reason2-2B
+    repo_type: model
+    revision: 9ce19a195e423419c349abfc86fd07178b230561
+    gated: true            # VERIFIED gated 2026-07-27 (401 GatedRepo)
+    default: false
+    phase: "4 — GR00T VLM backbone"
+    approx_size_gib: 4.55
+    request_url: https://huggingface.co/nvidia/Cosmos-Reason2-2B
+    license:
+      id: other
+      name: NVIDIA Open Model License Agreement
+      url: https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/
+    note: >-
+      Gating is "auto": approval is granted immediately on accepting the licence
+      while signed in, but an unauthenticated or unaccepted token gets 401
+      GatedRepo. This is the entry to use when demonstrating access detection.
+
+# NGC / nvcr.io artefacts. Not Hugging Face — these need an NGC API key, and the
+# puller only checks reachability and authorisation. Pulling a 20 GiB Isaac image
+# is `docker pull`'s job, not this script's.
+ngc:
+  registry: nvcr.io
+  images:
+    - name: isaac-sim
+      image: nvcr.io/nvidia/isaac-sim
+      tag: "5.1.0"
+      phase: "3 — sim"
+      note: >-
+        Isaac Sim >=5.1 is mandatory on Blackwell; 4.5 cannot drive 50-series.
+        See AGENTS.md.
