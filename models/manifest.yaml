@@ -102,36 +102,25 @@ entries:
       ViT-L/256 is the 32 GiB-friendly pick; vitg-fpc64-384 (Apache-2.0) is the
       larger sibling if headroom allows.
 
-  - name: cosmos-predict2-2b
-    repo: nvidia/Cosmos-Predict2-2B-Video2World
+  - name: cosmos3-edge
+    repo: nvidia/Cosmos3-Edge
     repo_type: model
-    revision: f50c09f5d8ab133a90cac3f4886a6471e9ba3f18
-    gated: true
-    default: false
-    tbd: true              # provisional — the world-model objective confirms it
-    phase: "2 — world model (video2world)"
-    approx_size_gib: 35.52
-    request_url: https://huggingface.co/nvidia/Cosmos-Predict2-2B-Video2World
+    revision: f54bf134c1cc77a2decd8f7c1bf1dcf6332b90ac
+    gated: false           # VERIFIED ungated 2026-07-27
+    default: false         # 8.55 GiB
+    phase: "2 — world model (image2video)"
+    approx_size_gib: 8.55
     license:
       id: other
       name: NVIDIA Open Model License Agreement
       url: https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/
-    # The repo carries six interchangeable checkpoint variants (480p/720p x
-    # 10/16fps x natten) totalling 35.5 GiB. Only the diffusers-layout components
-    # are needed, which cuts it to ~14 GiB. PROVISIONAL — confirm against the
-    # inference stack the world-model objective settles on.
-    allow_patterns:
-      - "*.json"
-      - "*.md"
-      - "transformer/*"
-      - "vae/*"
-      - "text_encoder/*"
-      - "tokenizer/*"
-      - "scheduler/*"
     note: >-
-      2B chosen over 14B for the 32 GiB RTX 5090. The exact variant is the
-      world-model objective's call — this entry is a placeholder it should update
-      (and clear `tbd`) once decided.
+      THE Cosmos variant for this box. Cosmos 3 (released 2026-05/07) supersedes
+      Predict2/2.5; Edge is the only member whose BF16 weights leave room to run
+      on 32 GiB. Weights: transformer 6.28 + vae 1.31 + vision_encoder 0.91 GiB.
+      NVIDIA benchmarks it on Jetson T3000 (32 GB) and T2000 (16 GB), which is
+      independent confirmation. Needs diffusers from git main —
+      `Cosmos3OmniPipeline` is not in the 0.39.0 release. See worldmodels/README.md.
 
   # ---------------------------------------------------------------- phase 4 --
   - name: groot-n1.7-3b
