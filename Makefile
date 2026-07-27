@@ -27,6 +27,10 @@ LEROBOT_IMAGE  ?= brainstack-lerobot:latest
 WORLDMODELS_IMAGE ?= brainstack-worldmodels:latest
 OPENVLA_IMAGE  ?= brainstack-openvla:latest
 TRACKING_IMAGE ?= brainstack-tracking:latest
+# This project's OWN Isaac Sim 6.0.1.0 / Python 3.12 environment. It is the one
+# stack that does NOT build FROM $(BASE_IMAGE) — isaacsim 6.0 requires python
+# 3.12 and the base is 3.11. See isaac/README.md.
+ISAAC_IMAGE    ?= brainstack-isaac:latest
 # The NAS on the tailnet — reachable with gpu-worker powered off, which is the point.
 TRACKING_URI   ?= http://nas:8610
 
@@ -37,7 +41,8 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         models.pull models.list models.status models.check \
         lerobot.build lerobot.smoke lerobot.shell \
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell \
-        openvla.build openvla.smoke openvla.shell isaac.check \
+        openvla.build openvla.smoke openvla.shell \
+        isaac.check isaac.build isaac.check.own isaac.shell \
         tracking.build tracking.up tracking.down tracking.ping \
         tracking.milestones tracking.testrun
 
@@ -155,6 +160,20 @@ tracking.testrun: ## Log the phase-0 smokes' real metrics, proving the logging p
 isaac.check: ## Isaac readiness: versions, backend policy, optional headless scene
 	@# READ-ONLY. Inspects the RoboLab environment, never modifies it.
 	@ISAAC_PYTHON=$(ISAAC_PYTHON) python3 isaac/isaac_readiness.py $(ARGS)
+
+isaac.build: ## Build brainstack's OWN Isaac Sim 6.0.1 image (python 3.12, isolated)
+	@# ~10 GiB pull from nvcr.io on first build. Public image, no NGC key needed.
+	docker build --platform linux/amd64 \
+		-t $(ISAAC_IMAGE) \
+		-t $(REGISTRY)/mag/brainstack-isaac:latest \
+		isaac/
+
+isaac.check.own: ## Boot the headless scene INSIDE brainstack's own Isaac container (GPU)
+	@ISAAC_IMAGE=$(ISAAC_IMAGE) bash scripts/isaac_scene.sh $(ARGS)
+
+isaac.shell: ## Interactive shell in brainstack's Isaac image (GPU attached)
+	docker run --rm -it --platform linux/amd64 --gpus all \
+		--entrypoint bash $(ISAAC_IMAGE)
 
 wm.build: ## Build the worldmodels image (V-JEPA 2 + Cosmos 3)
 	docker build --platform linux/amd64 \

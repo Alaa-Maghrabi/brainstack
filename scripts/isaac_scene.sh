@@ -46,36 +46,44 @@ if ! docker run --rm --gpus all --entrypoint /bin/true "$IMAGE" >/dev/null 2>&1;
 fi
 echo "GPU: attaching (--gpus all)"
 
-# Named volumes, not host bind mounts: the image runs as uid 1234 (isaac-sim),
-# and a named volume inherits the image directory's ownership, where a fresh
-# host directory would be root-owned and Kit would fail to write its caches.
+# The container paths are NVIDIA's documented 6.0.1 cache set, verbatim. Named
+# volumes, not the host bind mounts the docs use: the image runs as uid 1234
+# (isaac-sim), a named volume inherits the image directory's ownership, and a
+# fresh host directory would be root-owned and unwritable by Kit.
 caches=(
-    brainstack-isaac-kit-cache:/isaac-sim/kit/cache
-    brainstack-isaac-ov-cache:/isaac-sim/.cache/ov
-    brainstack-isaac-gl-cache:/isaac-sim/.cache/nvidia/GLCache
+    brainstack-isaac-cache:/isaac-sim/.cache
     brainstack-isaac-compute-cache:/isaac-sim/.nv/ComputeCache
     brainstack-isaac-logs:/isaac-sim/.nvidia-omniverse/logs
+    brainstack-isaac-config:/isaac-sim/.nvidia-omniverse/config
+    brainstack-isaac-data:/isaac-sim/.local/share/ov/data
+    brainstack-isaac-pkg:/isaac-sim/.local/share/ov/pkg
+    brainstack-isaac-hub:/var/cache/hub
 )
-args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
+name="brainstack-isaac-scene"
+args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g --name "$name"
       -e "ISAAC_SCENE_GROUND=$GROUND"
       -e "ISAAC_SCENE_STEPS=$STEPS")
 for c in "${caches[@]}"; do args+=(-v "$c"); done
-[[ -t 1 ]] && args+=(-t)
 
 echo "scene: ground=$GROUND steps=$STEPS timeout=${TIMEOUT}s image=$IMAGE"
-out="$(timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" /opt/brainstack/trivial_scene.py 2>&1)"
-rc=$?
-echo "$out"
+# tee rather than capture: a cold Kit boot is minutes of shader compilation and
+# an operator staring at a silent terminal cannot tell it from a hang.
+log="$(mktemp -t isaac_scene.XXXXXX.log)"
+trap 'rm -f "$log"' EXIT
+timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" /opt/brainstack/trivial_scene.py 2>&1 | tee "$log"
+rc=${PIPESTATUS[0]}
 
 # Grep for the marker rather than trusting the exit code: Kit exits 0 after
 # complaining often enough that the code alone proves nothing.
-if [[ $rc -eq 0 && "$out" == *SCENE_OK* ]]; then
+if [[ $rc -eq 0 ]] && grep -q "SCENE_OK" "$log"; then
     echo
     echo "isaac scene: OK — Isaac Sim 6.0.1 booted headless, PhysX stepped, the cube fell"
     exit 0
 fi
 echo
 if [[ $rc -eq 124 ]]; then
+    # `timeout` kills the docker client; the container itself would survive it.
+    docker rm -f "$name" >/dev/null 2>&1
     echo "isaac scene: FAILED — timed out after ${TIMEOUT}s (first boot compiles shaders;" >&2
     echo "             re-run to reuse the cache volumes, or raise --timeout)" >&2
 else
