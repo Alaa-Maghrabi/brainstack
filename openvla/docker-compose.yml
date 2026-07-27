@@ -1,0 +1,78 @@
+# brainstack — openvla (phase 0–1)
+#
+# OpenVLA-7B inference, the Phase-0 comparison partner for SmolVLA. Setup and one
+# inference only — no fine-tune. The smoke runs once and exits, so
+# `docker compose run --rm smoke` is a pass/fail gate rather than a daemon.
+#
+# Its own stack because of a three-way transformers pin conflict (4.40.1 here vs
+# 4.57 in phase0-lerobot vs 5.x in worldmodels) — see README.md.
+#
+# No port is claimed: this stack serves nothing. If OpenVLA ever gets a policy
+# endpoint it takes 8605 (reserved in ENVIRONMENT.md), bound to 127.0.0.1 and
+# published to the tailnet with `tailscale serve`. Never the internet, never Funnel.
+#
+# Runs on gpu-worker only.
+
+name: brainstack-openvla
+
+services:
+  smoke:
+    image: ${OPENVLA_IMAGE:-brainstack-openvla:latest}
+    platform: linux/amd64
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-brainstack-base:latest}
+    container_name: brainstack-openvla-smoke
+    command: ["python", "/opt/brainstack/smoke_openvla.py"]
+    volumes:
+      - /mnt/nas/checkpoints/brainstack:/checkpoints
+      - /mnt/nas/checkpoints/brainstack/models:/models:ro
+    env_file:
+      # created from ../.env.example; optional so the stack still parses before setup
+      - path: ../.env
+        required: false
+    environment:
+      HF_HOME: /checkpoints/hf
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      OPENVLA_CHECKPOINT: /models/openvla-7b
+      OPENVLA_OUTPUT_DIR: /checkpoints/openvla
+      NVIDIA_VISIBLE_DEVICES: all
+    shm_size: "16gb"
+    restart: "no"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # Long-lived shell for the Phase-0 comparison work. Started on demand:
+  #   docker compose --profile phase0 up -d shell
+  shell:
+    image: ${OPENVLA_IMAGE:-brainstack-openvla:latest}
+    platform: linux/amd64
+    profiles: ["phase0"]
+    container_name: brainstack-openvla-shell
+    command: ["sleep", "infinity"]
+    volumes:
+      - /mnt/nas/checkpoints/brainstack:/checkpoints
+      - /mnt/nas/checkpoints/brainstack/models:/models:ro
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      HF_HOME: /checkpoints/hf
+      OPENVLA_CHECKPOINT: /models/openvla-7b
+      OPENVLA_OUTPUT_DIR: /checkpoints/openvla
+      NVIDIA_VISIBLE_DEVICES: all
+    shm_size: "16gb"
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

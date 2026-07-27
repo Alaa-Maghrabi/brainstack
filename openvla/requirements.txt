@@ -1,0 +1,34 @@
+# openvla — OpenVLA-7B inference for the Phase-0 comparison against SmolVLA.
+#
+# WHY ITS OWN IMAGE: three-way pin conflict across the stacks.
+#   phase0-lerobot  transformers 4.57   (forced by LeRobot 0.4.4)
+#   worldmodels     transformers 5.x    (forced by diffusers-main's hub>=1.23)
+#   openvla         transformers 4.40.1 (forced by the checkpoint's remote code)
+# None of the three can host another. Do not try to merge them.
+#
+# openvla-7b ships its own modelling code (auto_map -> modeling_prismatic) and
+# declares transformers_version 4.40.1. That code imports
+# `transformers.image_processing_utils.ImageProcessingMixin` and friends, which
+# moved/vanished in transformers 5.x — so 4.x is mandatory, and 4.40.1 is the
+# version the checkpoint was actually exported with.
+#
+# Verified working on the Blackwell base (torch 2.8.0+cu128, CPython 3.11):
+# config, processor and a 6-channel fused DINOv2+SigLIP pixel tensor all load.
+transformers==4.40.1
+# timm 0.9.16, NOT 1.x. modeling_prismatic.py hard-raises
+#   NotImplementedError: TIMM Version must be >= 0.9.10 and < 1.0.0 (breaking)
+# on construction. The *processor* loads fine under timm 1.x, so this only
+# surfaces when the model itself is built — which is why the Dockerfile asserts
+# the range rather than waiting for the smoke to hit it.
+timm==0.9.16
+
+# transformers 4.40 predates the hub 1.x and tokenizers 0.20 API breaks.
+tokenizers<0.20
+huggingface-hub<1.0
+accelerate>=0.30,<2.0
+
+# scipy is not needed for openvla-7b itself — it is the DCT backend for the FAST
+# action tokenizer, which README.md documents as a later-study option.
+scipy>=1.11,<2.0
+pillow>=10.0,<12.0
+numpy>=1.26,<2.0

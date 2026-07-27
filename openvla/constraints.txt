@@ -1,0 +1,11 @@
+# Hard floor under the Blackwell pins — same rationale as the other stacks.
+#
+# The base image's torch/torchvision are the cu128 builds carrying sm_120. If pip
+# moves them it fetches the default-index wheels, which have no sm_120: they
+# import cleanly and die at the first kernel launch on the RTX 5090.
+#
+# transformers 4.40.1 is old enough to have a loose torch requirement, so this
+# guard matters more here than elsewhere. The Dockerfile asserts the exact build
+# after install, so a swap is a build failure rather than a runtime surprise.
+torch==2.8.0
+torchvision==0.23.0
