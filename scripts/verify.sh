@@ -22,7 +22,7 @@ cd "$repo_root"
 BASE_IMAGE="${BRAINSTACK_BASE_IMAGE:-brainstack-base:latest}"
 EXPECT_CAMERAS="${BRAINSTACK_EXPECT_CAMERAS:-2}"
 NFS_SERVER_EXPECT="${BRAINSTACK_NFS_SERVER:-nas.local}"
-STACKS=(phase0-lerobot worldmodels isaac groot tracking)
+STACKS=(phase0-lerobot openvla worldmodels isaac groot tracking)
 NFS_MOUNTS=(/mnt/nas/projects /mnt/nas/datasets /mnt/nas/checkpoints)
 
 fails=0

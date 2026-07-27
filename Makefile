@@ -21,15 +21,20 @@ BASE_TAG       ?= cu128-torch2.8.0
 BASE_IMAGE     ?= brainstack-base:latest
 REMOTE_IMAGE   ?= $(REGISTRY)/$(IMAGE_NAME)
 
-STACKS := phase0-lerobot worldmodels isaac groot tracking
+STACKS := phase0-lerobot openvla worldmodels isaac groot tracking
 
 LEROBOT_IMAGE  ?= brainstack-lerobot:latest
 WORLDMODELS_IMAGE ?= brainstack-worldmodels:latest
+OPENVLA_IMAGE  ?= brainstack-openvla:latest
+
+# Inspected read-only by isaac.check; belongs to the RoboLab project, never modified.
+ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
 
 .PHONY: help verify smoke nas.dirs gitea.push base.build base.push base.shell \
         models.pull models.list models.status models.check \
         lerobot.build lerobot.smoke lerobot.shell \
-        wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell
+        wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell \
+        openvla.build openvla.smoke openvla.shell isaac.check
 
 help: ## List available targets
 	@echo "brainstack — targets:"
@@ -98,6 +103,26 @@ lerobot.build: ## Build the phase0-lerobot image (LeRobot + SmolVLA + LIBERO)
 
 lerobot.smoke: ## SmolVLA smoke test: one action-chunk inference, no training
 	@scripts/lerobot_smoke.sh $(ARGS)
+
+openvla.build: ## Build the OpenVLA image (transformers 4.40.1 — see openvla/README.md)
+	docker build --platform linux/amd64 \
+		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
+		-t $(OPENVLA_IMAGE) \
+		-t $(REGISTRY)/mag/brainstack-openvla:latest \
+		openvla/
+
+openvla.smoke: ## OpenVLA-7B: one image+instruction -> one 7-DoF action -> NFS
+	@scripts/openvla_smoke.sh $(ARGS)
+
+openvla.shell: ## Interactive shell in the OpenVLA image, NFS mounted
+	docker run --rm -it --platform linux/amd64 --gpus all \
+		-v /mnt/nas/checkpoints/brainstack:/checkpoints \
+		-v /mnt/nas/checkpoints/brainstack/models:/models:ro \
+		-e HF_HOME=/checkpoints/hf $(OPENVLA_IMAGE) bash
+
+isaac.check: ## Isaac readiness: versions, backend policy, optional headless scene
+	@# READ-ONLY. Inspects the RoboLab environment, never modifies it.
+	@ISAAC_PYTHON=$(ISAAC_PYTHON) python3 isaac/isaac_readiness.py $(ARGS)
 
 wm.build: ## Build the worldmodels image (V-JEPA 2 + Cosmos 3)
 	docker build --platform linux/amd64 \
