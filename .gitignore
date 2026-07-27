@@ -33,6 +33,10 @@ venv/
 .idea/
 .vscode/
 
+# RoboLab project memory — local, not versioned
+.robolab/MEMORY.md
+.robolab/journal.md
+
 # Published copy: documentation other than the landing README is not included.
 *.md
 !.github/README.md
