@@ -1,0 +1,14 @@
+# Hard floor under the Blackwell pins — same rationale as phase0-lerobot.
+#
+# The base image's torch/torchvision are the cu128 builds carrying sm_120. If pip
+# moves them it fetches the default-index wheels, which have no sm_120: they
+# import cleanly and die at the first kernel launch on the RTX 5090.
+#
+# PEP 440: `==2.8.0` matches the local version `2.8.0+cu128`, so this pins the
+# release without forcing a reinstall of the CUDA-specific build.
+#
+# diffusers-from-git is the real risk here: its setup.py has a loose torch
+# requirement and would happily upgrade. The Dockerfile asserts the exact build
+# afterwards so a swap is a build failure.
+torch==2.8.0
+torchvision==0.23.0

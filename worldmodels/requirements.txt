@@ -1,0 +1,34 @@
+# worldmodels — V-JEPA 2 (Meta) + Cosmos 3 (NVIDIA).
+#
+# One image for both: V-JEPA 2 and Cosmos 3 share torch and transformers 5.x and
+# do not conflict, so a second image would only duplicate a 10 GiB base. They are
+# separate from phase0-lerobot because that stack is pinned to transformers 4.57
+# by LeRobot 0.4.4, which cannot coexist with Cosmos (see below).
+#
+# transformers carries VJEPA2Model (encoder + JEPA predictor).
+#
+# WHY 5.x AND NOT 4.57 LIKE phase0-lerobot: diffusers git main requires
+# `huggingface-hub>=1.23,<2.0`, and transformers 4.57 caps the hub at `<1.0` —
+# installing both gives
+#   ImportError: huggingface-hub>=0.34.0,<1.0 is required ... but found 1.24.0
+# transformers 5.x wants `huggingface-hub>=1.5,<2.0` and so resolves cleanly.
+# VJEPA2Model (with its predictor) is present in 5.x, checked before pinning.
+#
+# This is why the stacks are separate images: phase0-lerobot is stuck on
+# transformers 4.57 by LeRobot 0.4.4, and that cannot coexist with Cosmos 3.
+transformers>=5.4.0,<6.0.0
+accelerate>=1.7.0,<2.0.0
+safetensors>=0.4.3,<1.0.0
+huggingface-hub>=1.23.0,<2.0.0
+
+# Artifact writing: imageio+av encode the Cosmos rollout to mp4; pillow handles
+# the single input image and the V-JEPA 2 contact sheet.
+imageio>=2.34,<3.0
+imageio-ffmpeg>=0.5,<1.0
+av>=12.0,<16.0
+pillow>=10.0,<12.0
+numpy>=1.26,<3.0
+
+# diffusers is NOT pinned here — see the Dockerfile. Cosmos3OmniPipeline only
+# exists on diffusers git main (the 0.39.0 release predates Cosmos 3), so it is
+# installed from a pinned git commit in its own layer.

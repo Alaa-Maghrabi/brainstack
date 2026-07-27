@@ -1,36 +1,96 @@
 # brainstack — worldmodels (phases 2–3)
 #
-# World-model training and rollout — the synthetic-data flywheel. PLACEHOLDER: the
-# image and command are filled in by the phase-2 objective. Runs on gpu-worker only.
+# Phase-1 world-model comparison: V-JEPA 2 (Meta) and Cosmos 3 (NVIDIA), both on
+# the Blackwell base. Setup and single-rollout smoke only — no training, no
+# benchmark sweeps. Each smoke runs once and exits, so
+# `docker compose run --rm <svc>` is a pass/fail gate rather than a daemon.
 #
-# Port 8601 — inference / eval endpoint. Bound to 127.0.0.1 and published to the
-# tailnet with `tailscale serve`. Never expose to the internet, never use Funnel.
+# Port 8601 — world-model inference / eval endpoint, claimed in ENVIRONMENT.md.
+# Nothing listens on it yet; bound to 127.0.0.1 and published to the tailnet with
+# `tailscale serve`. Never expose to the internet, never use Funnel.
+#
+# Runs on gpu-worker only.
 
 name: brainstack-worldmodels
 
+x-nfs-volumes: &nfs-volumes
+  - /mnt/nas/datasets/brainstack:/data
+  - /mnt/nas/checkpoints/brainstack:/checkpoints
+  - /mnt/nas/checkpoints/brainstack/models:/models:ro
+
+x-nfs-env: &nfs-env
+  HF_HOME: /checkpoints/hf
+  HF_HUB_DISABLE_TELEMETRY: "1"
+  # Rollout artifacts land on the NAS, never on container-local disk. Both smokes
+  # verify this against /proc/mounts rather than trusting the bind.
+  WM_OUTPUT_DIR: /checkpoints/worldmodels
+  VJEPA2_CHECKPOINT: /models/vjepa2
+  COSMOS_CHECKPOINT: /models/cosmos3-edge
+
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: 1
+            capabilities: [gpu]
+
 services:
-  worldmodel:
-    image: nvidia/cuda:12.8.0-runtime-ubuntu24.04 # placeholder — phase 2 replaces this
+  vjepa2:
+    image: ${WORLDMODELS_IMAGE:-brainstack-worldmodels:latest}
     platform: linux/amd64
-    container_name: brainstack-worldmodel
-    command: ["sleep", "infinity"]
-    ports:
-      - "127.0.0.1:8601:8601"
-    volumes:
-      - /mnt/nas/datasets/brainstack:/data
-      - /mnt/nas/checkpoints/brainstack:/checkpoints
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-brainstack-base:latest}
+    container_name: brainstack-wm-vjepa2
+    command: ["python", "/opt/brainstack/smoke_vjepa2.py"]
+    volumes: *nfs-volumes
     env_file:
       # created from ../.env.example; optional so the stack still parses before setup
       - path: ../.env
         required: false
     environment:
-      - NVIDIA_VISIBLE_DEVICES=all
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+      <<: *nfs-env
+      NVIDIA_VISIBLE_DEVICES: all
+    shm_size: "16gb"
+    restart: "no"
+    <<: *gpu
+
+  cosmos:
+    image: ${WORLDMODELS_IMAGE:-brainstack-worldmodels:latest}
+    platform: linux/amd64
+    container_name: brainstack-wm-cosmos
+    command: ["python", "/opt/brainstack/smoke_cosmos.py"]
+    volumes: *nfs-volumes
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      <<: *nfs-env
+      NVIDIA_VISIBLE_DEVICES: all
+    shm_size: "16gb"
+    restart: "no"
+    <<: *gpu
+
+  # Long-lived shell for phase-2 work. Started on demand:
+  #   docker compose --profile phase2 up -d shell
+  shell:
+    image: ${WORLDMODELS_IMAGE:-brainstack-worldmodels:latest}
+    platform: linux/amd64
+    profiles: ["phase2"]
+    container_name: brainstack-wm-shell
+    command: ["sleep", "infinity"]
+    ports:
+      - "127.0.0.1:8601:8601"
+    volumes: *nfs-volumes
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      <<: *nfs-env
+      NVIDIA_VISIBLE_DEVICES: all
     shm_size: "16gb"
     restart: unless-stopped
+    <<: *gpu
