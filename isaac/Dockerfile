@@ -78,22 +78,26 @@ COPY --chown=isaac-sim:isaac-sim assets /opt/brainstack/assets
 # deliberate: a plain install would let pip resolve **numpy**, and Kit's numpy
 # is load-bearing — replacing it breaks the simulator in ways that surface far
 # from here. Nothing below is a compiled dependency of numpy.
+# pillow is here for the same reason: the harvest saves one RGB frame per episode
+# as a PNG, which is what the world-model smokes condition on.
 RUN /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps \
         pyarrow==21.0.0 \
         pandas==2.2.3 \
         python-dateutil==2.9.0.post0 \
         pytz==2024.2 \
         tzdata==2024.2 \
-        six==1.16.0
+        six==1.16.0 \
+        pillow==11.0.0
 
 USER isaac-sim
 
 # Fails the build if that install disturbed numpy or landed a broken wheel —
 # needs no GPU, so it is a real build-time gate rather than a run-time surprise.
 RUN /isaac-sim/python.sh -c "\
-import numpy, pandas, pyarrow, sys; \
+import numpy, pandas, pyarrow, PIL, sys; \
 print('python', sys.version.split()[0], '| numpy', numpy.__version__, \
-      '| pandas', pandas.__version__, '| pyarrow', pyarrow.__version__); \
+      '| pandas', pandas.__version__, '| pyarrow', pyarrow.__version__, \
+      '| pillow', PIL.__version__); \
 assert sys.version_info[:2] == (3, 12), sys.version"
 
 WORKDIR /isaac-sim

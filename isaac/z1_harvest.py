@@ -27,6 +27,8 @@ Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
     Z1_HARVEST_SEED      run seed              (default 0)
     Z1_ASSET_CACHE       URDF->USD cache       (default /checkpoints/isaac/assets/z1)
     Z1_MESH_ROOT         optional real meshes  (default unset -> primitive visuals)
+    Z1_HARVEST_CAMERA    save one RGB frame per episode (default 1)
+    Z1_HARVEST_CAMERA_RES  frame size, WxH     (default 512x512)
 """
 
 from __future__ import annotations
@@ -57,6 +59,8 @@ FPS = int(os.environ.get("Z1_HARVEST_FPS", "30"))
 SEED = int(os.environ.get("Z1_HARVEST_SEED", "0"))
 ASSET_CACHE = os.environ.get("Z1_ASSET_CACHE", "/checkpoints/isaac/assets/z1")
 MESH_ROOT = os.environ.get("Z1_MESH_ROOT") or None
+CAMERA = os.environ.get("Z1_HARVEST_CAMERA", "1") not in ("0", "false", "no")
+CAMERA_RES = tuple(int(v) for v in os.environ.get("Z1_HARVEST_CAMERA_RES", "512x512").split("x"))
 
 PHYSICS_HZ = 120
 TASK = "sweep the workspace with the Z1 arm"
@@ -138,6 +142,62 @@ def build_scene(world, randomization: dict, z1_usd: str):
     return z1, cubes
 
 
+def add_camera(world):
+    """One fixed RGB camera looking back at the arm, or None if disabled.
+
+    This is what makes the sim data usable by the world models — a V-JEPA 2 or
+    Cosmos rollout conditions on an IMAGE, and a state-only harvest gives them
+    nothing to look at. It is a sidecar PNG, not a LeRobot feature key: adding
+    `observation.images.*` properly means video encoding and a v3.0 video path,
+    which is a bigger change than this pass needs.
+
+    Isaac's `Camera` wrapper uses `camera_axes="world"` (+Z up, +X forward), so
+    an identity orientation looks along +X. Hence yaw 180 to face back at the
+    origin and a pitch down onto the workspace.
+    """
+    if not CAMERA:
+        return None
+    from isaacsim.core.utils.rotations import euler_angles_to_quat
+    from isaacsim.sensors.camera import Camera
+
+    camera = Camera(prim_path="/World/harvest_camera", name="harvest_camera",
+                    resolution=CAMERA_RES)
+    camera.set_world_pose(np.array([1.30, 0.0, 0.75]),
+                          euler_angles_to_quat(np.array([0.0, 32.0, 180.0]), degrees=True),
+                          camera_axes="world")
+    return camera
+
+
+def capture_frame(world, camera, path: Path, warmup: int = 8) -> bool:
+    """Render a few frames and save the last one. Never fatal.
+
+    Rendering is the one part of this harvest that needs the RTX path rather
+    than just PhysX, so a failure here must not lose the episodes: it degrades
+    to a state-only dataset and says so.
+    """
+    from PIL import Image
+
+    try:
+        # The RGB annotator needs a few rendered frames before it returns
+        # anything; the first call otherwise comes back empty.
+        for _ in range(warmup):
+            world.step(render=True)
+        rgb = camera.get_rgb()
+        if rgb is None or getattr(rgb, "size", 0) == 0:
+            print("  warn: camera returned no pixels; continuing state-only")
+            return False
+        array = np.asarray(rgb)
+        if array.dtype != np.uint8:
+            array = (np.clip(array, 0.0, 1.0) * 255).astype(np.uint8)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(array[..., :3]).save(path)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"  warn: RGB capture failed ({type(exc).__name__}: {exc}); "
+              "continuing state-only")
+        return False
+
+
 def record_episode(world, z1, cube, targets: np.ndarray, frames: int,
                    steps_per_frame: int) -> dict[str, np.ndarray]:
     """Drive the arm and sample the scene at the recorded frame rate."""
@@ -212,7 +272,10 @@ def main() -> int:
         world = World(stage_units_in_meters=1.0, physics_dt=1.0 / PHYSICS_HZ,
                       rendering_dt=1.0 / PHYSICS_HZ)
         z1, cubes = build_scene(world, randomization, z1_usd)
+        camera = add_camera(world)
         world.reset()
+        if camera is not None:
+            camera.initialize()
 
         if episode == 0:
             physics = world.get_physics_context()
@@ -224,6 +287,14 @@ def main() -> int:
                 print(f"HARVEST_FAIL: the Z1 articulation has {z1.num_dof} dof, expected >= 6 "
                       "— the URDF import did not produce a driveable arm")
                 return 1
+
+        # Captured BEFORE the sweep, so the frame shows the randomized scene at
+        # rest — that is the conditioning image a world model should imagine
+        # forward from, not a blurred mid-motion pose.
+        frame_path = Path(ROOT) / "sim_frames" / f"episode_{episode:06d}.png"
+        if camera is not None and capture_frame(world, camera, frame_path):
+            randomization["sim_frame"] = str(frame_path)
+            print(f"  sim frame: {frame_path} ({CAMERA_RES[0]}x{CAMERA_RES[1]})")
 
         t0 = time.perf_counter()
         targets = waypoint_policy(limits, dr.episode_seed(SEED, episode), FRAMES)
@@ -253,6 +324,13 @@ def main() -> int:
     print(f"  {info['total_episodes']} episodes, {info['total_frames']} frames, "
           f"codebase_version={info['codebase_version']}, fps={info['fps']}")
     print(f"  randomization log: {sidecar}")
+    frames = sorted((Path(ROOT) / "sim_frames").glob("*.png")) if CAMERA else []
+    if frames:
+        print(f"  sim frames: {len(frames)} in {Path(ROOT) / 'sim_frames'} "
+              f"(condition a world model on one with `make wm.rollout.sim`)")
+    else:
+        print("  sim frames: none — dataset is state-only, so the world-model "
+              "rollouts have no sim image to condition on")
     print("HARVEST_OK: episodes written in LeRobot v3.0 format")
     return 0
 
