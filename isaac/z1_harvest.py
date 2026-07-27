@@ -24,7 +24,8 @@ Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
     Z1_HARVEST_EPISODES  episodes to record    (default 5)
     Z1_HARVEST_FRAMES    frames per episode    (default 120)
     Z1_HARVEST_FPS       recorded frame rate   (default 30)
-    Z1_HARVEST_SEED      run seed              (default 0)
+    Z1_HARVEST_SEED      run seed              (default: drawn from OS entropy
+                                                and printed; set it to replay a run)
     Z1_ASSET_CACHE       URDF->USD cache       (default /checkpoints/isaac/assets/z1)
     Z1_MESH_ROOT         optional real meshes  (default unset -> primitive visuals)
     Z1_HARVEST_CAMERA    save one RGB frame per episode (default 1)
@@ -56,7 +57,7 @@ ROOT = os.environ.get("Z1_HARVEST_ROOT", "/data/lerobot/brainstack/z1_sim_sweep_
 EPISODES = int(os.environ.get("Z1_HARVEST_EPISODES", "5"))
 FRAMES = int(os.environ.get("Z1_HARVEST_FRAMES", "120"))
 FPS = int(os.environ.get("Z1_HARVEST_FPS", "30"))
-SEED = int(os.environ.get("Z1_HARVEST_SEED", "0"))
+SEED, SEED_SOURCE = dr.resolve_run_seed()
 ASSET_CACHE = os.environ.get("Z1_ASSET_CACHE", "/checkpoints/isaac/assets/z1")
 MESH_ROOT = os.environ.get("Z1_MESH_ROOT") or None
 CAMERA = os.environ.get("Z1_HARVEST_CAMERA", "1") not in ("0", "false", "no")
@@ -234,7 +235,13 @@ def main() -> int:
         print(f"isaac sim: {get_version()[0]}")
     except Exception as exc:  # noqa: BLE001
         print(f"isaac sim: version unavailable ({type(exc).__name__})")
-    print(f"config: root={ROOT} episodes={EPISODES} frames={FRAMES} fps={FPS} seed={SEED}")
+    print(f"config: root={ROOT} episodes={EPISODES} frames={FRAMES} fps={FPS}")
+    if SEED_SOURCE == "entropy":
+        print(f"run seed: {SEED} (drawn from OS entropy — two runs of this command "
+              f"randomize differently)")
+        print(f"          replay this exact harvest with Z1_HARVEST_SEED={SEED}")
+    else:
+        print(f"run seed: {SEED} (from Z1_HARVEST_SEED — this run is a deliberate replay)")
 
     limits = z1_urdf.joint_limits()
     z1_usd, gaps = z1_urdf.ensure_z1_usd(ASSET_CACHE, mesh_root=Path(MESH_ROOT) if MESH_ROOT else None)

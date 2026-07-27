@@ -62,8 +62,14 @@ def _write_dataset(root: Path, episodes: int = EPISODES) -> tuple[dict, list]:
 
 
 # --------------------------------------------------------------- randomization
-def test_randomization_varies_across_runs():
-    """The acceptance criterion: >= 3 runs, demonstrably different values."""
+def test_randomization_varies_across_episodes():
+    """Within ONE run: every episode gets its own draw.
+
+    Named for what it covers. It used to be called `..._across_runs` while
+    varying only `episode_index` inside a fixed `run_seed=0`, which is how a
+    run-seed default of 0 survived review — the suite was green and the thing
+    its name claimed was never tested (`t_6be1ad38`).
+    """
     samples = [dr.sample(run_seed=0, episode_index=i) for i in range(5)]
     assert len({s["light_intensity_lux"] for s in samples}) == len(samples)
     assert len({s["table_friction"] for s in samples}) == len(samples)
@@ -78,6 +84,59 @@ def test_randomization_varies_across_runs():
             assert dr.CUBE_X_M[0] <= c["position_xy_m"][0] <= dr.CUBE_X_M[1]
             assert dr.CUBE_Y_M[0] <= c["position_xy_m"][1] <= dr.CUBE_Y_M[1]
             assert dr.CUBE_MASS_KG[0] <= c["mass_kg"] <= dr.CUBE_MASS_KG[1]
+
+
+def test_randomization_varies_across_runs():
+    """Across RUNS: different run seeds give different scenes, episode for episode."""
+    runs = [[dr.sample(run_seed=s, episode_index=i) for i in range(3)]
+            for s in (11, 22, 33, 44)]
+
+    for episode in range(3):
+        across = [run[episode] for run in runs]
+        assert len({s["light_intensity_lux"] for s in across}) == len(runs), episode
+        assert len({s["table_friction"] for s in across}) == len(runs), episode
+        assert len({tuple(c["position_xy_m"]) for s in across for c in s["cubes"]}) \
+            == len(runs) * 2, episode
+    # Different, not merely unequal in the last decimal: the lighting spread
+    # across runs should be a visible fraction of the declared range.
+    lights = [run[0]["light_intensity_lux"] for run in runs]
+    spread = max(lights) - min(lights)
+    assert spread > 0.1 * (dr.LIGHT_INTENSITY_LUX[1] - dr.LIGHT_INTENSITY_LUX[0]), lights
+
+
+def test_default_run_seed_is_drawn_from_entropy():
+    """The defect this replaced: an unset seed used to mean 0, so every run of
+    the documented command produced byte-identical randomization."""
+    seeds = {dr.resolve_run_seed(environ={})[0] for _ in range(8)}
+    assert len(seeds) == 8, f"unset seed is not random: {seeds}"
+    assert all(0 <= s < 2**32 for s in seeds)
+    assert dr.resolve_run_seed(environ={})[1] == "entropy"
+
+    # An explicit seed still wins — that is how a harvest is replayed.
+    assert dr.resolve_run_seed(environ={dr.SEED_ENV: "1234"}) == (1234, "env")
+    assert dr.resolve_run_seed(environ={dr.SEED_ENV: " 7 "}) == (7, "env")
+    assert dr.resolve_run_seed(environ={dr.SEED_ENV: ""})[1] == "entropy"
+    # A typo must not degrade quietly into an unreproducible "seeded" run.
+    try:
+        dr.resolve_run_seed(environ={dr.SEED_ENV: "banana"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a non-integer seed was accepted")
+
+
+def test_two_default_runs_of_the_documented_command_differ():
+    """The acceptance criterion, end to end and offline: run the harvest's own
+    seed-selection plus sampling twice with nothing set, and compare the lines
+    it would log."""
+    def one_run(episodes=5):
+        seed, source = dr.resolve_run_seed(environ={})
+        assert source == "entropy"
+        return [dr.summarize(dr.sample(seed, i)) for i in range(episodes)]
+
+    first, second = one_run(), one_run()
+    assert first != second
+    assert not set(first) & set(second), "two default runs shared an episode draw"
 
 
 def test_randomization_is_reproducible():

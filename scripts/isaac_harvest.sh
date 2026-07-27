@@ -20,7 +20,10 @@ NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
 EPISODES="${Z1_HARVEST_EPISODES:-5}"
 FRAMES="${Z1_HARVEST_FRAMES:-120}"
 FPS="${Z1_HARVEST_FPS:-30}"
-SEED="${Z1_HARVEST_SEED:-0}"
+# Deliberately EMPTY by default. Passing a default of 0 through to the container
+# is what made every run of this command byte-identical: the harvest draws its
+# run seed from OS entropy when the variable is unset, and prints what it drew.
+SEED="${Z1_HARVEST_SEED:-}"
 ROOT="${Z1_HARVEST_ROOT:-/data/lerobot/brainstack/z1_sim_sweep_v0}"
 # Kit's cold boot plus a URDF->USD import plus N episodes. The cache volumes
 # make everything after the first run much quicker.
@@ -74,13 +77,22 @@ args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g --name "$name"
       -e "Z1_HARVEST_ROOT=$ROOT"
       -e "Z1_HARVEST_EPISODES=$EPISODES"
       -e "Z1_HARVEST_FRAMES=$FRAMES"
-      -e "Z1_HARVEST_FPS=$FPS"
-      -e "Z1_HARVEST_SEED=$SEED")
+      -e "Z1_HARVEST_FPS=$FPS")
+# Only forwarded when the caller actually chose a seed; otherwise the harvest
+# draws one and reports it.
+[[ -n "$SEED" ]] && args+=(-e "Z1_HARVEST_SEED=$SEED")
 for c in "${caches[@]}"; do args+=(-v "$c"); done
 
 mkdir -p logs
-log="logs/isaac_harvest_seed${SEED}.log"
-echo "harvest: episodes=$EPISODES frames=$FRAMES fps=$FPS seed=$SEED root=$ROOT"
+# Timestamped when the seed is drawn, so back-to-back randomized runs do not
+# overwrite each other's evidence.
+if [[ -n "$SEED" ]]; then
+    log="logs/isaac_harvest_seed${SEED}.log"
+else
+    log="logs/isaac_harvest_$(date +%Y%m%dT%H%M%S).log"
+fi
+echo "harvest: episodes=$EPISODES frames=$FRAMES fps=$FPS root=$ROOT"
+echo "seed:    ${SEED:-<unset — drawn from OS entropy, printed by the run below>}"
 echo "log:     $log"
 timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" /opt/brainstack/z1_harvest.py 2>&1 | tee "$log"
 rc=${PIPESTATUS[0]}
@@ -92,6 +104,7 @@ if [[ $rc -eq 0 ]] && grep -q "HARVEST_OK" "$log"; then
     echo "isaac harvest: OK — $EPISODES episodes written under $ROOT (on NFS)"
     echo "randomization values are in the log above and in"
     echo "  \$ROOT/meta/brainstack_domain_randomization.jsonl"
+    grep -m1 "^run seed:" "$log" || true
     exit 0
 fi
 echo

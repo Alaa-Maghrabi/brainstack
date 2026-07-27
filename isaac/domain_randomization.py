@@ -10,11 +10,24 @@ on trust.
 
 Seeding is per-episode and derived from one run seed, so a whole batch is
 reproducible from a single number while no two episodes are alike.
+
+**The run seed defaults to OS entropy, not to 0.** It used to default to 0, which
+made every run of the documented command byte-identical — the randomization
+varied across *episodes* and not at all across *runs*, which is not what domain
+randomization is for (found by cc-tester in `t_6be1ad38`). The seed actually used
+is printed on every run, so setting `Z1_HARVEST_SEED` to it replays that harvest
+exactly. Reproducibility is thus something you ask for, rather than something you
+get by accident and mistake for variety.
 """
 
 from __future__ import annotations
 
+import os
+import secrets
+
 import numpy as np
+
+SEED_ENV = "Z1_HARVEST_SEED"
 
 # Each axis is (low, high), sampled uniformly. Chosen to be visibly different
 # run to run without making the scene unphysical.
@@ -26,6 +39,28 @@ CUBE_SIZE_M = (0.04, 0.07)
 # ~0.7 m reach so a scripted sweep can plausibly interact with the cubes.
 CUBE_X_M = (0.25, 0.50)
 CUBE_Y_M = (-0.20, 0.20)
+
+
+def resolve_run_seed(environ: dict | None = None) -> tuple[int, str]:
+    """`(seed, source)` for one harvest run.
+
+    An explicit `Z1_HARVEST_SEED` always wins — that is how a run is replayed.
+    With nothing set, the seed comes from OS entropy so two runs of the same
+    documented command really do randomize differently.
+
+    Lives here rather than in `z1_harvest.py` so it can be tested without Isaac:
+    that module constructs a `SimulationApp` at import time.
+    """
+    environ = os.environ if environ is None else environ
+    raw = (environ.get(SEED_ENV) or "").strip()
+    if raw:
+        try:
+            return int(raw), "env"
+        except ValueError as exc:
+            # Silently falling back to entropy here would turn a typo into an
+            # unreproducible run that still claims to be seeded.
+            raise ValueError(f"{SEED_ENV}={raw!r} is not an integer") from exc
+    return secrets.randbits(32), "entropy"
 
 
 def episode_seed(run_seed: int, episode_index: int) -> int:
