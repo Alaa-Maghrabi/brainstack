@@ -39,8 +39,8 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
 
 .PHONY: help verify smoke nas.dirs gitea.push base.build base.push base.shell \
         models.pull models.list models.status models.check \
-        lerobot.build lerobot.smoke lerobot.shell \
-        wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell \
+        lerobot.build lerobot.smoke lerobot.shell lerobot.eval \
+        wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell wm.rollout.sim \
         openvla.build openvla.smoke openvla.shell \
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.test \
@@ -203,6 +203,13 @@ wm.shell: ## Interactive shell in the worldmodels image, NFS mounted
 		-v /mnt/nas/checkpoints/brainstack/models:/models:ro \
 		-e HF_HOME=/checkpoints/hf -e WM_OUTPUT_DIR=/checkpoints/worldmodels \
 		$(WORLDMODELS_IMAGE) bash
+
+lerobot.eval: ## Closed-loop LIBERO eval of SmolVLA (GPU) -> success rate + tracking
+	@LEROBOT_IMAGE=$(LEROBOT_IMAGE) TRACKING_URI=$(TRACKING_URI) \
+		bash scripts/lerobot_eval.sh $(ARGS)
+
+wm.rollout.sim: ## World-model rollout conditioned on a HARVESTED SIM FRAME (GPU)
+	@TRACKING_URI=$(TRACKING_URI) bash scripts/wm_sim_rollout.sh $(ARGS)
 
 lerobot.shell: ## Interactive shell in the phase0-lerobot image, NFS mounted
 	docker run --rm -it --platform linux/amd64 --gpus all \
