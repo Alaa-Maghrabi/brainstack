@@ -26,6 +26,9 @@ STACKS := phase0-lerobot openvla worldmodels isaac groot tracking
 LEROBOT_IMAGE  ?= brainstack-lerobot:latest
 WORLDMODELS_IMAGE ?= brainstack-worldmodels:latest
 OPENVLA_IMAGE  ?= brainstack-openvla:latest
+TRACKING_IMAGE ?= brainstack-tracking:latest
+# The NAS on the tailnet — reachable with gpu-worker powered off, which is the point.
+TRACKING_URI   ?= http://nas:8610
 
 # Inspected read-only by isaac.check; belongs to the RoboLab project, never modified.
 ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
@@ -34,7 +37,9 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         models.pull models.list models.status models.check \
         lerobot.build lerobot.smoke lerobot.shell \
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell \
-        openvla.build openvla.smoke openvla.shell isaac.check
+        openvla.build openvla.smoke openvla.shell isaac.check \
+        tracking.build tracking.up tracking.down tracking.ping \
+        tracking.milestones tracking.testrun
 
 help: ## List available targets
 	@echo "brainstack — targets:"
@@ -119,6 +124,33 @@ openvla.shell: ## Interactive shell in the OpenVLA image, NFS mounted
 		-v /mnt/nas/checkpoints/brainstack:/checkpoints \
 		-v /mnt/nas/checkpoints/brainstack/models:/models:ro \
 		-e HF_HOME=/checkpoints/hf $(OPENVLA_IMAGE) bash
+
+tracking.build: ## Build the tracking image (MLflow, CPU-only, NAS-resident)
+	docker build --platform linux/amd64 \
+		-t $(TRACKING_IMAGE) \
+		-t $(REGISTRY)/mag/brainstack-tracking:latest \
+		tracking/
+
+tracking.up: ## Start the tracking stack HERE (for local verification; it belongs on the NAS)
+	cd tracking && docker compose up -d
+
+tracking.down: ## Stop the locally-running tracking stack
+	cd tracking && docker compose down
+
+tracking.ping: ## Is the tracking service answering?
+	@TRACKING_URI=$(TRACKING_URI) scripts/track.sh ping
+
+tracking.milestones: ## Publish MILESTONES.md gates M0–M6 to the tracking UI
+	@TRACKING_URI=$(TRACKING_URI) scripts/track.sh milestones
+
+tracking.testrun: ## Log the phase-0 smokes' real metrics, proving the logging path
+	@TRACKING_URI=$(TRACKING_URI) scripts/track.sh --help >/dev/null 2>&1 || true
+	@TRACKING_URI=$(TRACKING_URI) TRACKING_IMAGE=$(TRACKING_IMAGE) \
+		docker run --rm --network host \
+		-v $(PWD):/repo:ro \
+		-v /mnt/nas/checkpoints/brainstack:/checkpoints:ro \
+		-e TRACKING_URI=$(TRACKING_URI) -w /repo \
+		--entrypoint python $(TRACKING_IMAGE) /repo/scripts/tracking_testrun.py
 
 isaac.check: ## Isaac readiness: versions, backend policy, optional headless scene
 	@# READ-ONLY. Inspects the RoboLab environment, never modifies it.
