@@ -59,7 +59,9 @@ print("transformers", transformers.__version__, "| diffusers", diffusers.__versi
 print("ok: VJEPA2Model and Cosmos3OmniPipeline both import")
 PY
 
-COPY smoke_vjepa2.py smoke_cosmos.py wm_common.py /opt/brainstack/
+# test_frame_unwrap.py rides along so the Cosmos frame handling can be checked
+# inside the image (where imageio/ffmpeg exist) without spending a GPU rollout.
+COPY smoke_vjepa2.py smoke_cosmos.py wm_common.py test_frame_unwrap.py /opt/brainstack/
 
 WORKDIR /workspace
 CMD ["python", "/opt/brainstack/smoke_vjepa2.py"]

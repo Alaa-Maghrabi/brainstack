@@ -58,6 +58,70 @@ VARIANTS_GIB = {"nvidia/Cosmos3-Edge": 8.55,
 GPU_BUDGET_GIB = 32.0
 
 
+def _is_frame(obj) -> bool:
+    """True when `obj` is ONE frame: a PIL image, or an [H, W, C] / [C, H, W] array."""
+    if hasattr(obj, "save") and hasattr(obj, "size"):        # PIL.Image.Image
+        return True
+    return getattr(obj, "ndim", None) == 3                   # np.ndarray / torch.Tensor
+
+
+def unwrap_frames(result):
+    """The flat per-frame sequence out of whatever the pipeline returned.
+
+    Cosmos 3 does NOT follow the `result.frames[0]` convention of diffusers'
+    other video pipelines. Read off the pinned commit (see the Dockerfile), its
+    `__call__` ends in
+
+        video = self.video_processor.postprocess_video(decoded, output_type)[0]
+        return Cosmos3OmniPipelineOutput(video=video, sound=..., action=...)
+
+    so the field is `video`, and it is ALREADY unbatched — the pipeline drops
+    the batch axis itself. `result.frames[0]` therefore missed on `hasattr` and
+    fell through to the whole `BaseOutput`, which is an OrderedDict of one live
+    field: `len()` was 1 ("rollout: 1 frames"), `[0]` handed back the frame list
+    (`'list' object has no attribute 'save'`), and iterating it yielded the key
+    string "video" (`append_data requires ndarray as first arg`).
+
+    Written against shapes rather than against a version: take `video`, else
+    `frames`, else the bare return, then peel batch/chunk axes until the
+    elements really are frames.
+    """
+    frames = getattr(result, "video", None)
+    if frames is None:
+        frames = getattr(result, "frames", None)
+    if frames is None:
+        frames = result[0] if isinstance(result, tuple) else result
+    # At most a batch and a chunk axis; bounded so an unexpected shape cannot loop.
+    for _ in range(2):
+        if len(frames) and not _is_frame(frames[0]):
+            frames = frames[0]
+        else:
+            break
+    return frames
+
+
+def save_png(frame, path: str) -> None:
+    """Write one frame as a PNG whether it is a PIL image or an array.
+
+    `output_type` defaults to "pil" so this is normally a plain `.save()`, but
+    the two artifacts have different input contracts — `export_to_video` also
+    takes float arrays — and the PNG is the one a human has to be able to open.
+    """
+    if hasattr(frame, "save"):
+        frame.save(path)
+        return
+
+    import numpy as np
+    from PIL import Image
+
+    arr = frame.detach().cpu().numpy() if hasattr(frame, "detach") else np.asarray(frame)
+    if arr.shape[0] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
+        arr = arr.transpose(1, 2, 0)                         # [C, H, W] -> [H, W, C]
+    if arr.dtype != np.uint8:                                # diffusers emits float [0, 1]
+        arr = (np.clip(arr, 0.0, 1.0) * 255).round().astype(np.uint8)
+    Image.fromarray(arr.squeeze()).save(path)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--device", default=os.environ.get("SMOKE_DEVICE", "auto"),
@@ -205,10 +269,21 @@ def main() -> int:
         traceback.print_exc()
         return R.finish()
 
-    frames = result.frames[0] if hasattr(result, "frames") else result
+    frames = unwrap_frames(result)
     R.ok("rollout", f"{len(frames)} frames in {gen_s:.1f}s "
                     f"({args.steps} steps, {gen_s / max(args.steps, 1):.2f}s/step)")
     vram = probe.report(R, "rollout")
+
+    # Check the shape here rather than letting the two savers below discover it:
+    # a pipeline that changes its output layout should say so once, in the words
+    # of the layout, not twice as two unrelated-looking encoder errors.
+    frame_type = type(frames[0]).__name__ if len(frames) else "nothing"
+    if len(frames) and _is_frame(frames[0]):
+        R.ok("frame layout", f"{len(frames)} x {frame_type} — flat per-frame sequence")
+    else:
+        R.fail("frame layout", f"{type(result).__name__} unwrapped to "
+                               f"{type(frames).__name__} of {frame_type}, which is not "
+                               "a frame — the pipeline's output shape changed")
 
     R.section("artifacts")
     mp4_path = os.path.join(out_dir, "rollout.mp4")
@@ -221,7 +296,7 @@ def main() -> int:
 
     first_path = os.path.join(out_dir, "rollout_first_frame.png")
     try:
-        frames[0].save(first_path)
+        save_png(frames[0], first_path)
         confirm_artifact(R, first_path, min_bytes=256)
     except Exception as exc:  # noqa: BLE001
         R.fail("first frame", f"{type(exc).__name__}: {exc}")
@@ -231,6 +306,7 @@ def main() -> int:
         "input_image": img_src,
         "prompt": args.prompt,
         "num_frames": len(frames),
+        "frame_type": frame_type,
         "num_inference_steps": args.steps,
         "generation_seconds": round(gen_s, 1),
         "vram": vram,
