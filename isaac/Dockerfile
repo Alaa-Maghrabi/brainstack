@@ -46,23 +46,55 @@ ENV ACCEPT_EULA=Y \
     OMNI_KIT_ACCEPT_EULA=YES
 
 # The base image runs as the unprivileged `isaac-sim` user (uid 1234, home
-# /isaac-sim). Drop to root only to lay the scripts down, then go straight back:
-# nothing here needs to run privileged, and Kit is happier as its own user.
+# /isaac-sim). Drop to root for the steps that write outside that home, then go
+# back: nothing at run time needs to be privileged, and Kit prefers its own user.
 USER root
-RUN mkdir -p /opt/brainstack
-COPY --chown=isaac-sim:isaac-sim trivial_scene.py /opt/brainstack/
-USER isaac-sim
 
-# Prove the base is what the pin claims WITHOUT needing a GPU: a build that
-# silently landed on some other Isaac would otherwise only be caught at run time,
-# on a machine that has to have a 5090 attached. `python.sh` is Kit's bundled
-# CPython 3.12 launcher — it sets CARB_APP_PATH/ISAAC_PATH/EXP_PATH, and it is
-# the only interpreter in this image that can `import isaacsim`.
+# Prove the base is what the pin claims BEFORE anything depends on it, and
+# without needing a GPU: a build that silently landed on some other Isaac would
+# otherwise fail later, in the middle of a pip install, saying something else.
+# `python.sh` is Kit's bundled CPython 3.12 launcher — it sets
+# CARB_APP_PATH/ISAAC_PATH/EXP_PATH and is the only interpreter in this image
+# that can `import isaacsim`.
 RUN test -x /isaac-sim/python.sh || { \
         echo "FATAL: /isaac-sim/python.sh is missing — the base image is not an Isaac Sim container"; \
         exit 1; \
     }; \
     printf 'isaac-sim VERSION: '; cat /isaac-sim/VERSION 2>/dev/null || echo "(no VERSION file)"
+
+RUN mkdir -p /opt/brainstack
+COPY --chown=isaac-sim:isaac-sim \
+     trivial_scene.py z1_harvest.py z1_urdf.py lerobot_writer.py \
+     domain_randomization.py test_harvest_offline.py /opt/brainstack/
+COPY --chown=isaac-sim:isaac-sim assets /opt/brainstack/assets
+
+# The harvest writes LeRobot v3.0 datasets, which are parquet. pandas and
+# pyarrow go into KIT'S OWN python (`python.sh -m pip`, NVIDIA's documented
+# mechanism) because that is the only interpreter that can `import isaacsim`.
+# Still root here: the base image's `/isaac-sim` tree is root-owned, so an
+# install as the isaac-sim user cannot write to Kit's site-packages.
+#
+# `--no-deps`, with the pure-python dependencies listed explicitly, is
+# deliberate: a plain install would let pip resolve **numpy**, and Kit's numpy
+# is load-bearing — replacing it breaks the simulator in ways that surface far
+# from here. Nothing below is a compiled dependency of numpy.
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps \
+        pyarrow==21.0.0 \
+        pandas==2.2.3 \
+        python-dateutil==2.9.0.post0 \
+        pytz==2024.2 \
+        tzdata==2024.2 \
+        six==1.16.0
+
+USER isaac-sim
+
+# Fails the build if that install disturbed numpy or landed a broken wheel —
+# needs no GPU, so it is a real build-time gate rather than a run-time surprise.
+RUN /isaac-sim/python.sh -c "\
+import numpy, pandas, pyarrow, sys; \
+print('python', sys.version.split()[0], '| numpy', numpy.__version__, \
+      '| pandas', pandas.__version__, '| pyarrow', pyarrow.__version__); \
+assert sys.version_info[:2] == (3, 12), sys.version"
 
 WORKDIR /isaac-sim
 

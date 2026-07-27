@@ -73,6 +73,24 @@ services:
     command: ["/opt/brainstack/trivial_scene.py"]
     restart: "no"
 
+  # One-shot: randomized Z1 episodes -> NFS in LeRobot v3.0 format. Same thing
+  # `make isaac.harvest` runs. Override the knobs with Z1_HARVEST_* in ../.env.
+  harvest:
+    <<: *isaac
+    container_name: brainstack-isaac-harvest
+    command: ["/opt/brainstack/z1_harvest.py"]
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      ACCEPT_EULA: "Y"
+      PRIVACY_CONSENT: "Y"
+      OMNI_KIT_ACCEPT_EULA: "YES"
+      Z1_HARVEST_ROOT: ${Z1_HARVEST_ROOT:-/data/lerobot/brainstack/z1_sim_sweep_v0}
+      Z1_HARVEST_EPISODES: ${Z1_HARVEST_EPISODES:-5}
+      Z1_HARVEST_FRAMES: ${Z1_HARVEST_FRAMES:-120}
+      Z1_HARVEST_FPS: ${Z1_HARVEST_FPS:-30}
+      Z1_HARVEST_SEED: ${Z1_HARVEST_SEED:-0}
+    restart: "no"
+
   # Long-lived, for phase-3 scene work. Started on demand:
   #   docker compose --profile phase3 up -d isaac-sim
   isaac-sim:

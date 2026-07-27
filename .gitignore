@@ -12,6 +12,7 @@ datasets/
 checkpoints/
 outputs/
 runs/
+logs/
 wandb/
 *.ckpt
 *.pt

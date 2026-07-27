@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+#
+# Host wrapper for the Z1 sim harvest, run inside brainstack's OWN Isaac Sim
+# 6.0.1 container. SIM ONLY — nothing in this path can reach a real Z1.
+#
+#   scripts/isaac_harvest.sh [--episodes N] [--frames N] [--fps N] [--seed N]
+#                            [--root PATH] [--timeout SEC]
+#
+# Episodes land on NFS in LeRobot v3.0 format (see isaac/README.md).
+# Exit codes: 0 harvested · 1 the harvest failed · 2 preconditions.
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+IMAGE="${ISAAC_IMAGE:-brainstack-isaac:latest}"
+NAS_DATASETS="${NAS_DATASETS:-/mnt/nas/datasets/brainstack}"
+NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
+EPISODES="${Z1_HARVEST_EPISODES:-5}"
+FRAMES="${Z1_HARVEST_FRAMES:-120}"
+FPS="${Z1_HARVEST_FPS:-30}"
+SEED="${Z1_HARVEST_SEED:-0}"
+ROOT="${Z1_HARVEST_ROOT:-/data/lerobot/brainstack/z1_sim_sweep_v0}"
+# Kit's cold boot plus a URDF->USD import plus N episodes. The cache volumes
+# make everything after the first run much quicker.
+TIMEOUT="${Z1_HARVEST_TIMEOUT:-1800}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --episodes) EPISODES="${2:-}"; shift 2 ;;
+        --frames)   FRAMES="${2:-}"; shift 2 ;;
+        --fps)      FPS="${2:-}"; shift 2 ;;
+        --seed)     SEED="${2:-}"; shift 2 ;;
+        --root)     ROOT="${2:-}"; shift 2 ;;
+        --timeout)  TIMEOUT="${2:-}"; shift 2 ;;
+        -h|--help)  sed -n '2,12p' "$0"; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "$IMAGE not built — run 'make isaac.build' first." >&2
+    exit 2
+fi
+for d in "$NAS_DATASETS" "$NAS_CHECKPOINTS"; do
+    [[ -d "$d" ]] || { echo "$d missing — run 'make nas.dirs'." >&2; exit 2; }
+done
+
+# Isaac Sim is an RTX application: without a GPU there is nothing to fall back
+# to, so this is a hard failure rather than the CPU path the other stacks take.
+if ! docker run --rm --gpus all --entrypoint /bin/true "$IMAGE" >/dev/null 2>&1; then
+    echo "FAIL: a container on this host cannot get the GPU (--gpus all)." >&2
+    echo "      Isaac Sim cannot run headless without one — there is no CPU fallback." >&2
+    exit 2
+fi
+echo "GPU: attaching (--gpus all)"
+
+# Same documented 6.0.1 cache set as scripts/isaac_scene.sh, and the same named
+# volumes, so a harvest reuses the shader cache the scene check already built.
+caches=(
+    brainstack-isaac-cache:/isaac-sim/.cache
+    brainstack-isaac-compute-cache:/isaac-sim/.nv/ComputeCache
+    brainstack-isaac-logs:/isaac-sim/.nvidia-omniverse/logs
+    brainstack-isaac-config:/isaac-sim/.nvidia-omniverse/config
+    brainstack-isaac-data:/isaac-sim/.local/share/ov/data
+    brainstack-isaac-pkg:/isaac-sim/.local/share/ov/pkg
+    brainstack-isaac-hub:/var/cache/hub
+)
+name="brainstack-isaac-harvest"
+args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g --name "$name"
+      -v "$NAS_DATASETS:/data"
+      -v "$NAS_CHECKPOINTS:/checkpoints"
+      -e "Z1_HARVEST_ROOT=$ROOT"
+      -e "Z1_HARVEST_EPISODES=$EPISODES"
+      -e "Z1_HARVEST_FRAMES=$FRAMES"
+      -e "Z1_HARVEST_FPS=$FPS"
+      -e "Z1_HARVEST_SEED=$SEED")
+for c in "${caches[@]}"; do args+=(-v "$c"); done
+
+mkdir -p logs
+log="logs/isaac_harvest_seed${SEED}.log"
+echo "harvest: episodes=$EPISODES frames=$FRAMES fps=$FPS seed=$SEED root=$ROOT"
+echo "log:     $log"
+timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" /opt/brainstack/z1_harvest.py 2>&1 | tee "$log"
+rc=${PIPESTATUS[0]}
+
+# The marker, not the exit code: Kit exits 0 after complaining often enough
+# that the code alone proves nothing.
+if [[ $rc -eq 0 ]] && grep -q "HARVEST_OK" "$log"; then
+    echo
+    echo "isaac harvest: OK — $EPISODES episodes written under $ROOT (on NFS)"
+    echo "randomization values are in the log above and in"
+    echo "  \$ROOT/meta/brainstack_domain_randomization.jsonl"
+    exit 0
+fi
+echo
+if [[ $rc -eq 124 ]]; then
+    docker rm -f "$name" >/dev/null 2>&1
+    echo "isaac harvest: FAILED — timed out after ${TIMEOUT}s (first run also pulls a" >&2
+    echo "               cold shader cache and converts the URDF; raise --timeout)" >&2
+else
+    echo "isaac harvest: FAILED — exit $rc, no HARVEST_OK. Full log: $log" >&2
+fi
+exit 1

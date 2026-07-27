@@ -43,6 +43,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell \
         openvla.build openvla.smoke openvla.shell \
         isaac.check isaac.build isaac.check.own isaac.shell \
+        isaac.harvest isaac.test \
         tracking.build tracking.up tracking.down tracking.ping \
         tracking.milestones tracking.testrun
 
@@ -170,6 +171,13 @@ isaac.build: ## Build brainstack's OWN Isaac Sim 6.0.1 image (python 3.12, isola
 
 isaac.check.own: ## Boot the headless scene INSIDE brainstack's own Isaac container (GPU)
 	@ISAAC_IMAGE=$(ISAAC_IMAGE) bash scripts/isaac_scene.sh $(ARGS)
+
+isaac.harvest: ## Harvest randomized Z1 sim episodes to NFS in LeRobot v3.0 (GPU)
+	@ISAAC_IMAGE=$(ISAAC_IMAGE) bash scripts/isaac_harvest.sh $(ARGS)
+
+isaac.test: ## Offline harvest checks (LeRobot schema + randomization) — no GPU
+	docker run --rm --platform linux/amd64 $(ISAAC_IMAGE) \
+		/opt/brainstack/test_harvest_offline.py
 
 isaac.shell: ## Interactive shell in brainstack's Isaac image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \

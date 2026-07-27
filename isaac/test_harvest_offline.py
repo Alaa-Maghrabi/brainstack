@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Offline tests for the Z1 harvest — everything that does not need a GPU.
+
+The Isaac half of `z1_harvest.py` costs a container, a 5090 and minutes of Kit
+boot. The two parts most likely to be silently wrong — the **LeRobot v3.0 layout**
+and the **domain randomization actually varying** — need none of that, so they
+are pinned here instead, against constants read out of the `lerobot==0.4.4`
+wheel (see `lerobot_writer.py`).
+
+Needs numpy, pandas and pyarrow; the Isaac image installs all three.
+
+    python isaac/test_harvest_offline.py      # or: pytest isaac/
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import domain_randomization as dr  # noqa: E402
+import z1_urdf  # noqa: E402
+from lerobot_writer import (  # noqa: E402
+    CODEBASE_VERSION,
+    LeRobotV3Writer,
+    aggregate_stats,
+    feature_stats,
+)
+
+FPS = 30
+FRAMES = 24
+EPISODES = 5
+TASK = "sweep the workspace with the Z1 arm"
+FEATURES = {
+    "action": {"dtype": "float32", "shape": (6,), "names": z1_urdf.JOINT_NAMES},
+    "observation.state": {"dtype": "float32", "shape": (12,), "names": None},
+    "observation.environment_state": {"dtype": "float32", "shape": (7,), "names": None},
+}
+
+
+def _episode(seed: int, frames: int = FRAMES) -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    return {
+        "action": rng.normal(size=(frames, 6)).astype(np.float32),
+        "observation.state": rng.normal(size=(frames, 12)).astype(np.float32),
+        "observation.environment_state": rng.normal(size=(frames, 7)).astype(np.float32),
+    }
+
+
+def _write_dataset(root: Path, episodes: int = EPISODES) -> tuple[dict, list]:
+    writer = LeRobotV3Writer(root=root, fps=FPS, robot_type="unitree_z1_sim",
+                             features=FEATURES, task=TASK)
+    data = [_episode(i) for i in range(episodes)]
+    for ep in data:
+        writer.add_episode(ep)
+    return writer.finalize(), data
+
+
+# --------------------------------------------------------------- randomization
+def test_randomization_varies_across_runs():
+    """The acceptance criterion: >= 3 runs, demonstrably different values."""
+    samples = [dr.sample(run_seed=0, episode_index=i) for i in range(5)]
+    assert len({s["light_intensity_lux"] for s in samples}) == len(samples)
+    assert len({s["table_friction"] for s in samples}) == len(samples)
+    assert len({tuple(c["position_xy_m"]) for s in samples for c in s["cubes"]}) == 10
+    assert len({c["mass_kg"] for s in samples for c in s["cubes"]}) == 10
+
+    # ... and within the declared bounds, so "varies" never means "escaped".
+    for s in samples:
+        assert dr.LIGHT_INTENSITY_LUX[0] <= s["light_intensity_lux"] <= dr.LIGHT_INTENSITY_LUX[1]
+        assert dr.TABLE_FRICTION[0] <= s["table_friction"] <= dr.TABLE_FRICTION[1]
+        for c in s["cubes"]:
+            assert dr.CUBE_X_M[0] <= c["position_xy_m"][0] <= dr.CUBE_X_M[1]
+            assert dr.CUBE_Y_M[0] <= c["position_xy_m"][1] <= dr.CUBE_Y_M[1]
+            assert dr.CUBE_MASS_KG[0] <= c["mass_kg"] <= dr.CUBE_MASS_KG[1]
+
+
+def test_randomization_is_reproducible():
+    """Varying is only useful if a run can be replayed exactly."""
+    assert dr.sample(7, 3) == dr.sample(7, 3)
+    assert dr.sample(7, 3) != dr.sample(8, 3)
+    assert dr.summarize(dr.sample(7, 3)).startswith("DR ep003 ")
+
+
+# ------------------------------------------------------------------- z1 import
+def test_urdf_prepare_is_self_contained():
+    import xml.etree.ElementTree as ET
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path, gaps = z1_urdf.prepare_urdf(tmp)
+        root = ET.parse(path).getroot()
+
+        unresolved = [m.get("filename") for m in root.iter("mesh")
+                      if m.get("filename", "").startswith("package://")]
+        assert not unresolved, f"URDF still needs a ROS workspace: {unresolved}"
+
+        revolute = [j.get("name") for j in root.findall("joint") if j.get("type") == "revolute"]
+        assert revolute == z1_urdf.JOINT_NAMES, revolute
+        # The physics must survive the rewrite untouched — collisions are what
+        # makes this a usable arm rather than a kinematic drawing.
+        collisions = sum(len(link.findall("collision")) for link in root.findall("link"))
+        assert collisions == 8, collisions
+        assert gaps["links_visuals_substituted"] == ["link00", "link02", "link03",
+                                                     "link04", "link06"]
+        assert gaps["links_without_collision"] == ["link01", "link05"]
+
+
+def test_joint_limits_match_unitrees_urdf():
+    limits = z1_urdf.joint_limits()
+    assert set(limits) == set(z1_urdf.JOINT_NAMES)
+    assert np.isclose(limits["joint2"][0], 0.0)
+    assert np.isclose(limits["joint2"][1], 2.9670597283903604)
+    for lo, hi in limits.values():
+        assert lo < hi
+
+
+# ------------------------------------------------------------ dataset schema
+def test_dataset_layout_and_info():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        info, _ = _write_dataset(root)
+
+        for rel in ("meta/info.json", "meta/stats.json", "meta/tasks.parquet",
+                    "meta/episodes/chunk-000/file-000.parquet",
+                    "data/chunk-000/file-000.parquet"):
+            assert (root / rel).exists(), f"missing {rel}"
+
+        assert info["codebase_version"] == CODEBASE_VERSION == "v3.0"
+        assert info["total_episodes"] == EPISODES
+        assert info["total_frames"] == EPISODES * FRAMES
+        assert info["total_tasks"] == 1
+        assert info["splits"] == {"train": f"0:{EPISODES}"}
+        assert info["fps"] == FPS
+        assert info["video_path"] is None          # state-only harvest
+        assert info["data_path"] == "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
+
+        on_disk = json.loads((root / "meta/info.json").read_text())
+        assert on_disk == info
+        # LeRobot adds these five itself; a dataset without them is unreadable.
+        for key in ("timestamp", "frame_index", "episode_index", "index", "task_index"):
+            assert on_disk["features"][key]["shape"] == [1]
+        assert on_disk["features"]["action"]["shape"] == [6]
+        assert on_disk["features"]["action"]["names"] == z1_urdf.JOINT_NAMES
+
+
+def test_data_parquet_types_and_indices():
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _write_dataset(root)
+        table = pq.read_table(root / "data/chunk-000/file-000.parquet")
+
+        assert table.num_rows == EPISODES * FRAMES
+        # shape (1,) -> scalar, shape (n,) -> list. Getting this backwards is
+        # the difference between a dataset LeRobot loads and one it rejects.
+        # Checked through pyarrow's type predicates, not `str(type)` — the
+        # printed name of a list's child changed between pyarrow releases
+        # ("item" -> "element") and that is not what this test is about.
+        types = {f.name: f.type for f in table.schema}
+        assert pa.types.is_float32(types["timestamp"])
+        assert pa.types.is_int64(types["frame_index"])
+        for key in ("action", "observation.state", "observation.environment_state"):
+            assert pa.types.is_list(types[key]), key
+            assert pa.types.is_float32(types[key].value_type), key
+
+        cols = table.to_pydict()
+        assert cols["index"] == list(range(EPISODES * FRAMES))
+        assert cols["episode_index"] == [e for e in range(EPISODES) for _ in range(FRAMES)]
+        assert cols["frame_index"][:FRAMES] == list(range(FRAMES))
+        assert cols["frame_index"][FRAMES] == 0            # resets per episode
+        assert np.allclose(cols["timestamp"][:3], [0.0, 1 / FPS, 2 / FPS])
+        assert set(cols["task_index"]) == {0}
+        assert len(cols["action"][0]) == 6 and len(cols["observation.state"][0]) == 12
+
+
+def test_episode_metadata_and_tasks():
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _write_dataset(root)
+        eps = pq.read_table(root / "meta/episodes/chunk-000/file-000.parquet").to_pydict()
+
+        for key in ("episode_index", "tasks", "length", "data/chunk_index",
+                    "data/file_index", "dataset_from_index", "dataset_to_index",
+                    "meta/episodes/chunk_index", "meta/episodes/file_index"):
+            assert key in eps, f"episodes parquet is missing {key}"
+        assert eps["episode_index"] == list(range(EPISODES))
+        assert eps["length"] == [FRAMES] * EPISODES
+        assert eps["tasks"] == [[TASK]] * EPISODES
+        # from/to must tile the frame table exactly — LeRobot slices with them.
+        assert eps["dataset_from_index"] == [i * FRAMES for i in range(EPISODES)]
+        assert eps["dataset_to_index"] == [(i + 1) * FRAMES for i in range(EPISODES)]
+        assert "stats/action/mean" in eps and "stats/action/q50" in eps
+        assert len(eps["stats/action/mean"][0]) == 6
+
+        tasks = pd.read_parquet(root / "meta/tasks.parquet")
+        assert list(tasks.index) == [TASK]
+        assert tasks.loc[TASK, "task_index"] == 0
+
+
+def test_stats_aggregate_to_the_true_values():
+    """The aggregation is the one piece of maths here that can be wrong quietly:
+    per-episode stats are merged, never recomputed over the whole dataset."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _write_dataset(root)
+        stats = json.loads((root / "meta/stats.json").read_text())
+
+        every = np.concatenate([_episode(i)["action"] for i in range(EPISODES)])
+        assert np.allclose(stats["action"]["mean"], every.mean(axis=0), atol=1e-6)
+        assert np.allclose(stats["action"]["std"], every.std(axis=0), atol=1e-6)
+        assert np.allclose(stats["action"]["min"], every.min(axis=0), atol=1e-6)
+        assert np.allclose(stats["action"]["max"], every.max(axis=0), atol=1e-6)
+        assert stats["action"]["count"] == [EPISODES * FRAMES]
+        assert len(stats["observation.state"]["mean"]) == 12
+        assert len(stats["timestamp"]["mean"]) == 1
+
+
+def test_feature_stats_shapes_follow_lerobot():
+    vector = feature_stats(np.arange(20, dtype=np.float32).reshape(10, 2))
+    scalar = feature_stats(np.arange(10, dtype=np.float32))
+    assert vector["mean"].shape == (2,) and scalar["mean"].shape == (1,)
+    assert list(vector["count"]) == [10]
+
+    merged = aggregate_stats([{"f": vector}, {"f": vector}])["f"]
+    assert list(merged["count"]) == [20]
+    # Merging a feature with itself must be a no-op on every stat but count.
+    assert np.allclose(merged["mean"], vector["mean"])
+    assert np.allclose(merged["std"], vector["std"])
+    assert np.allclose(merged["q50"], vector["q50"])
+
+
+def test_writer_rejects_malformed_episodes():
+    with tempfile.TemporaryDirectory() as tmp:
+        writer = LeRobotV3Writer(root=Path(tmp), fps=FPS, robot_type="x",
+                                 features=FEATURES, task=TASK)
+        for bad, why in (
+            ({k: v for k, v in _episode(0).items() if k != "action"}, "missing feature"),
+            ({**_episode(0), "action": np.zeros((2, 6), dtype=np.float32)}, "ragged lengths"),
+            ({k: v[:0] for k, v in _episode(0).items()}, "zero frames"),
+        ):
+            try:
+                writer.add_episode(bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"writer accepted an episode with {why}")
+
+
+def test_loads_with_real_lerobot_if_available():
+    """The only end-to-end proof of compatibility. LeRobot 0.4.4 needs Python
+    3.10/3.11 and this stack's image is 3.12, so it is skipped there rather
+    than faked — run it on the phase0-lerobot image to close the loop."""
+    try:
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    except ImportError:
+        print("  skip  lerobot not importable here (expected on python 3.12)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _write_dataset(root)
+        ds = LeRobotDataset(repo_id="brainstack/z1_sim_sweep_v0", root=root)
+        assert ds.num_episodes == EPISODES
+        assert ds.num_frames == EPISODES * FRAMES
+        sample = ds[0]
+        assert sample["action"].shape[-1] == 6
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    failed = 0
+    for fn in tests:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            print(f"  FAIL  {fn.__name__}: {type(exc).__name__}: {exc}")
+        else:
+            print(f"  ok    {fn.__name__}")
+    print(f"\nharvest offline: {failed} failed, {len(tests) - failed} passed")
+    sys.exit(1 if failed else 0)
