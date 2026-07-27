@@ -67,9 +67,12 @@ for c in "${caches[@]}"; do args+=(-v "$c"); done
 
 echo "scene: ground=$GROUND steps=$STEPS timeout=${TIMEOUT}s image=$IMAGE"
 # tee rather than capture: a cold Kit boot is minutes of shader compilation and
-# an operator staring at a silent terminal cannot tell it from a hang.
-log="$(mktemp -t isaac_scene.XXXXXX.log)"
-trap 'rm -f "$log"' EXIT
+# an operator staring at a silent terminal cannot tell it from a hang. The log
+# is KEPT — a failed boot is exactly when someone wants to read it again, and
+# `logs/` is gitignored.
+mkdir -p logs
+log="logs/isaac_scene.log"
+echo "log:   $log"
 timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" /opt/brainstack/trivial_scene.py 2>&1 | tee "$log"
 rc=${PIPESTATUS[0]}
 

@@ -99,13 +99,15 @@ try:
     print(f"cube z: {start_z:.4f} -> {end_z:.4f} after {STEPS} steps")
     # Gravity must actually have done something; a frozen cube means physics
     # never ticked and the "successful" boot would be meaningless.
-    if end_z < start_z - 0.01:
-        # It should have landed ON the plane, not passed through it. Loose
-        # bound, not an equality: the default ground material has restitution
-        # 0.8, so the cube is still bouncing at this point.
-        if end_z < -0.2:
-            print(f"WARNING: the cube ended at z={end_z:.4f}, below the ground plane — "
-                  "it tunnelled through instead of colliding")
+    if end_z < -0.2:
+        # Below the plane means the collider never caught it. That is a broken
+        # scene, not a successful boot — gravity alone would "pass" the fall
+        # check with no ground at all. Loose bound, not an equality: the default
+        # ground material has restitution 0.8, so the cube is still bouncing.
+        print(f"SCENE_FAIL: the cube ended at z={end_z:.4f}, below the ground plane — "
+              "it tunnelled through instead of colliding, so the scene has no "
+              "working collision")
+    elif end_z < start_z - 0.01:
         print("SCENE_OK: physics stepped and the cube fell under gravity")
         exit_code = 0
     else:
