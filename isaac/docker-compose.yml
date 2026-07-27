@@ -1,40 +1,86 @@
 # brainstack — isaac (phases 3–4)
 #
-# Isaac Sim / Isaac Lab scenes, domain randomisation and sim data harvesting.
-# PLACEHOLDER: the image and command are filled in by the phase-3 objective.
-# Runs on gpu-worker only.
+# Isaac Sim scenes, domain randomisation and sim data harvesting, in THIS
+# project's own Isaac Sim 6.0.1.0 / Python 3.12 environment. Nothing here touches
+# RoboLab's `unitree_sim_env` (Isaac Sim 5.1, python 3.11) — that is the whole
+# reason the stack is a container. See isaac/README.md.
 #
 # Isaac Sim must be 5.1 or newer — 4.5 cannot drive 50-series hardware at all.
 #
 # Port 8603 — sim bridge / HTTP control. Bound to 127.0.0.1 and published to the
 # tailnet with `tailscale serve`. Never expose to the internet, never use Funnel.
+#
+# Runs on gpu-worker only. Isaac is an RTX application: there is no CPU fallback.
+#
+#   docker compose run --rm scene            # the headless boot proof
+#   docker compose --profile phase3 up -d isaac-sim
 
 name: brainstack-isaac
 
+# Kit writes shader, extension and compute caches on every boot. The paths are
+# NVIDIA's documented 6.0.1 cache set; the volumes are NAMED rather than the host
+# binds the docs use, because the image runs as uid 1234 (isaac-sim) and a named
+# volume inherits the image directory's ownership, where a fresh host directory
+# would be root-owned and Kit would fail to write.
+volumes:
+  cache:
+  compute-cache:
+  logs:
+  config:
+  ov-data:
+  ov-pkg:
+  hub-cache:
+
+x-isaac: &isaac
+  image: ${ISAAC_IMAGE:-brainstack-isaac:latest}
+  platform: linux/amd64
+  build:
+    context: .
+  env_file:
+    # created from ../.env.example; optional so the stack still parses before setup
+    - path: ../.env
+      required: false
+  volumes:
+    - cache:/isaac-sim/.cache
+    - compute-cache:/isaac-sim/.nv/ComputeCache
+    - logs:/isaac-sim/.nvidia-omniverse/logs
+    - config:/isaac-sim/.nvidia-omniverse/config
+    - ov-data:/isaac-sim/.local/share/ov/data
+    - ov-pkg:/isaac-sim/.local/share/ov/pkg
+    - hub-cache:/var/cache/hub
+    - /mnt/nas/datasets/brainstack:/data
+    - /mnt/nas/checkpoints/brainstack:/checkpoints
+  environment:
+    NVIDIA_VISIBLE_DEVICES: all
+    ACCEPT_EULA: "Y"
+    PRIVACY_CONSENT: "Y"
+    OMNI_KIT_ACCEPT_EULA: "YES"
+  shm_size: "16gb"
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: 1
+            capabilities: [gpu]
+
 services:
+  # One-shot: boot the trivial headless scene and exit. Same thing
+  # `make isaac.check.own` runs, for people who prefer compose.
+  scene:
+    <<: *isaac
+    container_name: brainstack-isaac-scene
+    command: ["/opt/brainstack/trivial_scene.py"]
+    restart: "no"
+
+  # Long-lived, for phase-3 scene work. Started on demand:
+  #   docker compose --profile phase3 up -d isaac-sim
   isaac-sim:
-    image: nvidia/cuda:12.8.0-runtime-ubuntu24.04 # placeholder — phase 3 swaps in isaac-sim:5.1+
-    platform: linux/amd64
+    <<: *isaac
+    profiles: ["phase3"]
     container_name: brainstack-isaac-sim
-    command: ["sleep", "infinity"]
+    entrypoint: ["sleep"]
+    command: ["infinity"]
     ports:
       - "127.0.0.1:8603:8603"
-    volumes:
-      - /mnt/nas/datasets/brainstack:/data
-      - /mnt/nas/checkpoints/brainstack:/checkpoints
-    env_file:
-      # created from ../.env.example; optional so the stack still parses before setup
-      - path: ../.env
-        required: false
-    environment:
-      - NVIDIA_VISIBLE_DEVICES=all
-      - ACCEPT_EULA=Y
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
-    shm_size: "16gb"
     restart: unless-stopped

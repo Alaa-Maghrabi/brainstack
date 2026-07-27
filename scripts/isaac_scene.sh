@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+#
+# Host wrapper for the trivial headless Isaac scene, run inside brainstack's OWN
+# Isaac Sim 6.0.1 container — NOT against RoboLab's environment. That separation
+# is the point of the image; `make isaac.check` is the other, read-only report.
+#
+#   scripts/isaac_scene.sh [--ground local|asset] [--steps N] [--timeout SEC]
+#
+# Exit codes: 0 the scene booted and stepped · 1 it did not · 2 preconditions.
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+IMAGE="${ISAAC_IMAGE:-brainstack-isaac:latest}"
+GROUND="${ISAAC_SCENE_GROUND:-local}"
+STEPS="${ISAAC_SCENE_STEPS:-60}"
+# Kit's first boot on a fresh cache compiles shaders and populates the extension
+# registry, which is minutes, not seconds. The cache volumes below make every
+# later run far quicker.
+TIMEOUT="${ISAAC_SCENE_TIMEOUT:-900}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --ground)  GROUND="${2:-}"; shift 2 ;;
+        --steps)   STEPS="${2:-}"; shift 2 ;;
+        --timeout) TIMEOUT="${2:-}"; shift 2 ;;
+        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "$IMAGE not built — run 'make isaac.build' first." >&2
+    exit 2
+fi
+
+# Isaac Sim is an RTX application: without a GPU there is nothing to fall back
+# to, so this is a hard failure rather than the CPU path the other stacks take.
+if ! docker run --rm --gpus all --entrypoint /bin/true "$IMAGE" >/dev/null 2>&1; then
+    echo "FAIL: a container on this host cannot get the GPU (--gpus all)." >&2
+    echo "      Isaac Sim cannot run headless without one — there is no CPU fallback." >&2
+    echo "      Run 'make verify' to see the host GPU state." >&2
+    exit 2
+fi
+echo "GPU: attaching (--gpus all)"
+
+# Named volumes, not host bind mounts: the image runs as uid 1234 (isaac-sim),
+# and a named volume inherits the image directory's ownership, where a fresh
+# host directory would be root-owned and Kit would fail to write its caches.
+caches=(
+    brainstack-isaac-kit-cache:/isaac-sim/kit/cache
+    brainstack-isaac-ov-cache:/isaac-sim/.cache/ov
+    brainstack-isaac-gl-cache:/isaac-sim/.cache/nvidia/GLCache
+    brainstack-isaac-compute-cache:/isaac-sim/.nv/ComputeCache
+    brainstack-isaac-logs:/isaac-sim/.nvidia-omniverse/logs
+)
+args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
+      -e "ISAAC_SCENE_GROUND=$GROUND"
+      -e "ISAAC_SCENE_STEPS=$STEPS")
+for c in "${caches[@]}"; do args+=(-v "$c"); done
+[[ -t 1 ]] && args+=(-t)
+
+echo "scene: ground=$GROUND steps=$STEPS timeout=${TIMEOUT}s image=$IMAGE"
+out="$(timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" /opt/brainstack/trivial_scene.py 2>&1)"
+rc=$?
+echo "$out"
+
+# Grep for the marker rather than trusting the exit code: Kit exits 0 after
+# complaining often enough that the code alone proves nothing.
+if [[ $rc -eq 0 && "$out" == *SCENE_OK* ]]; then
+    echo
+    echo "isaac scene: OK — Isaac Sim 6.0.1 booted headless, PhysX stepped, the cube fell"
+    exit 0
+fi
+echo
+if [[ $rc -eq 124 ]]; then
+    echo "isaac scene: FAILED — timed out after ${TIMEOUT}s (first boot compiles shaders;" >&2
+    echo "             re-run to reuse the cache volumes, or raise --timeout)" >&2
+else
+    echo "isaac scene: FAILED — exit $rc, no SCENE_OK in the output above" >&2
+fi
+exit 1
