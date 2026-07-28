@@ -5,10 +5,11 @@
 #
 #   scripts/lerobot_eval.sh [--policy PATH] [--task libero_spatial] [--episodes N]
 #                           [--batch-size N] [--output DIR] [--timeout SEC]
+#                           [--rename-map JSON]
 #
-# This is the command phase0-lerobot/README.md documented and never ran, with
-# three corrections found by reading the installed lerobot 0.4.4 rather than by
-# running it:
+# This is the command phase0-lerobot/README.md documented and never ran. The first
+# three corrections came from reading the installed lerobot 0.4.4; the fourth came
+# from actually running it (t_49f8029d):
 #
 #  1. **The module is `lerobot.scripts.lerobot_eval`, not `lerobot.scripts.eval`.**
 #     0.4.4 renamed every script to a `lerobot_*` prefix (console script:
@@ -22,6 +23,18 @@
 #     A near-zero success rate is the EXPECTED result there: SmolVLA base has not
 #     been trained on LIBERO. That number is still the baseline M4 must beat, and
 #     recording it honestly is the point.
+#  4. **The camera keys do not line up, and lerobot refuses to guess.** The first
+#     real run of this script died in `make_policy` before a single step:
+#
+#       ValueError: Feature mismatch between dataset/environment and policy config.
+#       - Missing features: ['observation.images.camera1', '...camera2', '...camera3']
+#       - Extra features: ['observation.images.image', 'observation.images.image2']
+#
+#     smolvla-450m's config.json declares camera1/2/3; lerobot's LIBERO env offers
+#     `image` (agentview) and `image2` (wrist). `validate_visual_features_consistency`
+#     accepts either direction as a SUBSET, so mapping the two the env has onto
+#     camera1/camera2 passes and camera3 is simply unused. EVAL_RENAME_MAP overrides
+#     it for a policy with different keys; empty disables the flag entirely.
 #
 # Exit codes: 0 the eval ran and a success rate was recorded · 1 it failed · 2 preconditions.
 
@@ -39,6 +52,10 @@ EPISODES="${EVAL_EPISODES:-5}"
 BATCH="${EVAL_BATCH:-}"
 OUTPUT="${EVAL_OUTPUT:-/checkpoints/phase0-lerobot/eval/smolvla-libero-baseline}"
 TIMEOUT="${EVAL_TIMEOUT:-5400}"
+# See correction 4 above. LIBERO's two cameras -> the first two the policy declares.
+# `-` not `:-`, so EVAL_RENAME_MAP='' means "pass no --rename_map at all".
+default_rename_map='{"observation.images.image": "observation.images.camera1", "observation.images.image2": "observation.images.camera2"}'
+RENAME_MAP="${EVAL_RENAME_MAP-$default_rename_map}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -48,7 +65,8 @@ while [[ $# -gt 0 ]]; do
         --batch-size) BATCH="${2:-}"; shift 2 ;;
         --output)     OUTPUT="${2:-}"; shift 2 ;;
         --timeout)    TIMEOUT="${2:-}"; shift 2 ;;
-        -h|--help)    sed -n '2,26p' "$0"; exit 0 ;;
+        --rename-map) RENAME_MAP="${2:-}"; shift 2 ;;
+        -h|--help)    sed -n '2,38p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -87,6 +105,7 @@ echo "policy:   $POLICY"
 echo "env:      libero / $TASK · $EPISODES episodes, batch $BATCH"
 echo "output:   $OUTPUT  (host: $host_output)"
 echo "log:      $log"
+echo "cameras:  ${RENAME_MAP:-<no --rename_map — the env keys must already match the policy>}"
 
 args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
       -v "$NAS_DATASETS:/data"
@@ -97,15 +116,17 @@ args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
       -e HF_HUB_DISABLE_TELEMETRY=1
       -e MUJOCO_GL=egl)
 
+eval_args=(--policy.path="$POLICY"
+           --policy.device=cuda
+           --env.type=libero
+           --env.task="$TASK"
+           --eval.n_episodes="$EPISODES"
+           --eval.batch_size="$BATCH"
+           --output_dir="$OUTPUT")
+[[ -n "$RENAME_MAP" ]] && eval_args+=(--rename_map="$RENAME_MAP")
+
 timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" \
-    python -m lerobot.scripts.lerobot_eval \
-    --policy.path="$POLICY" \
-    --policy.device=cuda \
-    --env.type=libero \
-    --env.task="$TASK" \
-    --eval.n_episodes="$EPISODES" \
-    --eval.batch_size="$BATCH" \
-    --output_dir="$OUTPUT" 2>&1 | tee "$log"
+    python -m lerobot.scripts.lerobot_eval "${eval_args[@]}" 2>&1 | tee "$log"
 rc=${PIPESTATUS[0]}
 
 info="$host_output/eval_info.json"
