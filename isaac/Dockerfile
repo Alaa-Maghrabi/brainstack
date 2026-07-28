@@ -89,6 +89,25 @@ RUN /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps \
         six==1.16.0 \
         pillow==11.0.0
 
+# The six cache paths scripts/isaac_scene.sh and scripts/isaac_harvest.sh mount as
+# named volumes. Named volumes are the right choice there — they inherit the image
+# directory's ownership, so Kit (uid 1234) can write them, where a fresh host bind
+# would be root-owned. But that only holds if the directory EXISTS in the image:
+# for a path the image does not have, docker creates the volume's mountpoint as
+# root:root 0755 instead, and the first boot dies with
+#
+#   SCENE_FAIL: PermissionError: [Errno 13] Permission denied: '/isaac-sim/.cache/warp'
+#
+# Of the six, only /var/cache/hub and .nvidia-omniverse/config ship in the base
+# image. Author the other four here, owned by the user Kit actually runs as.
+RUN mkdir -p /isaac-sim/.cache \
+             /isaac-sim/.nv/ComputeCache \
+             /isaac-sim/.nvidia-omniverse/logs \
+             /isaac-sim/.local/share/ov/data \
+             /isaac-sim/.local/share/ov/pkg \
+    && chown -R isaac-sim:isaac-sim \
+             /isaac-sim/.cache /isaac-sim/.nv /isaac-sim/.nvidia-omniverse /isaac-sim/.local
+
 USER isaac-sim
 
 # Fails the build if that install disturbed numpy or landed a broken wheel —
