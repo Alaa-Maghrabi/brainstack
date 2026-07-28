@@ -143,20 +143,31 @@ fi
 metrics="$(python3 - "$info" "$EPISODES" <<'PY'
 import json, sys
 info = json.load(open(sys.argv[1]))
-agg = info.get("aggregated", {})
+# 0.4.4 writes {"per_task": [...], "per_group": {...}, "overall": {...}}. The key
+# was "aggregated" when this was written from the docs; "overall" is what the
+# installed version actually produces, and reading the file rather than the docs
+# is the whole reason this parser exists. Both are accepted.
+agg = info.get("overall") or info.get("aggregated") or {}
 if "pc_success" not in agg:
-    print("eval_info.json has no aggregated.pc_success", file=sys.stderr)
+    print(f"eval_info.json has no overall.pc_success (top-level keys: "
+          f"{sorted(info)})", file=sys.stderr)
     sys.exit(3)
 # MILESTONES.md defines libero_success_rate as a fraction 0-1; lerobot reports a
 # percentage. Converting here is what keeps the gate metric comparable.
 rate = agg["pc_success"] / 100.0
+# --episodes is per TASK: 5 over libero_spatial's 10 tasks is 50 rollouts. Log
+# what the run actually did, not what was asked for.
+episodes = agg.get("n_episodes", int(sys.argv[2]))
 print(f"SUCCESS_RATE={rate:.4f}")
+print(f"EPISODES={episodes}")
 out = [f"--metric=libero_success_rate={rate:.4f}",
-       f"--metric=episodes={int(sys.argv[2])}"]
+       f"--metric=episodes={episodes}"]
 if "avg_sum_reward" in agg:
     out.append(f"--metric=avg_sum_reward={agg['avg_sum_reward']:.4f}")
 if "eval_s" in agg:
     out.append(f"--metric=eval_seconds={agg['eval_s']:.1f}")
+if isinstance(info.get("per_task"), list):
+    out.append(f"--metric=tasks={len(info['per_task'])}")
 print("METRICS=" + " ".join(out))
 PY
 )"
@@ -165,10 +176,11 @@ if [[ $? -ne 0 ]]; then
     exit 1
 fi
 rate="$(sed -n 's/^SUCCESS_RATE=//p' <<<"$metrics")"
+ran_episodes="$(sed -n 's/^EPISODES=//p' <<<"$metrics")"
 metric_args="$(sed -n 's/^METRICS=//p' <<<"$metrics")"
 
 echo
-echo "closed-loop result: libero_success_rate=$rate over $EPISODES episodes ($TASK)"
+echo "closed-loop result: libero_success_rate=$rate over $ran_episodes episodes ($TASK)"
 echo "eval_info.json:     $info"
 # shellcheck disable=SC2086
 TRACKING_URI="${TRACKING_URI:-http://nas:8610}" scripts/track.sh log \
