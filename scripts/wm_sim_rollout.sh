@@ -109,19 +109,25 @@ out.append(f"--param=model={meta.get('model', 'unknown')}")
 out.append(f"--param=device={meta.get('device', 'unknown')}")
 out.append(f"--param=input_image={frame}")
 out.append("--param=conditioning=isaac_sim_harvest")
-print(" ".join(out))
+# ONE ARGUMENT PER LINE, read back into a bash array. Space-joining them and
+# expanding unquoted looked fine until a real run: Cosmos's metadata says
+# `"model": "Cosmos 3"`, word-splitting cut it in half, and track.py rejected the
+# whole call with "unrecognized arguments: 3" — so the rollout succeeded and
+# nothing was logged, which is precisely the failure MILESTONES.md's
+# "metrics come from a tracked run" rule exists to prevent.
+print("\n".join(out))
 PY
 )"
 if [[ $? -ne 0 ]]; then
     echo "refusing to log: the artifact does not match this run" >&2
     exit 1
 fi
+mapfile -t metric_args <<<"$metrics"
 
 echo
 echo "logging to the tracking service:"
-# shellcheck disable=SC2086
 TRACKING_URI="${TRACKING_URI:-http://nas:8610}" scripts/track.sh log \
-    --run-name "wm-${MODEL}-on-sim" --phase 2 --status pass $metrics
+    --run-name "wm-${MODEL}-on-sim" --phase 2 --status pass "${metric_args[@]}"
 track_rc=$?
 if [[ $track_rc -ne 0 ]]; then
     # By design: track.py never fails a caller, and neither does this. The
