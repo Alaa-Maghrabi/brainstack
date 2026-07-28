@@ -4,7 +4,7 @@
 # 6.0.1 container. SIM ONLY — nothing in this path can reach a real Z1.
 #
 #   scripts/isaac_harvest.sh [--episodes N] [--frames N] [--fps N] [--seed N]
-#                            [--root PATH] [--timeout SEC]
+#                            [--root PATH] [--timeout SEC] [--attempts N]
 #
 # Episodes land on NFS in LeRobot v3.0 format (see isaac/README.md).
 # Exit codes: 0 harvested · 1 the harvest failed · 2 preconditions.
@@ -28,6 +28,9 @@ ROOT="${Z1_HARVEST_ROOT:-/data/lerobot/brainstack/z1_sim_sweep_v0}"
 # Kit's cold boot plus a URDF->USD import plus N episodes. The cache volumes
 # make everything after the first run much quicker.
 TIMEOUT="${Z1_HARVEST_TIMEOUT:-1800}"
+# Kit segfaults intermittently in the RTX stack on this host — see the retry
+# block near the bottom for the measured rate and why retrying is the right call.
+ATTEMPTS="${Z1_HARVEST_ATTEMPTS:-3}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -37,6 +40,7 @@ while [[ $# -gt 0 ]]; do
         --seed)     SEED="${2:-}"; shift 2 ;;
         --root)     ROOT="${2:-}"; shift 2 ;;
         --timeout)  TIMEOUT="${2:-}"; shift 2 ;;
+        --attempts) ATTEMPTS="${2:-}"; shift 2 ;;
         -h|--help)  sed -n '2,12p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -94,24 +98,54 @@ fi
 echo "harvest: episodes=$EPISODES frames=$FRAMES fps=$FPS root=$ROOT"
 echo "seed:    ${SEED:-<unset — drawn from OS entropy, printed by the run below>}"
 echo "log:     $log"
-timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" /opt/brainstack/z1_harvest.py 2>&1 | tee "$log"
-rc=${PIPESTATUS[0]}
+echo "attempts: up to $ATTEMPTS (Kit segfaults in the RTX stack on some runs — see below)"
 
-# The marker, not the exit code: Kit exits 0 after complaining often enough
-# that the code alone proves nothing.
-if [[ $rc -eq 0 ]] && grep -q "HARVEST_OK" "$log"; then
-    echo
-    echo "isaac harvest: OK — $EPISODES episodes written under $ROOT (on NFS)"
-    echo "randomization values are in the log above and in"
-    echo "  \$ROOT/meta/brainstack_domain_randomization.jsonl"
-    grep -m1 "^run seed:" "$log" || true
-    exit 0
-fi
+rc=0
+for attempt in $(seq 1 "$ATTEMPTS"); do
+    [[ $attempt -gt 1 ]] && echo && echo "=== attempt $attempt/$ATTEMPTS ==="
+    timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" /opt/brainstack/z1_harvest.py 2>&1 | tee "$log"
+    rc=${PIPESTATUS[0]}
+
+    # The marker, not the exit code: Kit exits 0 after complaining often enough
+    # that the code alone proves nothing.
+    if [[ $rc -eq 0 ]] && grep -q "HARVEST_OK" "$log"; then
+        echo
+        echo "isaac harvest: OK — $EPISODES episodes written under $ROOT (on NFS)"
+        [[ $attempt -gt 1 ]] && echo "               (on attempt $attempt of $ATTEMPTS)"
+        echo "randomization values are in the log above and in"
+        echo "  \$ROOT/meta/brainstack_domain_randomization.jsonl"
+        grep -m1 "^run seed:" "$log" || true
+        exit 0
+    fi
+
+    # 139 = SIGSEGV. Measured 3 crashes in 5 runs on gpu-worker (driver
+    # 580.173.02, Isaac 6.0.1), always inside libnvidia-rtcore/libnvidia-eglcore
+    # and at a different point each time — after `app ready`, during the URDF
+    # import, or at the camera's first render. Kit also logs "IOMMU is enabled",
+    # which NVIDIA documents as a source of RTX instability under containers.
+    # That is a host/driver fault this repo cannot fix, and the harvest is
+    # idempotent (it rewrites the dataset from scratch), so a bounded retry is
+    # the honest mitigation. It is deliberately LOUD: a silent retry would turn a
+    # 60%-crash-rate stack into one that merely looks slow.
+    if [[ $rc -eq 139 ]] && grep -q "exit code 139" "$log"; then
+        docker rm -f "$name" >/dev/null 2>&1
+        echo
+        echo "isaac harvest: Kit SEGFAULTED in the RTX stack (exit 139) on attempt" >&2
+        echo "               $attempt/$ATTEMPTS — this is the known intermittent" >&2
+        echo "               gpu-worker fault, not a harvest bug. Retrying." >&2
+        continue
+    fi
+    break
+done
+
 echo
 if [[ $rc -eq 124 ]]; then
     docker rm -f "$name" >/dev/null 2>&1
     echo "isaac harvest: FAILED — timed out after ${TIMEOUT}s (first run also pulls a" >&2
     echo "               cold shader cache and converts the URDF; raise --timeout)" >&2
+elif [[ $rc -eq 139 ]]; then
+    echo "isaac harvest: FAILED — Kit segfaulted in the RTX stack on all $ATTEMPTS" >&2
+    echo "               attempts. Full log: $log" >&2
 else
     echo "isaac harvest: FAILED — exit $rc, no HARVEST_OK. Full log: $log" >&2
 fi
