@@ -21,6 +21,9 @@ cd "$repo_root"
 
 BASE_IMAGE="${BRAINSTACK_BASE_IMAGE:-brainstack-base:latest}"
 EXPECT_CAMERAS="${BRAINSTACK_EXPECT_CAMERAS:-2}"
+# ':'-separated check names gpu_verify.py should skip. Read here too, because the
+# host half decides what to pass into the container based on it.
+SKIP="${BRAINSTACK_SKIP:-}"
 NFS_SERVER_EXPECT="${BRAINSTACK_NFS_SERVER:-nas.local}"
 STACKS=(phase0-lerobot openvla worldmodels isaac groot tracking)
 NFS_MOUNTS=(/mnt/nas/projects /mnt/nas/datasets /mnt/nas/checkpoints)
@@ -276,16 +279,29 @@ else
     # USB + V4L2 access so pyrealsense2 can enumerate the cameras. Narrower than
     # the --privileged recipe librealsense's docs suggest: only the usb (189) and
     # video4linux (81) device classes.
-    if [[ -d /dev/bus/usb ]]; then
-        args+=(-v /dev/bus/usb:/dev/bus/usb --device-cgroup-rule 'c 189:* rmw')
+    #
+    # Only wired up when the camera check is actually going to run. RoboLab's
+    # worker lanes reach docker through ~/RoboLab/bin/robolab-docker, which
+    # refuses --device-cgroup-rule and any -v outside its allowed roots, so an
+    # unconditional request makes `docker run` exit 77 before a single GPU check
+    # executes — the whole in-image half then fails for a reason that has nothing
+    # to do with the GPU. `BRAINSTACK_SKIP=pyrealsense2 make verify` is the
+    # agent-runnable form; it verifies everything except the cameras.
+    if [[ ":$SKIP:" == *":pyrealsense2:"* ]]; then
+        warn "pyrealsense2 is skipped — not requesting USB/V4L2 passthrough, so the \
+cameras are NOT verified by this run"
     else
-        warn "/dev/bus/usb missing — the container cannot see USB devices"
+        if [[ -d /dev/bus/usb ]]; then
+            args+=(-v /dev/bus/usb:/dev/bus/usb --device-cgroup-rule 'c 189:* rmw')
+        else
+            warn "/dev/bus/usb missing — the container cannot see USB devices"
+        fi
+        shopt -s nullglob
+        for vid in /dev/video*; do args+=(--device "$vid"); done
+        shopt -u nullglob
+        args+=(--device-cgroup-rule 'c 81:* rmw')
+        [[ -d /run/udev ]] && args+=(-v /run/udev:/run/udev:ro)
     fi
-    shopt -s nullglob
-    for vid in /dev/video*; do args+=(--device "$vid"); done
-    shopt -u nullglob
-    args+=(--device-cgroup-rule 'c 81:* rmw')
-    [[ -d /run/udev ]] && args+=(-v /run/udev:/run/udev:ro)
 
     # NFS: bind the same paths the host half resolved, and tell the container
     # which server they came from.
@@ -298,7 +314,7 @@ else
     args+=(-e "BRAINSTACK_EXPECT_CAMERAS=$EXPECT_CAMERAS")
     args+=(-e "BRAINSTACK_NFS_SERVER=$NFS_SERVER_EXPECT")
     args+=(-e "BRAINSTACK_NFS_PATHS=$(IFS=:; echo "${in_paths[*]}")")
-    [[ -n "${BRAINSTACK_SKIP:-}" ]] && args+=(-e "BRAINSTACK_SKIP=$BRAINSTACK_SKIP")
+    [[ -n "$SKIP" ]] && args+=(-e "BRAINSTACK_SKIP=$SKIP")
 
     if timeout 900 docker "${args[@]}" "$BASE_IMAGE" \
             python /opt/brainstack/gpu_verify.py 2>&1 | sed 's/^/    /'; then
