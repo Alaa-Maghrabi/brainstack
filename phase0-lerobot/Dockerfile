@@ -91,6 +91,34 @@ PY
 ENV LIBERO_CONFIG_PATH=/opt/libero-config \
     LIBERO_DATASETS=/data/libero/datasets \
     LIBERO_ASSETS=/models/libero-assets
+
+# ...except that config.yaml's `assets` key does NOT reach the loader. LIBERO's
+# `get_assets_path()` (libero/libero/__init__.py) never opens the config: it
+# returns `<package>/libero/assets` if that path exists and otherwise calls
+# `download_assets_from_huggingface()`. So the run below, before this shim, said
+#
+#   Local assets not found. Downloading from HuggingFace Hub...
+#   Assets downloaded successfully to /root/.cache/libero/assets
+#
+# — 586 files into a throwaway container layer, on every single eval, exactly the
+# behaviour the NFS pull was meant to prevent.
+#
+# The only hook that function offers is the path it probes, so point it at the
+# NFS mount. The link dangles at build time (the mount arrives at run time), which
+# is why the guard is lexists: os.path.exists follows the link and would be False.
+RUN python - <<'PY'
+import os
+import libero
+
+link = os.path.join(os.path.dirname(libero.__file__), "libero", "assets")
+assert not os.path.lexists(link), (
+    f"{link} already exists — LIBERO now ships its own assets, so this shim is "
+    "obsolete and would shadow them")
+os.symlink(os.environ["LIBERO_ASSETS"], link)
+assert os.path.islink(link)
+print("libero assets ->", os.readlink(link))
+PY
+
 RUN mkdir -p "$LIBERO_CONFIG_PATH" && python - <<'PY'
 import os, yaml
 # Deliberately NOT `from libero.libero import get_default_path_dict`: importing
