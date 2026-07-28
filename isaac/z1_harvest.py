@@ -294,6 +294,7 @@ def main() -> int:
                              features=features, task=TASK)
     steps_per_frame = max(PHYSICS_HZ // FPS, 1)
     randomizations = []
+    captured_frames: list[Path] = []
 
     for episode in range(EPISODES):
         randomization = dr.sample(SEED, episode, n_cubes=2)
@@ -332,7 +333,14 @@ def main() -> int:
         frame_path = Path(ROOT) / "sim_frames" / f"episode_{episode:06d}.png"
         if camera is not None and capture_frame(world, camera, frame_path):
             randomization["sim_frame"] = str(frame_path)
+            captured_frames.append(frame_path)
             print(f"  sim frame: {frame_path} ({CAMERA_RES[0]}x{CAMERA_RES[1]})")
+        elif frame_path.exists():
+            # A frame from an EARLIER harvest at this root. Leaving it would let
+            # `make wm.rollout.sim --episode N` silently condition on a previous
+            # run's scene, which is worse than having no frame at all.
+            frame_path.unlink()
+            print(f"  removed a stale frame from an earlier run: {frame_path}")
 
         t0 = time.perf_counter()
         targets = waypoint_policy(limits, dr.episode_seed(SEED, episode), FRAMES)
@@ -362,10 +370,15 @@ def main() -> int:
     print(f"  {info['total_episodes']} episodes, {info['total_frames']} frames, "
           f"codebase_version={info['codebase_version']}, fps={info['fps']}")
     print(f"  randomization log: {sidecar}")
-    frames = sorted((Path(ROOT) / "sim_frames").glob("*.png")) if CAMERA else []
-    if frames:
-        print(f"  sim frames: {len(frames)} in {Path(ROOT) / 'sim_frames'} "
-              f"(condition a world model on one with `make wm.rollout.sim`)")
+    # What THIS run captured, not what is on disk: globbing the directory counted
+    # a previous run's files, so a harvest whose camera produced one usable frame
+    # still reported five.
+    if captured_frames:
+        episodes_with_frames = [int(p.stem.rsplit("_", 1)[1]) for p in captured_frames]
+        print(f"  sim frames: {len(captured_frames)}/{EPISODES} in "
+              f"{Path(ROOT) / 'sim_frames'} — episodes {episodes_with_frames} "
+              f"(condition a world model on one with `make wm.rollout.sim "
+              f"ARGS=\"--episode {episodes_with_frames[0]}\"`)")
     else:
         print("  sim frames: none — dataset is state-only, so the world-model "
               "rollouts have no sim image to condition on")
