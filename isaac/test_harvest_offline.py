@@ -25,6 +25,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import domain_randomization as dr  # noqa: E402
 import z1_urdf  # noqa: E402
+from z1_harvest import _blank  # noqa: E402  — Isaac-free, imports lazily in main()
 from lerobot_writer import (  # noqa: E402
     CODEBASE_VERSION,
     LeRobotV3Writer,
@@ -137,6 +138,26 @@ def test_two_default_runs_of_the_documented_command_differ():
     first, second = one_run(), one_run()
     assert first != second
     assert not set(first) & set(second), "two default runs shared an episode draw"
+
+
+def test_blank_frames_are_not_mistaken_for_renders():
+    """The defect this replaced: the first real harvest saved four pure-black
+    PNGs and counted them as captured sim frames, because an all-zero
+    512x512x4 buffer is neither None nor size 0."""
+    assert _blank(None)
+    assert _blank(np.zeros((0, 0, 4), dtype=np.uint8))
+    assert _blank(np.zeros((512, 512, 4), dtype=np.uint8))        # black
+    assert _blank(np.full((512, 512, 4), 255, dtype=np.uint8))    # white
+    assert _blank(np.zeros((8, 8, 3), dtype=np.float32))          # float annotator
+
+    # One differing pixel is a render — the test is "carries no scene", not
+    # "looks good".
+    rendered = np.zeros((512, 512, 4), dtype=np.uint8)
+    rendered[0, 0, 0] = 1
+    assert not _blank(rendered)
+
+    rng = np.random.default_rng(0)
+    assert not _blank(rng.integers(0, 256, (64, 64, 4), dtype=np.uint8))
 
 
 def test_randomization_is_reproducible():

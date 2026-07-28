@@ -169,24 +169,55 @@ def add_camera(world):
     return camera
 
 
-def capture_frame(world, camera, path: Path, warmup: int = 8) -> bool:
-    """Render a few frames and save the last one. Never fatal.
+def _blank(rgb) -> bool:
+    """True if the annotator gave back nothing, or a single flat colour.
+
+    An all-black 512x512x4 buffer is not None and its `.size` is not 0, so the
+    old emptiness test passed it straight through to disk. A frame with one
+    distinct pixel value carries no scene either way, so treat both as "not
+    rendered yet".
+    """
+    if rgb is None or getattr(rgb, "size", 0) == 0:
+        return True
+    array = np.asarray(rgb)
+    return bool(array.min() == array.max())
+
+
+def capture_frame(world, camera, path: Path, warmup: int = 8,
+                  max_extra_steps: int = 180) -> bool:
+    """Render until the camera returns an actual image, then save it. Never fatal.
 
     Rendering is the one part of this harvest that needs the RTX path rather
     than just PhysX, so a failure here must not lose the episodes: it degrades
     to a state-only dataset and says so.
+
+    A FIXED warmup is not enough. Each episode rebuilds the stage
+    (`World.clear_instance()` + `create_new_stage()`), and after a rebuild the RTX
+    render product takes far longer to produce pixels than it does on the first
+    stage of the process. With `warmup=8` the first harvest wrote one real 50 KB
+    PNG for episode 0 and four pure-black ones for episodes 1-4 — and reported
+    "sim frames: 5", because black is neither None nor size 0. So step until the
+    frame is non-blank instead of assuming a step count, and treat exhausting the
+    budget as the documented state-only degradation rather than a saved black
+    rectangle.
     """
     from PIL import Image
 
     try:
-        # The RGB annotator needs a few rendered frames before it returns
-        # anything; the first call otherwise comes back empty.
         for _ in range(warmup):
             world.step(render=True)
         rgb = camera.get_rgb()
-        if rgb is None or getattr(rgb, "size", 0) == 0:
-            print("  warn: camera returned no pixels; continuing state-only")
+        extra = 0
+        while _blank(rgb) and extra < max_extra_steps:
+            world.step(render=True)
+            rgb = camera.get_rgb()
+            extra += 1
+        if _blank(rgb):
+            print(f"  warn: camera still blank after {warmup + extra} rendered "
+                  "frames; continuing state-only")
             return False
+        if extra:
+            print(f"  (camera needed {warmup + extra} rendered frames)")
         array = np.asarray(rgb)
         if array.dtype != np.uint8:
             array = (np.clip(array, 0.0, 1.0) * 255).astype(np.uint8)
