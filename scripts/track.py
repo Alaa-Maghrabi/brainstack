@@ -180,6 +180,7 @@ def log_run(run_name: str,
 # Rows look like:
 #   | **M0** | Setup & environment | ... | `pass` | 2026-07-27 | note |
 ROW = re.compile(r"^\|\s*\*{0,2}(M[0-6])\*{0,2}\s*\|(.*)$")
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def parse_milestones(path: Path = MILESTONES_MD) -> list[dict]:
@@ -208,8 +209,17 @@ def parse_milestones(path: Path = MILESTONES_MD) -> list[dict]:
             if low in ("pass", "fail", "partial", "blocked", "not started", "in progress"):
                 status = low
                 break
+        # ...and the Date column is the first cell that looks like a date, or the
+        # em dash the table uses for "no date yet". Published alongside the status
+        # so the dashboard carries every column a gate is judged on, and "does the
+        # UI match the file" is answerable without opening both.
+        date = "—"
+        for cell in cells:
+            if DATE.fullmatch(cell) or cell in ("—", "-"):
+                date = "—" if cell == "-" else cell
+                break
         out.append({"id": m.group(1), "name": cells[0], "status": status,
-                    "cells": cells})
+                    "date": date, "cells": cells})
     return out
 
 
@@ -259,7 +269,7 @@ def publish_milestones(uri: str | None = None) -> bool:
         for row in rows:
             with mlflow.start_run(run_name=f"{row['id']} {row['name']}"):
                 tags = {"milestone": row["id"], "status": row["status"],
-                        "source": "MILESTONES.md"}
+                        "date": row.get("date", "—"), "source": "MILESTONES.md"}
                 commit = git_commit()
                 if commit:
                     tags["git_commit"] = commit
@@ -318,7 +328,7 @@ def main() -> int:
     if args.cmd == "show-milestones":
         rows = parse_milestones()
         for r in rows:
-            print(f"  {r['id']:3s} {r['status']:12s} {r['name']}")
+            print(f"  {r['id']:3s} {r['status']:12s} {r['date']:12s} {r['name']}")
         return 0 if rows else 1
 
     if args.cmd == "milestones":
