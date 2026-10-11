@@ -37,6 +37,7 @@ venv/
 # RoboLab project memory — local, not versioned
 .robolab/MEMORY.md
 .robolab/journal.md
+.robolab/memory/
 
 # Published copy: documentation other than the landing README is not included.
 *.md
