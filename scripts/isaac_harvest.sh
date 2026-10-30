@@ -5,6 +5,12 @@
 #
 #   scripts/isaac_harvest.sh [--episodes N] [--frames N] [--fps N] [--seed N]
 #                            [--root PATH] [--timeout SEC] [--attempts N]
+#                            [--no-camera] [--camera-res WxH] [--mesh-root DIR]
+#
+#   --no-camera       skip the per-episode RGB frame     (Z1_HARVEST_CAMERA=0)
+#   --camera-res WxH  RGB frame size, default 512x512    (Z1_HARVEST_CAMERA_RES)
+#   --mesh-root DIR   host dir of real meshes, mounted read-only at /meshes
+#                     (Z1_MESH_ROOT); unset -> primitive visuals
 #
 # Episodes land on NFS in LeRobot v3.0 format (see isaac/README.md).
 # Exit codes: 0 harvested · 1 the harvest failed · 2 preconditions.
@@ -31,6 +37,11 @@ TIMEOUT="${Z1_HARVEST_TIMEOUT:-1800}"
 # Kit segfaults intermittently in the RTX stack on this host — see the retry
 # block near the bottom for the measured rate and why retrying is the right call.
 ATTEMPTS="${Z1_HARVEST_ATTEMPTS:-3}"
+# Like the seed, these stay empty unless chosen, so z1_harvest.py keeps owning
+# the defaults (camera on, 512x512, primitive visuals).
+CAMERA="${Z1_HARVEST_CAMERA:-}"
+CAMERA_RES="${Z1_HARVEST_CAMERA_RES:-}"
+MESH_ROOT="${Z1_MESH_ROOT:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -41,7 +52,10 @@ while [[ $# -gt 0 ]]; do
         --root)     ROOT="${2:-}"; shift 2 ;;
         --timeout)  TIMEOUT="${2:-}"; shift 2 ;;
         --attempts) ATTEMPTS="${2:-}"; shift 2 ;;
-        -h|--help)  sed -n '2,12p' "$0"; exit 0 ;;
+        --no-camera)  CAMERA=0; shift ;;
+        --camera-res) CAMERA_RES="${2:-}"; shift 2 ;;
+        --mesh-root)  MESH_ROOT="${2:-}"; shift 2 ;;
+        -h|--help)  sed -n '2,16p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -85,6 +99,13 @@ args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g --name "$name"
 # Only forwarded when the caller actually chose a seed; otherwise the harvest
 # draws one and reports it.
 [[ -n "$SEED" ]] && args+=(-e "Z1_HARVEST_SEED=$SEED")
+[[ -n "$CAMERA" ]] && args+=(-e "Z1_HARVEST_CAMERA=$CAMERA")
+[[ -n "$CAMERA_RES" ]] && args+=(-e "Z1_HARVEST_CAMERA_RES=$CAMERA_RES")
+# The host dir is bound read-only at a fixed path; the container only sees /meshes.
+if [[ -n "$MESH_ROOT" ]]; then
+    [[ -d "$MESH_ROOT" ]] || { echo "--mesh-root $MESH_ROOT is not a directory." >&2; exit 2; }
+    args+=(-v "$MESH_ROOT:/meshes:ro" -e "Z1_MESH_ROOT=/meshes")
+fi
 for c in "${caches[@]}"; do args+=(-v "$c"); done
 
 mkdir -p logs
@@ -96,6 +117,8 @@ else
     log="logs/isaac_harvest_$(date +%Y%m%dT%H%M%S).log"
 fi
 echo "harvest: episodes=$EPISODES frames=$FRAMES fps=$FPS root=$ROOT"
+case "$CAMERA" in 0|false|no) cam_txt=off ;; *) cam_txt="on ${CAMERA_RES:-512x512}" ;; esac
+echo "camera:  $cam_txt   meshes: ${MESH_ROOT:-<none - primitive visuals>}"
 echo "seed:    ${SEED:-<unset — drawn from OS entropy, printed by the run below>}"
 echo "log:     $log"
 echo "attempts: up to $ATTEMPTS (Kit segfaults in the RTX stack on some runs — see below)"

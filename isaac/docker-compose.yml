@@ -92,6 +92,11 @@ services:
       # OS entropy and prints it, so two runs randomize differently. Set it to
       # replay a specific harvest.
       Z1_HARVEST_SEED: ${Z1_HARVEST_SEED:-}
+      Z1_HARVEST_CAMERA: ${Z1_HARVEST_CAMERA:-1}
+      Z1_HARVEST_CAMERA_RES: ${Z1_HARVEST_CAMERA_RES:-512x512}
+      # Container-side path; bind the host dir at /meshes yourself (the make
+      # wrapper's --mesh-root does). Empty = primitive visuals.
+      Z1_MESH_ROOT: ${Z1_MESH_ROOT:-}
     restart: "no"
 
   # Long-lived, for phase-3 scene work. Started on demand:

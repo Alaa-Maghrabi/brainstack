@@ -169,8 +169,10 @@ ngc:
   images:
     - name: isaac-sim
       image: nvcr.io/nvidia/isaac-sim
-      tag: "5.1.0"
+      tag: "6.0.1"
       phase: "3 — sim"
       note: >-
         Isaac Sim >=5.1 is mandatory on Blackwell; 4.5 cannot drive 50-series.
-        See AGENTS.md.
+        brainstack builds on 6.0.1, pinned in isaac/Dockerfile to digest
+        sha256:b1c542b2ecc549b3d1ebb78c25664aa3bacba1709e6ad8e0a68e09426d57dedb
+        (linux/amd64). See AGENTS.md.
