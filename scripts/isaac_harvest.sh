@@ -101,10 +101,17 @@ echo "log:     $log"
 echo "attempts: up to $ATTEMPTS (Kit segfaults in the RTX stack on some runs — see below)"
 
 rc=0
+ran=0
+# One log per run, appended per attempt: truncate once here so a rerun with the
+# same --seed neither mixes in nor false-passes the HARVEST_OK grep on an old run.
+: > "$log"
 for attempt in $(seq 1 "$ATTEMPTS"); do
-    [[ $attempt -gt 1 ]] && echo && echo "=== attempt $attempt/$ATTEMPTS ==="
-    timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" /opt/brainstack/z1_harvest.py 2>&1 | tee "$log"
+    ran=$attempt
+    echo | tee -a "$log"
+    echo "=== attempt $attempt/$ATTEMPTS ===" | tee -a "$log"
+    timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" /opt/brainstack/z1_harvest.py 2>&1 | tee -a "$log"
     rc=${PIPESTATUS[0]}
+    echo "=== attempt $attempt/$ATTEMPTS exit code: $rc ===" | tee -a "$log"
 
     # The marker, not the exit code: Kit exits 0 after complaining often enough
     # that the code alone proves nothing.
@@ -127,7 +134,9 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
     # idempotent (it rewrites the dataset from scratch), so a bounded retry is
     # the honest mitigation. It is deliberately LOUD: a silent retry would turn a
     # 60%-crash-rate stack into one that merely looks slow.
-    if [[ $rc -eq 139 ]] && grep -q "exit code 139" "$log"; then
+    # The code alone decides: Kit's breakpad line ("terminating this process with
+    # exit code 139") is not guaranteed to be printed before it dies.
+    if [[ $rc -eq 139 ]]; then
         docker rm -f "$name" >/dev/null 2>&1
         echo
         echo "isaac harvest: Kit SEGFAULTED in the RTX stack (exit 139) on attempt" >&2
@@ -144,8 +153,8 @@ if [[ $rc -eq 124 ]]; then
     echo "isaac harvest: FAILED — timed out after ${TIMEOUT}s (first run also pulls a" >&2
     echo "               cold shader cache and converts the URDF; raise --timeout)" >&2
 elif [[ $rc -eq 139 ]]; then
-    echo "isaac harvest: FAILED — Kit segfaulted in the RTX stack on all $ATTEMPTS" >&2
-    echo "               attempts. Full log: $log" >&2
+    echo "isaac harvest: FAILED — Kit segfaulted in the RTX stack after $ran attempt(s) (limit $ATTEMPTS)." >&2
+    echo "               Full log: $log" >&2
 else
     echo "isaac harvest: FAILED — exit $rc, no HARVEST_OK. Full log: $log" >&2
 fi
