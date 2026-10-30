@@ -126,7 +126,7 @@ mapfile -t metric_args <<<"$metrics"
 
 echo
 echo "logging to the tracking service:"
-TRACKING_URI="${TRACKING_URI:-http://nas:8610}" scripts/track.sh log \
+scripts/track.sh log \
     --run-name "wm-${MODEL}-on-sim" --phase 2 --status pass "${metric_args[@]}"
 track_rc=$?
 if [[ $track_rc -ne 0 ]]; then

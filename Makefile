@@ -31,8 +31,9 @@ TRACKING_IMAGE ?= brainstack-tracking:latest
 # stack that does NOT build FROM $(BASE_IMAGE) — isaacsim 6.0 requires python
 # 3.12 and the base is 3.11. See isaac/README.md.
 ISAAC_IMAGE    ?= brainstack-isaac:latest
-# The NAS on the tailnet — reachable with gpu-worker powered off, which is the point.
-TRACKING_URI   ?= http://nas:8610
+# TRACKING_URI has no default here: scripts/track.py probes nas then 127.0.0.1.
+# It is forwarded only when the caller set it (env, .env or `make X=...`).
+TRACKING_URI_PASS = $(if $(TRACKING_URI),TRACKING_URI=$(TRACKING_URI))
 
 # Inspected read-only by isaac.check; belongs to the RoboLab project, never modified.
 ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
@@ -144,18 +145,18 @@ tracking.down: ## Stop the locally-running tracking stack
 	cd tracking && docker compose down
 
 tracking.ping: ## Is the tracking service answering?
-	@TRACKING_URI=$(TRACKING_URI) scripts/track.sh ping
+	@$(TRACKING_URI_PASS) scripts/track.sh ping
 
 tracking.milestones: ## Publish MILESTONES.md gates M0–M6 to the tracking UI
-	@TRACKING_URI=$(TRACKING_URI) scripts/track.sh milestones
+	@$(TRACKING_URI_PASS) scripts/track.sh milestones
 
 tracking.testrun: ## Log the phase-0 smokes' real metrics, proving the logging path
-	@TRACKING_URI=$(TRACKING_URI) scripts/track.sh --help >/dev/null 2>&1 || true
-	@TRACKING_URI=$(TRACKING_URI) TRACKING_IMAGE=$(TRACKING_IMAGE) \
+	@$(TRACKING_URI_PASS) scripts/track.sh --help >/dev/null 2>&1 || true
+	@$(TRACKING_URI_PASS) TRACKING_IMAGE=$(TRACKING_IMAGE) \
 		docker run --rm --network host \
 		-v $(PWD):/repo:ro \
 		-v /mnt/nas/checkpoints/brainstack:/checkpoints:ro \
-		-e TRACKING_URI=$(TRACKING_URI) -w /repo \
+		$(if $(TRACKING_URI),-e TRACKING_URI=$(TRACKING_URI)) -w /repo \
 		--entrypoint python $(TRACKING_IMAGE) /repo/scripts/tracking_testrun.py
 
 isaac.check: ## Isaac readiness: versions, backend policy, optional headless scene
@@ -205,11 +206,11 @@ wm.shell: ## Interactive shell in the worldmodels image, NFS mounted
 		$(WORLDMODELS_IMAGE) bash
 
 lerobot.eval: ## Closed-loop LIBERO eval of SmolVLA (GPU) -> success rate + tracking
-	@LEROBOT_IMAGE=$(LEROBOT_IMAGE) TRACKING_URI=$(TRACKING_URI) \
+	@LEROBOT_IMAGE=$(LEROBOT_IMAGE) $(TRACKING_URI_PASS) \
 		bash scripts/lerobot_eval.sh $(ARGS)
 
 wm.rollout.sim: ## World-model rollout conditioned on a HARVESTED SIM FRAME (GPU)
-	@TRACKING_URI=$(TRACKING_URI) bash scripts/wm_sim_rollout.sh $(ARGS)
+	@$(TRACKING_URI_PASS) bash scripts/wm_sim_rollout.sh $(ARGS)
 
 lerobot.shell: ## Interactive shell in the phase0-lerobot image, NFS mounted
 	docker run --rm -it --platform linux/amd64 --gpus all \

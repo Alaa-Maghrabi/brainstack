@@ -26,8 +26,10 @@ fi
 
 args=(run --rm --network host
       -v "$repo_root:/repo:ro"
-      -e "TRACKING_URI=${TRACKING_URI:-http://nas:8610}"
       -w /repo)
+# Forward only a caller-set endpoint; otherwise track.py reads /repo/.env or
+# probes its candidates (127.0.0.1 reaches the host under --network host).
+[[ -n "${TRACKING_URI:-}" ]] && args+=(-e "TRACKING_URI=$TRACKING_URI")
 # Artifact logging needs to read the NFS store; mount it when it exists.
 [[ -d /mnt/nas/checkpoints/brainstack ]] && \
     args+=(-v /mnt/nas/checkpoints/brainstack:/checkpoints:ro)

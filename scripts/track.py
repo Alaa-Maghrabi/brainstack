@@ -30,8 +30,8 @@ Usage:
     # is the service actually up?
     python3 scripts/track.py ping
 
-The endpoint comes from TRACKING_URI, else .env's TRACKING_URI, else the
-tailnet default in DEFAULT_URI.
+The endpoint comes from TRACKING_URI (used strictly, even if dead), else .env's
+TRACKING_URI (also strict), else the first of CANDIDATE_URIS that answers /health.
 """
 
 from __future__ import annotations
@@ -45,16 +45,18 @@ import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-# The NAS on the tailnet. Works with gpu-worker powered off, which is the point.
-DEFAULT_URI = "http://nas:8610"
+# Probed in order when nothing is configured: the NAS on the tailnet (works with
+# gpu-worker powered off), then the service published on this host.
+CANDIDATE_URIS = ["http://nas:8610", "http://127.0.0.1:8610"]
 MILESTONES_MD = REPO_ROOT / "MILESTONES.md"
 MILESTONE_EXPERIMENT = "brainstack-milestones"
 RUN_EXPERIMENT = "brainstack-runs"
 
 
-def tracking_uri() -> str:
+def _configured_uri() -> tuple[str, str] | None:
+    """(uri, source) when the caller pinned an endpoint, else None."""
     if os.environ.get("TRACKING_URI"):
-        return os.environ["TRACKING_URI"]
+        return os.environ["TRACKING_URI"], "TRACKING_URI env"
     env = REPO_ROOT / ".env"
     if env.exists():
         for line in env.read_text().splitlines():
@@ -62,8 +64,22 @@ def tracking_uri() -> str:
             if line.startswith("TRACKING_URI=") and not line.startswith("#"):
                 value = line.split("=", 1)[1].strip().strip('"').strip("'")
                 if value:
-                    return value
-    return DEFAULT_URI
+                    return value, ".env TRACKING_URI"
+    return None
+
+
+def tracking_uri() -> str:
+    """An explicit endpoint is used strictly; otherwise probe CANDIDATE_URIS."""
+    configured = _configured_uri()
+    if configured:
+        return configured[0]
+    for uri in CANDIDATE_URIS:
+        if ping(uri, timeout=2.0):
+            _warn(f"using {uri} (first candidate that answered /health)")
+            return uri
+    # Nothing answers: hand back the first so callers' DOWN messages name it.
+    _warn(f"no candidate answered ({', '.join(CANDIDATE_URIS)}); using {CANDIDATE_URIS[0]}")
+    return CANDIDATE_URIS[0]
 
 
 def _warn(msg: str) -> None:
@@ -318,12 +334,17 @@ def main() -> int:
     sub.add_parser("show-milestones", help="parse MILESTONES.md and print, no network")
 
     args = ap.parse_args()
-    uri = args.uri or tracking_uri()
 
     if args.cmd == "ping":
-        up = ping(uri)
-        print(f"{uri}: {'up' if up else 'DOWN'}")
-        return 0 if up else 1
+        pinned = (args.uri, "--uri") if args.uri else _configured_uri()
+        # Pinned endpoint: that one only. Otherwise show every candidate tried.
+        tried = [pinned[0]] if pinned else CANDIDATE_URIS
+        results = [(u, ping(u)) for u in tried]
+        for u, up in results:
+            print(f"{u}: {'up' if up else 'DOWN'}")
+        return 0 if any(up for _, up in results) else 1
+
+    uri = args.uri or tracking_uri()
 
     if args.cmd == "show-milestones":
         rows = parse_milestones()

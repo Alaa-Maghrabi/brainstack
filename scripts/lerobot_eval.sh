@@ -183,7 +183,7 @@ echo
 echo "closed-loop result: libero_success_rate=$rate over $ran_episodes episodes ($TASK)"
 echo "eval_info.json:     $info"
 # shellcheck disable=SC2086
-TRACKING_URI="${TRACKING_URI:-http://nas:8610}" scripts/track.sh log \
+scripts/track.sh log \
     --run-name "smolvla-libero-closed-loop" --phase 4 --status pass \
     $metric_args \
     --param "policy=$POLICY" --param "env=libero/$TASK" \
