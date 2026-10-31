@@ -15,6 +15,7 @@ Needs numpy, pandas and pyarrow; the Isaac image installs all three.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import tempfile
@@ -168,6 +169,18 @@ def test_randomization_is_reproducible():
 
 
 # ------------------------------------------------------------------- z1 import
+def _check_cylinder(link, radius, length, xyz, rpy):
+    """The added collision on `link` must be the derived cylinder, not any shape."""
+    name = link.get("name")
+    cyl = link.find("collision/geometry/cylinder")
+    origin = link.find("collision/origin")
+    assert cyl is not None, f"{name}: no added collision cylinder"
+    assert np.isclose(float(cyl.get("radius")), radius), (name, cyl.get("radius"))
+    assert np.isclose(float(cyl.get("length")), length), (name, cyl.get("length"))
+    assert np.allclose([float(v) for v in origin.get("xyz").split()], xyz), (name, origin.get("xyz"))
+    assert np.allclose([float(v) for v in origin.get("rpy").split()], rpy), (name, origin.get("rpy"))
+
+
 def test_urdf_prepare_is_self_contained():
     import xml.etree.ElementTree as ET
 
@@ -181,13 +194,27 @@ def test_urdf_prepare_is_self_contained():
 
         revolute = [j.get("name") for j in root.findall("joint") if j.get("type") == "revolute"]
         assert revolute == z1_urdf.JOINT_NAMES, revolute
-        # The physics must survive the rewrite untouched — collisions are what
-        # makes this a usable arm rather than a kinematic drawing.
+        # The physics must survive the rewrite — collisions are what make this
+        # a usable arm rather than a kinematic drawing. link01 and link05 ship
+        # without any, so the rewrite patches each with a derived cylinder and
+        # reports it.
         collisions = sum(len(link.findall("collision")) for link in root.findall("link"))
-        assert collisions == 8, collisions
-        assert gaps["links_visuals_substituted"] == ["link00", "link02", "link03",
-                                                     "link04", "link06"]
-        assert gaps["links_without_collision"] == ["link01", "link05"]
+        assert collisions == 10, collisions
+        assert gaps["links_visuals_substituted"] == ["link00", "link01", "link02",
+                                                     "link03", "link04", "link05",
+                                                     "link06"]
+        assert gaps["links_left_invisible"] == []
+        assert gaps["links_collision_added"] == ["link01", "link05"]
+        assert gaps["links_without_collision"] == []
+
+        # The patched cylinders must be the derived ones: length and centre from
+        # the joint origins each link spans, radius from the neighbouring links,
+        # rpy rotating the cylinder's +Z axis onto the link axis.
+        links = {link.get("name"): link for link in root.findall("link")}
+        _check_cylinder(links["link01"], radius=0.0325, length=0.045,
+                        xyz=(0.0, 0.0, 0.0225), rpy=(0.0, 0.0, 0.0))
+        _check_cylinder(links["link05"], radius=0.0325, length=0.0492,
+                        xyz=(0.0246, 0.0, 0.0), rpy=(0.0, math.pi / 2, 0.0))
 
 
 def test_joint_limits_match_unitrees_urdf():

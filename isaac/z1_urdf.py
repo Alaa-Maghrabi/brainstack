@@ -15,13 +15,21 @@ built ROS workspace. This stack has no ROS and vendors no meshes (see
 assumed: **every collision shape in that URDF is a primitive cylinder**, so the
 physics is complete without meshes and only appearance is at stake. The rewrite
 replaces each unresolvable mesh visual with that link's own collision
-primitives, and reports exactly what it substituted so the gap is recorded
-rather than silently absorbed.
+primitives, and reports exactly what it substituted or added so the gap is
+recorded rather than silently absorbed.
+
+One pre-existing physics hole besides: link01 and link05 ship with an inertial
+block but no collision shape at all, so the arm would pass straight through
+anything they should stop on. `prepare_urdf()` patches each with a primitive
+cylinder spanning the joint origins the link connects — length and centre from
+that span, radius from the neighbouring links' cylinders — and reports the
+addition under `links_collision_added`.
 """
 
 from __future__ import annotations
 
 import copy
+import math
 import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -54,28 +62,147 @@ def _mesh_is_resolvable(filename: str, mesh_root: Path | None) -> bool:
     return len(rel) == 2 and (mesh_root / rel[1]).exists()
 
 
+def _child_joint_origin(root, link_name):
+    """The xyz of the first joint that leaves `link_name`, in the link's own
+    frame — the vector from the link frame to where the next link begins.
+    None if the link has no child joint, so there is no span to measure."""
+    for joint in root.findall("joint"):
+        parent = joint.find("parent")
+        if parent is not None and parent.get("link") == link_name:
+            origin = joint.find("origin")
+            if origin is None:
+                return (0.0, 0.0, 0.0)
+            return tuple(float(v) for v in origin.get("xyz", "0 0 0").split())
+    return None
+
+
+def _adjacent_links(root, link_name):
+    """The links joined to `link_name` on either side — a patched link should
+    carry the same radius its neighbours do."""
+    names = []
+    for joint in root.findall("joint"):
+        parent, child = joint.find("parent"), joint.find("child")
+        if parent is None or child is None:
+            continue
+        if child.get("link") == link_name:
+            names.append(parent.get("link"))
+        if parent.get("link") == link_name:
+            names.append(child.get("link"))
+    return names
+
+
+def _mode(values):
+    """Most common value, ties broken by first occurrence — deterministic."""
+    counts, order = {}, []
+    for v in values:
+        if v not in counts:
+            counts[v] = 0
+            order.append(v)
+        counts[v] += 1
+    best = order[0]
+    for v in order[1:]:
+        if counts[v] > counts[best]:
+            best = v
+    return best
+
+
+def _collision_radius(root, link_name):
+    """Radius for a link that ships none: the most common cylinder radius among
+    its adjacent links, falling back to the most common in the whole file.
+    Read from the file, so a different Z1 revision gets a size that matches it."""
+    radii = [float(c.get("radius"))
+             for link in root.findall("link")
+             if link.get("name") in _adjacent_links(root, link_name)
+             for c in link.iter("cylinder")]
+    if not radii:
+        radii = [float(c.get("radius")) for c in root.iter("cylinder")]
+    if not radii:
+        return None
+    return _mode(radii)
+
+
+# A URDF cylinder's axis is +Z; these rotate +Z onto the axis a link spans.
+_AXIS_RPY = {
+    (0, 0, 1): (0.0, 0.0, 0.0),
+    (0, 0, -1): (math.pi, 0.0, 0.0),
+    (1, 0, 0): (0.0, math.pi / 2, 0.0),
+    (-1, 0, 0): (0.0, -math.pi / 2, 0.0),
+    (0, 1, 0): (math.pi / 2, 0.0, 0.0),
+    (0, -1, 0): (-math.pi / 2, 0.0, 0.0),
+}
+
+
+def _fmt_num(value):
+    """repr() minus a trailing '.0', matching how the file writes '0' vs '0.045'."""
+    text = repr(value)
+    return text[:-2] if text.endswith(".0") else text
+
+
+def _derive_collision_cylinder(root, link_name, radius):
+    """A collision cylinder spanning the joint origin the link connects to —
+    length and centre from the span, axis and rpy from its dominant direction,
+    radius from the neighbours. None when the span or the radius cannot be
+    read from the file; a missing shape is reported, never invented."""
+    vec = _child_joint_origin(root, link_name)
+    if radius is None or vec is None:
+        return None
+    length = math.sqrt(sum(v * v for v in vec))
+    if length == 0.0:
+        return None
+    axis_index = max(range(3), key=lambda i: abs(vec[i]))
+    axis = [0, 0, 0]
+    axis[axis_index] = 1 if vec[axis_index] >= 0 else -1
+    collision = ET.Element("collision")
+    origin = ET.SubElement(collision, "origin")
+    origin.set("rpy", " ".join(_fmt_num(v) for v in _AXIS_RPY[tuple(axis)]))
+    origin.set("xyz", " ".join(_fmt_num(v / 2.0) for v in vec))
+    geometry = ET.SubElement(collision, "geometry")
+    cylinder = ET.SubElement(geometry, "cylinder")
+    cylinder.set("radius", _fmt_num(radius))
+    cylinder.set("length", _fmt_num(length))
+    return collision
+
+
+def _insert_collision(link, collision):
+    # The URDF schema wants <collision> before <inertial>; append when absent.
+    inertial = link.find("inertial")
+    if inertial is not None:
+        link.insert(list(link).index(inertial), collision)
+    else:
+        link.append(collision)
+
+
 def prepare_urdf(dest_dir: str | Path, src: str | Path = VENDORED_URDF,
                  mesh_root: Path | None = None) -> tuple[Path, dict]:
     """Write an import-ready copy of the URDF into `dest_dir`.
 
-    Returns `(path, gaps)` where `gaps` records what had to be substituted:
-    `{"links_visuals_substituted": [...], "links_without_collision": [...]}`.
-    Both belong in the run log — a "coarse import" that does not say where it is
-    coarse is just an undocumented one.
+    Returns `(path, gaps)` where `gaps` records what had to be substituted or
+    added: `{"links_visuals_substituted": [...], "links_collision_added":
+    [...], "links_without_collision": [...]}`. All of it belongs in the run
+    log — a "coarse import" that does not say where it is coarse is just an
+    undocumented one.
     """
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     tree = ET.parse(src)
     root = tree.getroot()
 
-    substituted, dropped, no_collision = [], [], []
+    substituted, dropped, added, no_collision = [], [], [], []
     for link in root.findall("link"):
         name = link.get("name")
         collisions = link.findall("collision")
         if link.find("inertial") is not None and not collisions:
             # Pre-existing in Unitree's file, not caused by this rewrite — but a
-            # dynamic link the solver cannot collide with is worth naming.
-            no_collision.append(name)
+            # dynamic link the solver cannot collide with is a hole in the
+            # physics, so patch it with a cylinder spanning its joint origins.
+            # If that cannot be derived, name the gap instead of inventing one.
+            cylinder = _derive_collision_cylinder(root, name, _collision_radius(root, name))
+            if cylinder is None:
+                no_collision.append(name)
+            else:
+                _insert_collision(link, cylinder)
+                added.append(name)
+                collisions = link.findall("collision")
 
         mesh_visuals = [v for v in link.findall("visual")
                         if v.find("geometry/mesh") is not None
@@ -104,6 +231,7 @@ def prepare_urdf(dest_dir: str | Path, src: str | Path = VENDORED_URDF,
         "mesh_root": str(mesh_root) if mesh_root else None,
         "links_visuals_substituted": substituted,
         "links_left_invisible": dropped,
+        "links_collision_added": added,
         "links_without_collision": no_collision,
     }
     return out, gaps
