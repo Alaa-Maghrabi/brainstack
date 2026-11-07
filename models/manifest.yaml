@@ -38,6 +38,26 @@ entries:
         any redistribution.
       url: https://huggingface.co/lerobot/smolvla_base
 
+  - name: smolvla-libero
+    repo: HuggingFaceVLA/smolvla_libero
+    repo_type: model
+    revision: 6721902bc4d61e50a3bfdb11dfb4cb626f05d102
+    gated: false           # VERIFIED ungated 2026-11-07 (model_info.gated == False)
+    default: false         # reference checkpoint for the eval harness, opt in
+    phase: "4 — eval-harness reference (LIBERO-finetuned SmolVLA)"
+    approx_size_gib: 1.13
+    license:
+      id: apache-2.0
+      url: https://huggingface.co/HuggingFaceVLA/smolvla_libero
+    note: >-
+      SmolVLA fine-tuned on LIBERO by Hugging Face (base_model lerobot/smolvla_base).
+      Its config.json declares the LIBERO env's native keys
+      observation.images.image / image2 (3x256x256) + state [8] -> action [7], so
+      it evaluates with an EMPTY --rename-map. A harness check for
+      `make lerobot.eval`, not the M4 baseline (that stays un-finetuned
+      smolvla-450m). lerobot/smolvla_libero (a24f1f38, camera1/camera2 keys,
+      2026-10) is the newer sibling, not used here.
+
   - name: libero
     repo: lerobot/libero
     repo_type: dataset
