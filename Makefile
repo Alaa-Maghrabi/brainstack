@@ -45,7 +45,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         lerobot.build lerobot.smoke lerobot.shell lerobot.eval lerobot.train \
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell wm.rollout.sim \
         openvla.build openvla.smoke openvla.shell \
-        groot.build groot.smoke groot.shell \
+        groot.build groot.smoke groot.shell groot.train groot.eval groot.test \
         reasoner.build reasoner.smoke reasoner.test reasoner.shell \
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.test \
@@ -149,6 +149,17 @@ groot.build: ## Build the GR00T N1.7-3B image (pinned Isaac-GR00T commit — see
 
 groot.smoke: ## GR00T N1.7-3B: one synthetic obs -> one action chunk -> NFS + tracking
 	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_smoke.sh $(ARGS)
+
+groot.train: ## Fine-tune GR00T N1.7 on lerobot/libero (GPU) -> checkpoint on NFS + tracking
+	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_train.sh $(ARGS)
+
+groot.eval: ## Closed-loop LIBERO eval of a GR00T checkpoint (GPU) -> success rate + tracking
+	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_eval.sh $(ARGS)
+
+groot.test: ## Offline: the LeRobot-v3 bridge on a synthetic dataset (in-image) + wrapper logic (host)
+	docker run --rm --platform linux/amd64 $(GROOT_IMAGE) \
+		python /opt/brainstack/test_libero_v3_offline.py
+	@python3 scripts/test_groot_wrappers.py
 
 groot.shell: ## Interactive shell in the GR00T image, NFS mounted
 	docker run --rm -it --platform linux/amd64 --gpus all \

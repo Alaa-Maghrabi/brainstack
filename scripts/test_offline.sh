@@ -9,6 +9,9 @@
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
 #               the Cosmos-Reason2 smoke judges its reply by)
+#   groot       scripts/test_groot_wrappers.py (host, shimmed docker) and
+#               groot/test_libero_v3_offline.py inside brainstack-groot (the
+#               LeRobot-v3 bridge the fine-tune reads the NFS dataset through)
 #
 # Each check prints exactly one PASS/FAIL line, or SKIP when its container
 # image has not been built yet — a skip is not a failure. The script exits
@@ -24,6 +27,7 @@ cd "$repo_root"
 
 WORLDMODELS_IMAGE="${WORLDMODELS_IMAGE:-brainstack-worldmodels:latest}"
 ISAAC_IMAGE="${ISAAC_IMAGE:-brainstack-isaac:latest}"
+GROOT_IMAGE="${GROOT_IMAGE:-brainstack-groot:latest}"
 # M0..M6 — one gate per phase, MILESTONES.md.
 EXPECT_GATES=7
 
@@ -101,6 +105,32 @@ if rs_out="$(timeout 120 python3 reasoner/test_subgoals_offline.py 2>&1)"; then
 else
     fail "reasoner: test_subgoals_offline.py failed"
     printf '%s\n' "$rs_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 6. groot (host) — train/eval wrapper logic: run names, metrics, the blocked
+#    path for the gated backbone, the fresh-artifact guard. Never SKIPs.
+# --------------------------------------------------------------------------- #
+if gw_out="$(timeout 300 python3 scripts/test_groot_wrappers.py 2>&1)"; then
+    pass "groot: test_groot_wrappers.py ok — $(printf '%s\n' "$gw_out" | grep -oE 'Ran [0-9]+ tests')"
+else
+    fail "groot: test_groot_wrappers.py failed"
+    printf '%s\n' "$gw_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 7. groot (in-image) — the LeRobot-v3 bridge on a synthetic dataset: view,
+#    index/timestamp slicing, gripper remap, upstream loader API. Needs av +
+#    pyarrow + gr00t, so it runs in the image and SKIPs until it is built.
+# --------------------------------------------------------------------------- #
+if ! timeout 60 docker image inspect "$GROOT_IMAGE" >/dev/null 2>&1; then
+    skip "groot: $GROOT_IMAGE not built yet (make groot.build)"
+elif gv_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        "$GROOT_IMAGE" python /opt/brainstack/test_libero_v3_offline.py 2>&1)"; then
+    pass "groot: test_libero_v3_offline.py ok — $(printf '%s\n' "$gv_out" | grep -oE 'Ran [0-9]+ tests')"
+else
+    fail "groot: test_libero_v3_offline.py failed in $GROOT_IMAGE"
+    printf '%s\n' "$gv_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #
