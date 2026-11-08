@@ -11,3 +11,8 @@
 # asserts the exact build.
 torch==2.8.0
 torchvision==0.23.0
+# Held since requirements-libero.txt installs leaf packages WITH their deps:
+# numpy is the robosuite-1.4/mujoco/numba-0.61 era pin requirements.txt chose,
+# and transformers is Isaac-GR00T's exact pin (Qwen3-VL needs >= 4.57).
+numpy==1.26.4
+transformers==4.57.3

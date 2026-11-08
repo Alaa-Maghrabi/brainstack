@@ -1,0 +1,40 @@
+# groot — what `make groot.train` / `make groot.eval` need ON TOP of requirements.txt.
+#
+# Installed in two tiers (see Dockerfile):
+#   1. this file, WITH dependencies, under constraints.txt — leaf packages whose
+#      metadata is honest;
+#   2. hf-libero / robosuite / robomimic / bddl with --no-deps — their metadata
+#      over-declares (robosuite wants the non-headless opencv-python, hf-libero
+#      wants transformers+wandb, robomimic wants tensorboard, bddl wants pytest
+#      and jupytext). Everything they really import is listed here instead, and
+#      the build imports them to prove the list is complete.
+# Versions are the ones proven in the phase0-lerobot image (same base), except
+# numba, which must pair with this image's numpy 1.26.4 (lerobot has numpy 2.2).
+#
+# --- training: upstream's dataset path and experiment.py imports -------------
+# PyAV decodes the v3.0 mp4s (LeRobot encodes AV1/libsvtav1; the wheel bundles
+# FFmpeg with dav1d). Chosen over upstream's torchcodec 0.8.0, which pairs with
+# torch 2.9 and would not load against the base's 2.8.
+av==15.1.0
+# pandas' parquet engine, for the data/episodes/tasks parquet files.
+pyarrow==20.0.0
+# gr00t/experiment/experiment.py does `import wandb` at module level even with
+# use_wandb=False. Never configured, never logs in (WANDB_MODE=disabled).
+wandb==0.19.11
+# --- closed-loop eval: upstream's LIBERO gym env ---------------------------
+gymnasium==1.3.0
+mujoco==3.8.1
+# robosuite 1.4.0 imports numba unconditionally; 0.61.x is the numpy<2.2 line.
+numba==0.61.2
+llvmlite==0.44.0
+# robosuite's EGL device probe. The hf- fork builds under cmake 4 (the original
+# needs CMAKE_POLICY_VERSION_MINIMUM=3.5, set in the Dockerfile anyway).
+hf-egl-probe==1.0.2
+# hf-libero's real imports (benchmark/envs/utils)
+easydict==1.13
+future==1.0.0
+hydra-core==1.3.4
+thop==0.1.1.post2209072238
+matplotlib==3.10.3
+h5py==3.16.0
+networkx

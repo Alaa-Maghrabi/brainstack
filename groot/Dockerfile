@@ -31,7 +31,23 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HF_HUB_DISABLE_TELEMETRY=1 \
     GR00T_COMMIT=${GR00T_COMMIT}
 
-COPY constraints.txt requirements.txt /tmp/
+# MuJoCo offscreen rendering for the LIBERO closed-loop eval (EGL on the GPU,
+# OSMesa as the CPU fallback) and the toolchain hf-egl-probe's setup.py compiles
+# with. Same block as phase0-lerobot/Dockerfile; cmake comes from the conda base.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        libegl1 \
+        libegl1-mesa-dev \
+        libgl1-mesa-dev \
+        libgl1-mesa-dri \
+        libgles2-mesa-dev \
+        libglew2.2 \
+        libosmesa6 \
+        libosmesa6-dev \
+        patchelf \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY constraints.txt requirements.txt requirements-libero.txt /tmp/
 RUN pip install --no-cache-dir -c /tmp/constraints.txt -r /tmp/requirements.txt
 
 # Fetched through the GitHub API asset endpoint and checked against the digest
@@ -50,8 +66,54 @@ RUN curl -fsSL --retry 5 --retry-delay 10 -H "Accept: application/octet-stream" 
 # inference code parses as 3.11 and the smoke proves it runs; README.md has the
 # audit. Both flags are deliberate, not a way to paper over a conflict.
 RUN pip install --no-cache-dir --no-deps --ignore-requires-python \
-        "gr00t @ git+https://github.com/NVIDIA/Isaac-GR00T.git@${GR00T_COMMIT}" \
-    && rm /tmp/constraints.txt /tmp/requirements.txt
+        "gr00t @ git+https://github.com/NVIDIA/Isaac-GR00T.git@${GR00T_COMMIT}"
+
+# Fine-tune + LIBERO eval dependencies, two tiers (requirements-libero.txt says
+# why): honest leaf packages WITH deps under the constraints, then the four
+# LIBERO packages whose metadata over-declares with --no-deps. The constraints
+# now also pin numpy (robosuite/mujoco/numba era) and transformers so nothing in
+# this graph can move them either. CMAKE_POLICY_VERSION_MINIMUM: the egl_probe
+# CMakeLists declares 2.8.12 and the base's cmake 4.0.3 refuses <3.5.
+RUN CMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    pip install --no-cache-dir -c /tmp/constraints.txt -r /tmp/requirements-libero.txt \
+    && pip install --no-cache-dir --no-deps \
+        hf-libero==0.1.4 robosuite==1.4.0 robomimic==0.2.0 bddl==1.0.1 \
+    && rm /tmp/constraints.txt /tmp/requirements.txt /tmp/requirements-libero.txt
+
+# LIBERO refuses to be imported unattended: with no config.yaml, `import
+# libero.libero` PROMPTS on stdin and dies with EOFError in a container, which
+# would hang every eval. Written at build time, same shim as phase0-lerobot.
+# `assets` is NOT read from the config by LIBERO: get_assets_path() probes
+# <pkg>/libero/assets and otherwise downloads ~400 MiB per run, so that path is
+# a symlink onto the NFS copy (manifest entry libero-assets). It dangles at build
+# time (the mount arrives at run time), hence lexists.
+ENV LIBERO_CONFIG_PATH=/opt/libero-config \
+    LIBERO_DATASETS=/data/libero/datasets \
+    LIBERO_ASSETS=/models/libero-assets \
+    MUJOCO_GL=egl \
+    WANDB_MODE=disabled
+RUN python - <<'PY'
+import os
+import libero
+link = os.path.join(os.path.dirname(libero.__file__), "libero", "assets")
+assert not os.path.lexists(link), f"{link} exists — LIBERO now ships assets, drop this shim"
+os.symlink(os.environ["LIBERO_ASSETS"], link)
+print("libero assets ->", os.readlink(link))
+PY
+RUN mkdir -p "$LIBERO_CONFIG_PATH" && python - <<'PY'
+import os, yaml
+import libero  # the outer package imports cleanly; libero.libero is what prompts
+root = os.path.join(os.path.dirname(libero.__file__), "libero")
+cfg = {"benchmark_root": root, "bddl_files": os.path.join(root, "bddl_files"),
+       "init_states": os.path.join(root, "init_files"),
+       "datasets": os.environ["LIBERO_DATASETS"], "assets": os.environ["LIBERO_ASSETS"]}
+missing = [k for k in ("benchmark_root", "bddl_files", "init_states") if not os.path.isdir(cfg[k])]
+assert not missing, f"libero package layout changed; no such dirs: {missing}"
+with open(os.path.join(os.environ["LIBERO_CONFIG_PATH"], "config.yaml"), "w") as fh:
+    yaml.dump(cfg, fh)
+print("libero config:", cfg)
+PY
+RUN python -c "import libero.libero as L; print('libero ok, bddl ->', L.get_libero_path('bddl_files'))" < /dev/null
 
 # Same guard as every other stack: fail the BUILD if anything in the dependency
 # graph swapped torch for a wheel without sm_120.
@@ -88,7 +150,35 @@ print("embodiment tags:", len(list(EmbodimentTag)))
 print("ok: gr00t inference path imports")
 PY
 
-COPY smoke_groot.py /opt/brainstack/smoke_groot.py
+# Prove the fine-tune and the closed-loop eval import chains at build time: the
+# --no-deps installs above are only sound if everything they really import is
+# here. register_libero_envs() reads every suite's bddl files, so the count is
+# the real LIBERO task table (10+10+10+10+90).
+RUN python - <<'PY'
+import importlib
+import av, pyarrow, gymnasium, mujoco, robosuite, numpy
+print("av", av.__version__, "| pyarrow", pyarrow.__version__, "| gymnasium", gymnasium.__version__,
+      "| mujoco", mujoco.__version__, "| robosuite", robosuite.__version__, "| numpy", numpy.__version__)
+assert numpy.__version__ == "1.26.4", numpy.__version__
+for mod in ("gr00t.experiment.experiment", "gr00t.experiment.launch_finetune", "gr00t.data.stats",
+            "gr00t.eval.rollout_policy", "gr00t.eval.sim.LIBERO.libero_env"):
+    importlib.import_module(mod)
+from libero.libero import benchmark
+from libero.libero.envs import OffScreenRenderEnv  # noqa: F401
+from gr00t.eval.sim.LIBERO.libero_env import register_libero_envs
+register_libero_envs()
+n = sum(1 for k in gymnasium.registry if k.startswith("libero_sim/"))
+assert n == 130, f"expected 130 libero_sim envs, registered {n}"
+spatial = benchmark.get_benchmark_dict()["libero_spatial"]()
+assert spatial.get_num_tasks() == 10, spatial.get_num_tasks()
+print(f"ok: {n} libero_sim envs registered; libero_spatial has {spatial.get_num_tasks()} tasks")
+PY
+
+COPY smoke_groot.py groot_common.py libero_v3.py finetune_libero.py eval_libero.py \
+     test_libero_v3_offline.py /opt/brainstack/
+
+# The v3 bridge, end to end, on a synthetic dataset — fails the build, not a GPU run.
+RUN python /opt/brainstack/test_libero_v3_offline.py
 
 WORKDIR /workspace
 CMD ["python", "/opt/brainstack/smoke_groot.py"]

@@ -1,10 +1,13 @@
 # brainstack — groot (phases 4–5)
 #
 # The System 1 VLA: GR00T N1.7-3B, later fine-tuned on real + synthetic data and
-# served for the System 2 reasoner to drive. Today this stack is the one-inference
-# smoke; it runs once and exits, so `docker compose run --rm smoke` is a pass/fail
-# gate rather than a daemon. Its own image — never merged with lerobot / openvla /
-# worldmodels (see README.md). Runs on gpu-worker only.
+# served for the System 2 reasoner to drive. This compose file carries the
+# one-inference smoke; it runs once and exits, so `docker compose run --rm smoke`
+# is a pass/fail gate rather than a daemon. The LIBERO fine-tune and closed-loop
+# eval live in the same image but are driven by `make groot.train` /
+# `make groot.eval` (scripts/groot_train.sh, scripts/groot_eval.sh), which also
+# log the tracked runs; they are not compose services. Its own image — never
+# merged with lerobot / openvla / worldmodels (see README.md). gpu-worker only.
 #
 # Port 8604 is reserved for the policy server (ENVIRONMENT.md). Nothing listens on
 # it yet; when the server lands it binds 127.0.0.1 and is published to the tailnet
