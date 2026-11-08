@@ -292,9 +292,34 @@ def usd_cache_key(urdf: str | Path, mesh_root: Path | None = None,
     return h.hexdigest()
 
 
+def _read_saved_usd(key_dir: Path) -> Path | None:
+    """The root stage `ensure_z1_usd` recorded in cache.json at import time —
+    exactly the path the importer returned, so a payload layer can never shadow
+    it. None when the dir predates that field or the file has moved."""
+    cache = key_dir / "cache.json"
+    if not cache.is_file():
+        return None
+    try:
+        rel = json.loads(cache.read_text()).get("usd")
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not rel:
+        return None
+    stage = key_dir / rel
+    return stage if stage.is_file() else None
+
+
 def _find_usd(key_dir: Path) -> Path | None:
-    hits = sorted(key_dir.glob("**/*.usd")) + sorted(key_dir.glob("**/*.usda"))
-    return hits[0] if hits else None
+    """Fallback for key dirs written before cache.json recorded the stage: the
+    shallowest .usd/.usda not under a `payloads/` directory, tie-break by name.
+    The importer's payload layers (e.g. `z1/payloads/Physics/mujoco.usda`) sort
+    before the root `z1/z1.usda` alphabetically, so a first-hit lookup returns a
+    layer with no articulation and the harvest dies on an empty physics view."""
+    hits = [p for p in list(key_dir.glob("**/*.usd")) + list(key_dir.glob("**/*.usda"))
+            if "payloads" not in p.relative_to(key_dir).parts]
+    if not hits:
+        return None
+    return sorted(hits, key=lambda p: (len(p.relative_to(key_dir).parts), p.name))[0]
 
 
 def ensure_z1_usd(cache_dir: str | Path, mesh_root: Path | None = None,
@@ -311,11 +336,17 @@ def ensure_z1_usd(cache_dir: str | Path, mesh_root: Path | None = None,
     key_dir = cache_dir / "usd" / key[:12]
     if force and key_dir.exists():
         shutil.rmtree(key_dir)
-    existing = _find_usd(key_dir) if key_dir.exists() else None
-    if existing:
-        return str(existing), {**gaps, "cached": True, "cache_key": key}
+    if key_dir.exists():
+        existing = _read_saved_usd(key_dir) or _find_usd(key_dir)
+        if existing:
+            return str(existing), {**gaps, "cached": True, "cache_key": key}
     path = urdf_to_usd(urdf, key_dir)
     gaps = {**gaps, "cached": False, "cache_key": key}
-    found = _find_usd(key_dir)
-    (key_dir / "cache.json").write_text(json.dumps({"key": key, "gaps": gaps}, indent=2))
-    return str(found or path), gaps
+    root = Path(path)
+    try:
+        rel = root.relative_to(key_dir)
+    except ValueError:
+        rel = Path(root.name)  # importer wrote outside the key dir; name-only is safe
+    (key_dir / "cache.json").write_text(json.dumps(
+        {"key": key, "usd": rel.as_posix(), "gaps": gaps}, indent=2))
+    return str(path), gaps
