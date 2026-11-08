@@ -1,0 +1,53 @@
+# brainstack — reasoner (phase 5)
+#
+# The System 2 reasoner: Cosmos-Reason2-2B turning one instruction + one camera
+# frame into a JSON list of subgoals for the System 1 VLA (groot/). Today this
+# stack is the one-prompt smoke; it runs once and exits, so
+# `docker compose run --rm smoke` is a pass/fail gate rather than a daemon. Its
+# own image — never merged with groot / lerobot / openvla / worldmodels (see
+# README.md). Runs on gpu-worker only.
+#
+# No port is claimed yet: when the reasoner is served it will take one from the
+# 86xx block in ENVIRONMENT.md in the same commit. Never expose to the internet,
+# never use Funnel.
+#
+# The smoke needs the manifest entry cosmos-reason2-2b (gated, see README.md)
+# and one harvested sim frame under /data. `make reasoner.smoke` also logs the
+# tracked run; `compose run` does not.
+
+name: brainstack-reasoner
+
+services:
+  smoke:
+    image: ${REASONER_IMAGE:-brainstack-reasoner:latest}
+    platform: linux/amd64
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-brainstack-base:latest}
+    container_name: brainstack-reasoner-smoke
+    command: ["python", "/opt/brainstack/smoke_reasoner.py", "--require-device", "cuda"]
+    volumes:
+      - /mnt/nas/datasets/brainstack:/data:ro
+      - /mnt/nas/checkpoints/brainstack:/checkpoints
+      - /mnt/nas/checkpoints/brainstack/models:/models:ro
+    env_file:
+      # created from ../.env.example; optional so the stack still parses before setup
+      - path: ../.env
+        required: false
+    environment:
+      HF_HOME: /checkpoints/hf
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      REASONER_MODEL: /models/cosmos-reason2-2b
+      REASONER_IMAGE: /data/lerobot/brainstack/z1_sim_sweep_v0/sim_frames/episode_000000.png
+      REASONER_OUTPUT_DIR: /checkpoints/reasoner
+      NVIDIA_VISIBLE_DEVICES: all
+    shm_size: "8gb"
+    restart: "no"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

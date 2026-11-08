@@ -1,0 +1,9 @@
+# Hard floor under the Blackwell pins — same rationale as the other stacks.
+#
+# The base image's torch/torchvision are the cu128 builds carrying sm_120. If pip
+# moves them it fetches the default-index wheels, which have no sm_120: they
+# import cleanly and die at the first kernel launch on the RTX 5090. Nothing in
+# this stack's graph should ask for torch at all, and the Dockerfile asserts the
+# exact build afterwards.
+torch==2.8.0
+torchvision==0.23.0

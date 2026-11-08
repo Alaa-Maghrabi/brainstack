@@ -1,0 +1,23 @@
+# reasoner — Cosmos-Reason2-2B as the System 2 planner (phase 5).
+#
+# WHY ITS OWN IMAGE: one image per model stack, never merged.
+#   phase0-lerobot  transformers 4.57 (LeRobot 0.4.4)
+#   openvla         transformers 4.40.1 + timm 0.9 (checkpoint remote code)
+#   worldmodels     transformers 5.x (diffusers main, hub>=1.23)
+#   groot           transformers 4.57.3 + diffusers 0.35.1 + the gr00t package
+#   reasoner        transformers 4.57.3, nothing else model-side
+# Cosmos-Reason2-2B is a Qwen3-VL checkpoint (config.json model_type qwen3_vl,
+# written by transformers 4.57.0.dev0). Qwen3-VL exists from 4.57 on, and 4.57.3
+# is the exact release that already loads this very checkpoint as GR00T's
+# backbone in the groot image, so the reasoner uses the same pin rather than a
+# second, unproven one. It still gets its own image: groot carries gr00t's
+# numpy 1.26 / pandas / albumentations pins and a flash-attn wheel that this
+# stack does not need (sdpa is enough for a 2B single-image prompt).
+transformers==4.57.3
+# transformers 4.57 caps the hub at <1.0.
+huggingface-hub>=0.34,<1.0
+tokenizers>=0.22,<0.23
+accelerate>=1.0,<2.0
+safetensors>=0.4.3
+pillow>=10.0,<12.0
+# No numpy pin: the base's numpy 2.3 is fine for transformers 4.57.
