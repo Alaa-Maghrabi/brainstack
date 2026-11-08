@@ -6,6 +6,7 @@
 #   milestones  scripts/track.py show-milestones lists all 7 roadmap gates
 #   worldmodels worldmodels/test_frame_unwrap.py inside brainstack-worldmodels
 #   isaac       the make isaac.test suites inside brainstack-isaac
+#   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #
 # Each check prints exactly one PASS/FAIL line, or SKIP when its container
 # image has not been built yet — a skip is not a failure. The script exits
@@ -76,6 +77,17 @@ elif isaac_out="$(timeout 900 make isaac.test ISAAC_IMAGE="$ISAAC_IMAGE" 2>&1)";
 else
     fail "isaac: isaac.test failed in $ISAAC_IMAGE"
     printf '%s\n' "$isaac_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 4. lerobot — train/eval wrapper logic (run names, finetuned flag, argv) with
+#    docker and track.sh shimmed. Host-only, so it never SKIPs.
+# --------------------------------------------------------------------------- #
+if lr_out="$(timeout 300 python3 scripts/test_lerobot_wrappers.py 2>&1)"; then
+    pass "lerobot: test_lerobot_wrappers.py ok — $(printf '%s\n' "$lr_out" | grep -oE 'Ran [0-9]+ tests')"
+else
+    fail "lerobot: test_lerobot_wrappers.py failed"
+    printf '%s\n' "$lr_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #
