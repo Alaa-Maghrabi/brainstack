@@ -29,6 +29,8 @@ addition under `links_collision_added`.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import math
 import shutil
 import xml.etree.ElementTree as ET
@@ -237,8 +239,23 @@ def prepare_urdf(dest_dir: str | Path, src: str | Path = VENDORED_URDF,
     return out, gaps
 
 
+# Import settings shared by `urdf_to_usd` and the USD cache key, so changing one
+# can never leave a stale cached USD behind.
+USD_STIFFNESS = 400.0
+USD_DAMPING = 40.0
+USD_IMPORT_SETTINGS = {
+    "merge_fixed_joints": True,
+    "fix_base": True,                    # the arm is bolted to the table
+    "collision_type": "Convex Hull",
+    "allow_self_collision": False,
+    "joint_drive_type": "force",
+    "joint_target_type": "position",
+}
+
+
 def urdf_to_usd(urdf_path: str | Path, out_dir: str | Path,
-                stiffness: float = 400.0, damping: float = 40.0) -> str:
+                stiffness: float = USD_STIFFNESS,
+                damping: float = USD_DAMPING) -> str:
     """Convert with Isaac Sim 6.0's `URDFImporter`; returns the USD path.
 
     Isaac 6.0 replaced the old `_urdf.acquire_urdf_interface()` C-binding with
@@ -256,27 +273,49 @@ def urdf_to_usd(urdf_path: str | Path, out_dir: str | Path,
     config = URDFImporterConfig(
         urdf_path=str(urdf_path),
         usd_path=str(out_dir),
-        merge_fixed_joints=True,
-        fix_base=True,                    # the arm is bolted to the table
-        collision_type="Convex Hull",
-        allow_self_collision=False,
-        joint_drive_type="force",
-        joint_target_type="position",
         override_joint_stiffness=stiffness,
         override_joint_damping=damping,
+        **USD_IMPORT_SETTINGS,
     )
     return URDFImporter(config).import_urdf()
 
 
+def usd_cache_key(urdf: str | Path, mesh_root: Path | None = None,
+                  stiffness: float = USD_STIFFNESS,
+                  damping: float = USD_DAMPING) -> str:
+    """sha256 over the prepared URDF bytes, the import settings and mesh_root."""
+    h = hashlib.sha256()
+    h.update(Path(urdf).read_bytes())
+    h.update(json.dumps({**USD_IMPORT_SETTINGS, "stiffness": stiffness,
+                         "damping": damping, "mesh_root": str(mesh_root)},
+                        sort_keys=True).encode())
+    return h.hexdigest()
+
+
+def _find_usd(key_dir: Path) -> Path | None:
+    hits = sorted(key_dir.glob("**/*.usd")) + sorted(key_dir.glob("**/*.usda"))
+    return hits[0] if hits else None
+
+
 def ensure_z1_usd(cache_dir: str | Path, mesh_root: Path | None = None,
                   force: bool = False) -> tuple[str, dict]:
-    """Prepared URDF -> USD, cached on NFS so only the first harvest pays for it."""
+    """Prepared URDF -> USD, cached on NFS under usd/<key[:12]>/.
+
+    The key covers the prepared URDF and import settings, so a changed input
+    re-imports instead of reusing a stale USD. `force` removes only that key
+    dir; legacy usd/z1_N dirs are never touched.
+    """
     cache_dir = Path(cache_dir)
     urdf, gaps = prepare_urdf(cache_dir / "urdf", mesh_root=mesh_root)
-    usd_dir = cache_dir / "usd"
-    existing = sorted(usd_dir.glob("*.usd")) + sorted(usd_dir.glob("*.usda"))
-    if existing and not force:
-        return str(existing[0]), {**gaps, "cached": True}
-    if force and usd_dir.exists():
-        shutil.rmtree(usd_dir)
-    return urdf_to_usd(urdf, usd_dir), {**gaps, "cached": False}
+    key = usd_cache_key(urdf, mesh_root)
+    key_dir = cache_dir / "usd" / key[:12]
+    if force and key_dir.exists():
+        shutil.rmtree(key_dir)
+    existing = _find_usd(key_dir) if key_dir.exists() else None
+    if existing:
+        return str(existing), {**gaps, "cached": True, "cache_key": key}
+    path = urdf_to_usd(urdf, key_dir)
+    gaps = {**gaps, "cached": False, "cache_key": key}
+    found = _find_usd(key_dir)
+    (key_dir / "cache.json").write_text(json.dumps({"key": key, "gaps": gaps}, indent=2))
+    return str(found or path), gaps

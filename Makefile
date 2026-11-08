@@ -179,6 +179,8 @@ isaac.harvest: ## Harvest randomized Z1 sim episodes to NFS in LeRobot v3.0 (GPU
 isaac.test: ## Offline harvest checks (LeRobot schema + randomization) — no GPU
 	docker run --rm --platform linux/amd64 $(ISAAC_IMAGE) \
 		/opt/brainstack/test_harvest_offline.py
+	docker run --rm --platform linux/amd64 $(ISAAC_IMAGE) \
+		/opt/brainstack/test_z1_cache_offline.py
 
 isaac.shell: ## Interactive shell in brainstack's Isaac image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
