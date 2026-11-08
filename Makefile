@@ -40,7 +40,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
 
 .PHONY: help verify test smoke nas.dirs gitea.push base.build base.push base.shell \
         models.pull models.list models.status models.check \
-        lerobot.build lerobot.smoke lerobot.shell lerobot.eval \
+        lerobot.build lerobot.smoke lerobot.shell lerobot.eval lerobot.train \
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell wm.rollout.sim \
         openvla.build openvla.smoke openvla.shell \
         isaac.check isaac.build isaac.check.own isaac.shell \
@@ -214,6 +214,10 @@ wm.shell: ## Interactive shell in the worldmodels image, NFS mounted
 lerobot.eval: ## Closed-loop LIBERO eval of SmolVLA (GPU) -> success rate + tracking
 	@LEROBOT_IMAGE=$(LEROBOT_IMAGE) $(TRACKING_URI_PASS) \
 		bash scripts/lerobot_eval.sh $(ARGS)
+
+lerobot.train: ## Fine-tune SmolVLA on lerobot/libero (GPU) -> checkpoint + tracking
+	@LEROBOT_IMAGE=$(LEROBOT_IMAGE) $(TRACKING_URI_PASS) \
+		bash scripts/lerobot_train.sh $(ARGS)
 
 wm.rollout.sim: ## World-model rollout conditioned on a HARVESTED SIM FRAME (GPU)
 	@$(TRACKING_URI_PASS) bash scripts/wm_sim_rollout.sh $(ARGS)
