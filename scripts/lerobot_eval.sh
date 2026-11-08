@@ -5,7 +5,19 @@
 #
 #   scripts/lerobot_eval.sh [--policy PATH] [--task libero_spatial] [--episodes N]
 #                           [--batch-size N] [--output DIR] [--timeout SEC]
-#                           [--rename-map JSON]
+#                           [--rename-map JSON] [--run-name NAME]
+#                           [--mujoco-gl egl|osmesa]
+#
+# Default (no --policy, or --policy /models/smolvla-450m): the un-finetuned
+# baseline, tracked as `smolvla-libero-closed-loop` with finetuned=false. Any other
+# --policy (e.g. a `make lerobot.train` checkpoint) is tracked as
+# `smolvla-libero-finetuned-eval` with finetuned=true, and defaults its output to
+# .../eval/smolvla-libero-finetuned so it never overwrites the baseline's files.
+#
+# --mujoco-gl osmesa renders LIBERO on the CPU. lerobot builds one env PER TASK
+# (libero_spatial = 10) even at batch 1, and each EGL context lives on the GPU;
+# with llama-server holding ~26 GB of the 5090 that alone OOMs the policy load
+# (t_95202482). OSMesa is slower but takes no VRAM. Default stays egl.
 #
 # This is the command phase0-lerobot/README.md documented and never ran. The first
 # three corrections came from reading the installed lerobot 0.4.4; the fourth came
@@ -46,11 +58,14 @@ cd "$repo_root"
 IMAGE="${LEROBOT_IMAGE:-brainstack-lerobot:latest}"
 NAS_DATASETS="${NAS_DATASETS:-/mnt/nas/datasets/brainstack}"
 NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
-POLICY="${EVAL_POLICY:-/models/smolvla-450m}"
+BASELINE_POLICY="/models/smolvla-450m"
+POLICY="${EVAL_POLICY:-$BASELINE_POLICY}"
 TASK="${EVAL_TASK:-libero_spatial}"
 EPISODES="${EVAL_EPISODES:-5}"
 BATCH="${EVAL_BATCH:-}"
-OUTPUT="${EVAL_OUTPUT:-/checkpoints/phase0-lerobot/eval/smolvla-libero-baseline}"
+OUTPUT="${EVAL_OUTPUT:-}"
+RUN_NAME="${EVAL_RUN_NAME:-}"
+MUJOCO_GL="${EVAL_MUJOCO_GL:-egl}"
 TIMEOUT="${EVAL_TIMEOUT:-5400}"
 # See correction 4 above. LIBERO's two cameras -> the first two the policy declares.
 # `-` not `:-`, so EVAL_RENAME_MAP='' means "pass no --rename_map at all".
@@ -66,10 +81,24 @@ while [[ $# -gt 0 ]]; do
         --output)     OUTPUT="${2:-}"; shift 2 ;;
         --timeout)    TIMEOUT="${2:-}"; shift 2 ;;
         --rename-map) RENAME_MAP="${2:-}"; shift 2 ;;
-        -h|--help)    sed -n '2,38p' "$0"; exit 0 ;;
+        --run-name)   RUN_NAME="${2:-}"; shift 2 ;;
+        --mujoco-gl)  MUJOCO_GL="${2:-}"; shift 2 ;;
+        -h|--help)    sed -n '2,51p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+case "$MUJOCO_GL" in egl|osmesa) ;; *) echo "--mujoco-gl must be egl or osmesa" >&2; exit 2 ;; esac
+# Baseline vs. fine-tuned: decides the tracked run name, the finetuned param and
+# the default output dir. Explicit --run-name / --output win.
+if [[ "${POLICY%/}" == "$BASELINE_POLICY" ]]; then
+    finetuned=false
+    [[ -n "$RUN_NAME" ]] || RUN_NAME="smolvla-libero-closed-loop"
+    [[ -n "$OUTPUT" ]] || OUTPUT="/checkpoints/phase0-lerobot/eval/smolvla-libero-baseline"
+else
+    finetuned=true
+    [[ -n "$RUN_NAME" ]] || RUN_NAME="smolvla-libero-finetuned-eval"
+    [[ -n "$OUTPUT" ]] || OUTPUT="/checkpoints/phase0-lerobot/eval/smolvla-libero-finetuned"
+fi
 # See correction 2 above.
 [[ -n "$BATCH" ]] || BATCH="$EPISODES"
 if (( BATCH > EPISODES )); then
@@ -101,10 +130,11 @@ echo "GPU: attaching (--gpus all)"
 host_output="${OUTPUT/#\/checkpoints/$NAS_CHECKPOINTS}"
 mkdir -p logs
 log="logs/lerobot_eval_$(basename "$OUTPUT").log"
-echo "policy:   $POLICY"
+echo "policy:   $POLICY  (finetuned=$finetuned, run $RUN_NAME)"
 echo "env:      libero / $TASK · $EPISODES episodes, batch $BATCH"
 echo "output:   $OUTPUT  (host: $host_output)"
 echo "log:      $log"
+echo "render:   MUJOCO_GL=$MUJOCO_GL"
 echo "cameras:  ${RENAME_MAP:-<no --rename_map — the env keys must already match the policy>}"
 
 args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
@@ -114,7 +144,8 @@ args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
       -e HF_LEROBOT_HOME=/data/lerobot
       -e HF_HOME=/checkpoints/hf
       -e HF_HUB_DISABLE_TELEMETRY=1
-      -e MUJOCO_GL=egl)
+      -e MUJOCO_GL="$MUJOCO_GL")
+[[ "$MUJOCO_GL" == osmesa ]] && args+=(-e PYOPENGL_PLATFORM=osmesa)
 
 eval_args=(--policy.path="$POLICY"
            --policy.device=cuda
@@ -184,10 +215,10 @@ echo "closed-loop result: libero_success_rate=$rate over $ran_episodes episodes 
 echo "eval_info.json:     $info"
 # shellcheck disable=SC2086
 scripts/track.sh log \
-    --run-name "smolvla-libero-closed-loop" --phase 4 --status pass \
+    --run-name "$RUN_NAME" --phase 4 --status pass \
     $metric_args \
     --param "policy=$POLICY" --param "env=libero/$TASK" \
-    --param "closed_loop=true" --param "finetuned=false" \
+    --param "closed_loop=true" --param "finetuned=$finetuned" \
     || echo "warn: tracking log failed — the eval result above still stands." >&2
 
 echo
