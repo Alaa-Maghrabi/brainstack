@@ -7,7 +7,9 @@ and the **domain randomization actually varying** — need none of that, so they
 are pinned here instead, against constants read out of the `lerobot==0.4.4`
 wheel (see `lerobot_writer.py`).
 
-Needs numpy, pandas and pyarrow; the Isaac image installs all three.
+Needs numpy, pandas and pyarrow only — no Isaac, Kit or GPU. The suite must
+never import `z1_harvest` (it builds a `SimulationApp` at import);
+`test_suite_stays_isaac_free` enforces that. The Isaac image installs all three.
 
     python isaac/test_harvest_offline.py      # or: pytest isaac/
 """
@@ -26,7 +28,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import domain_randomization as dr  # noqa: E402
 import z1_urdf  # noqa: E402
-from z1_harvest import _blank  # noqa: E402  — Isaac-free, imports lazily in main()
+from frames import _blank  # noqa: E402
 from lerobot_writer import (  # noqa: E402
     CODEBASE_VERSION,
     LeRobotV3Writer,
@@ -159,6 +161,31 @@ def test_blank_frames_are_not_mistaken_for_renders():
 
     rng = np.random.default_rng(0)
     assert not _blank(rng.integers(0, 256, (64, 64, 4), dtype=np.uint8))
+
+
+def test_suite_stays_isaac_free():
+    """The suite's dependency set is numpy, pandas, pyarrow. Importing
+    `z1_harvest` builds a SimulationApp, so it must never be imported here."""
+    import ast
+
+    banned = ("isaacsim", "omni", "carb", "pxr", "z1_harvest")
+    for name in ("test_harvest_offline.py", "frames.py", "domain_randomization.py",
+                 "z1_urdf.py", "lerobot_writer.py"):
+        tree = ast.parse((Path(__file__).parent / name).read_text())
+        for node in ast.walk(tree):
+            mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                    else [node.module or ""] if isinstance(node, ast.ImportFrom)
+                    else [])
+            for mod in mods:
+                if mod.split(".")[0] in banned:
+                    # lazy imports inside functions of non-suite modules are fine
+                    # only if they are not at module level
+                    top_level = node in tree.body
+                    assert not top_level, f"{name} imports {mod} at module level"
+                    assert name != "test_harvest_offline.py", f"{name} imports {mod}"
+    leaked = sorted(m for m in sys.modules
+                    if m.split(".")[0] in ("isaacsim", "omni", "carb", "pxr", "z1_harvest"))
+    assert not leaked, f"suite dependencies pulled in Isaac modules: {leaked}"
 
 
 def test_randomization_is_reproducible():

@@ -50,6 +50,7 @@ simulation_app = SimulationApp({"headless": True})
 import numpy as np  # noqa: E402
 
 import domain_randomization as dr  # noqa: E402
+from frames import _blank  # noqa: E402
 import z1_urdf  # noqa: E402
 from lerobot_writer import LeRobotV3Writer  # noqa: E402
 
@@ -167,20 +168,6 @@ def add_camera(world):
                           euler_angles_to_quat(np.array([0.0, 32.0, 180.0]), degrees=True),
                           camera_axes="world")
     return camera
-
-
-def _blank(rgb) -> bool:
-    """True if the annotator gave back nothing, or a single flat colour.
-
-    An all-black 512x512x4 buffer is not None and its `.size` is not 0, so the
-    old emptiness test passed it straight through to disk. A frame with one
-    distinct pixel value carries no scene either way, so treat both as "not
-    rendered yet".
-    """
-    if rgb is None or getattr(rgb, "size", 0) == 0:
-        return True
-    array = np.asarray(rgb)
-    return bool(array.min() == array.max())
 
 
 def capture_frame(world, camera, path: Path, warmup: int = 8,
