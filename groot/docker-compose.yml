@@ -1,31 +1,47 @@
 # brainstack — groot (phases 4–5)
 #
-# The System 1 VLA: a GR00T-class policy fine-tuned on real + synthetic data and
-# served for the System 2 reasoner to drive. PLACEHOLDER: the image and command are
-# filled in by the phase-4 objective. Runs on gpu-worker only.
+# The System 1 VLA: GR00T N1.7-3B, later fine-tuned on real + synthetic data and
+# served for the System 2 reasoner to drive. Today this stack is the one-inference
+# smoke; it runs once and exits, so `docker compose run --rm smoke` is a pass/fail
+# gate rather than a daemon. Its own image — never merged with lerobot / openvla /
+# worldmodels (see README.md). Runs on gpu-worker only.
 #
-# Port 8604 — policy server. Bound to 127.0.0.1 and published to the tailnet with
-# `tailscale serve`. Never expose to the internet, never use Funnel.
+# Port 8604 is reserved for the policy server (ENVIRONMENT.md). Nothing listens on
+# it yet; when the server lands it binds 127.0.0.1 and is published to the tailnet
+# with `tailscale serve`. Never expose to the internet, never use Funnel.
+#
+# The smoke needs BOTH manifest entries: groot-n1.7-3b and cosmos-reason2-2b (the
+# gated VLM backbone GR00T builds itself from). `make groot.smoke` also logs the
+# tracked run; `compose run` does not.
 
 name: brainstack-groot
 
 services:
-  policy-server:
-    image: nvidia/cuda:12.8.0-runtime-ubuntu24.04 # placeholder — phase 4 replaces this
+  smoke:
+    image: ${GROOT_IMAGE:-brainstack-groot:latest}
     platform: linux/amd64
-    container_name: brainstack-groot
-    command: ["sleep", "infinity"]
-    ports:
-      - "127.0.0.1:8604:8604"
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-brainstack-base:latest}
+    container_name: brainstack-groot-smoke
+    command: ["python", "/opt/brainstack/smoke_groot.py", "--require-device", "cuda"]
     volumes:
-      - /mnt/nas/datasets/brainstack:/data
       - /mnt/nas/checkpoints/brainstack:/checkpoints
+      - /mnt/nas/checkpoints/brainstack/models:/models:ro
     env_file:
       # created from ../.env.example; optional so the stack still parses before setup
       - path: ../.env
         required: false
     environment:
-      - NVIDIA_VISIBLE_DEVICES=all
+      HF_HOME: /checkpoints/hf
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      GROOT_CHECKPOINT: /models/groot-n1.7-3b
+      GROOT_BACKBONE: /models/cosmos-reason2-2b
+      GROOT_OUTPUT_DIR: /checkpoints/groot
+      NVIDIA_VISIBLE_DEVICES: all
+    shm_size: "16gb"
+    restart: "no"
     deploy:
       resources:
         reservations:
@@ -33,5 +49,3 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
-    shm_size: "16gb"
-    restart: unless-stopped

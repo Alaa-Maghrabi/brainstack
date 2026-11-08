@@ -26,6 +26,7 @@ STACKS := phase0-lerobot openvla worldmodels isaac groot tracking
 LEROBOT_IMAGE  ?= brainstack-lerobot:latest
 WORLDMODELS_IMAGE ?= brainstack-worldmodels:latest
 OPENVLA_IMAGE  ?= brainstack-openvla:latest
+GROOT_IMAGE    ?= brainstack-groot:latest
 TRACKING_IMAGE ?= brainstack-tracking:latest
 # This project's OWN Isaac Sim 6.0.1.0 / Python 3.12 environment. It is the one
 # stack that does NOT build FROM $(BASE_IMAGE) — isaacsim 6.0 requires python
@@ -43,6 +44,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         lerobot.build lerobot.smoke lerobot.shell lerobot.eval lerobot.train \
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell wm.rollout.sim \
         openvla.build openvla.smoke openvla.shell \
+        groot.build groot.smoke groot.shell \
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.test \
         tracking.build tracking.up tracking.down tracking.ping \
@@ -135,6 +137,22 @@ openvla.shell: ## Interactive shell in the OpenVLA image, NFS mounted
 		-v /mnt/nas/checkpoints/brainstack:/checkpoints \
 		-v /mnt/nas/checkpoints/brainstack/models:/models:ro \
 		-e HF_HOME=/checkpoints/hf $(OPENVLA_IMAGE) bash
+
+groot.build: ## Build the GR00T N1.7-3B image (pinned Isaac-GR00T commit — see groot/README.md)
+	docker build --platform linux/amd64 \
+		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
+		-t $(GROOT_IMAGE) \
+		-t $(REGISTRY)/mag/brainstack-groot:latest \
+		groot/
+
+groot.smoke: ## GR00T N1.7-3B: one synthetic obs -> one action chunk -> NFS + tracking
+	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_smoke.sh $(ARGS)
+
+groot.shell: ## Interactive shell in the GR00T image, NFS mounted
+	docker run --rm -it --platform linux/amd64 --gpus all \
+		-v /mnt/nas/checkpoints/brainstack:/checkpoints \
+		-v /mnt/nas/checkpoints/brainstack/models:/models:ro \
+		-e HF_HOME=/checkpoints/hf $(GROOT_IMAGE) bash
 
 tracking.build: ## Build the tracking image (MLflow, CPU-only, NAS-resident)
 	docker build --platform linux/amd64 \

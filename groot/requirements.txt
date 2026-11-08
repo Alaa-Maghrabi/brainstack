@@ -1,0 +1,48 @@
+# groot — GR00T N1.7-3B inference (phase 4, System 1 VLA).
+#
+# WHY ITS OWN IMAGE: one image per VLA stack, never merged.
+#   phase0-lerobot  transformers 4.57 (LeRobot 0.4.4)
+#   openvla         transformers 4.40.1 + timm 0.9 (checkpoint remote code)
+#   worldmodels     transformers 5.x (diffusers main, hub>=1.23)
+#   groot           transformers 4.57.3 (Isaac-GR00T's exact pin) + diffusers 0.35.1
+# groot and lerobot happen to share a transformers minor today, but they pin
+# different diffusers/peft/numpy/albumentations and move on different
+# schedules — sharing an image would couple two upstreams that do not know
+# about each other.
+#
+# The gr00t package itself is installed in the Dockerfile from a pinned git
+# commit with --no-deps (its pyproject declares python>=3.12 and torch==2.9.0;
+# see README.md for why neither binds the inference path). These are the
+# runtime deps that the inference import chain (gr00t.policy -> gr00t.model ->
+# gr00t.data / gr00t.configs) actually needs, at upstream's own pins. Training-
+# and deployment-only deps are left out: deepspeed, wandb, tensorrt, onnx,
+# lmdb, datasets, gymnasium.
+transformers==4.57.3
+# transformers 4.57 caps the hub at <1.0.
+huggingface-hub>=0.34,<1.0
+tokenizers>=0.22,<0.23
+diffusers==0.35.1
+peft==0.17.1
+accelerate>=1.0,<2.0
+safetensors>=0.4.3
+albumentations==1.4.18
+opencv-python-headless>=4.5,<4.13
+dm-tree
+einops==0.8.1
+msgpack==1.1.0
+msgpack-numpy==0.4.8
+numpy==1.26.4
+omegaconf==2.3.0
+pandas==2.2.3
+pyzmq==27.0.1
+scipy==1.15.3
+termcolor==3.2.0
+tyro==0.9.17
+click==8.1.8
+jsonlines==4.0.0
+pyyaml>=6.0
+pillow>=10.0,<12.0
+tqdm
+# torchcodec is NOT here: upstream pins 0.8.0, which is the torch-2.9 pairing and
+# would not load against torch 2.8. It is only imported by gr00t/utils/video_utils
+# for decoding dataset videos, which a one-observation smoke never does.

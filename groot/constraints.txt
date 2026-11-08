@@ -1,0 +1,13 @@
+# Hard floor under the Blackwell pins — same rationale as the other stacks.
+#
+# The base image's torch/torchvision are the cu128 builds carrying sm_120. If pip
+# moves them it fetches the default-index wheels, which have no sm_120: they
+# import cleanly and die at the first kernel launch on the RTX 5090.
+#
+# Upstream Isaac-GR00T pins torch==2.9.0 / torchvision==0.24.0 (and before
+# 2026-07-06, 2.7.1 / 0.22.1). Neither is installed here: the gr00t package goes
+# in with --no-deps and its runtime deps come from requirements.txt, so nothing
+# in the graph gets a chance to ask for a different torch. The Dockerfile then
+# asserts the exact build.
+torch==2.8.0
+torchvision==0.23.0
