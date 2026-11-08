@@ -3,12 +3,17 @@
 # Host wrapper for the Z1 sim harvest, run inside brainstack's OWN Isaac Sim
 # 6.0.1 container. SIM ONLY — nothing in this path can reach a real Z1.
 #
-#   scripts/isaac_harvest.sh [--episodes N] [--frames N] [--fps N] [--seed N]
-#                            [--root PATH] [--timeout SEC] [--attempts N]
+#   scripts/isaac_harvest.sh [--task push|sweep] [--episodes N] [--frames N]
+#                            [--fps N] [--seed N] [--root PATH] [--timeout SEC] [--attempts N]
 #                            [--no-camera] [--camera-res WxH] [--mesh-root DIR]
 #                            [--physics-device cuda:0|cpu] [--image-res WxH]
 #                            [--probe-budget N]
 #
+#   --task push|sweep push (default): scripted push-to-goal expert with
+#                     next.reward/next.success/next.done; sweep: the old
+#                     joint-space sweep, no labels (Z1_HARVEST_TASK). The
+#                     default --root follows it: .../z1_sim_push_v0 or
+#                     .../z1_sim_sweep_v0
 #   --no-camera       no RGB at all: state-only dataset, no sidecar PNG
 #                     (Z1_HARVEST_CAMERA=0)
 #   --camera-res WxH  render + sidecar PNG size, default 512x512 (Z1_HARVEST_CAMERA_RES)
@@ -32,13 +37,16 @@ IMAGE="${ISAAC_IMAGE:-brainstack-isaac:latest}"
 NAS_DATASETS="${NAS_DATASETS:-/mnt/nas/datasets/brainstack}"
 NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
 EPISODES="${Z1_HARVEST_EPISODES:-5}"
-FRAMES="${Z1_HARVEST_FRAMES:-120}"
+# Empty unless chosen: the harvest's default follows the task (180 push, 120 sweep).
+FRAMES="${Z1_HARVEST_FRAMES:-}"
 FPS="${Z1_HARVEST_FPS:-30}"
 # Deliberately EMPTY by default. Passing a default of 0 through to the container
 # is what made every run of this command byte-identical: the harvest draws its
 # run seed from OS entropy when the variable is unset, and prints what it drew.
 SEED="${Z1_HARVEST_SEED:-}"
-ROOT="${Z1_HARVEST_ROOT:-/data/lerobot/brainstack/z1_sim_sweep_v0}"
+# Empty unless chosen: z1_harvest.py derives the default root from the task.
+ROOT="${Z1_HARVEST_ROOT:-}"
+TASK="${Z1_HARVEST_TASK:-}"
 # Kit's cold boot plus a URDF->USD import plus N episodes. The cache volumes
 # make everything after the first run much quicker.
 TIMEOUT="${Z1_HARVEST_TIMEOUT:-1800}"
@@ -56,6 +64,7 @@ PROBE_BUDGET="${Z1_HARVEST_PROBE_BUDGET:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --task)     TASK="${2:-}"; shift 2 ;;
         --episodes) EPISODES="${2:-}"; shift 2 ;;
         --frames)   FRAMES="${2:-}"; shift 2 ;;
         --fps)      FPS="${2:-}"; shift 2 ;;
@@ -69,10 +78,15 @@ while [[ $# -gt 0 ]]; do
         --physics-device) PHYSICS_DEVICE="${2:-}"; shift 2 ;;
         --image-res)  IMAGE_RES="${2:-}"; shift 2 ;;
         --probe-budget) PROBE_BUDGET="${2:-}"; shift 2 ;;
-        -h|--help)  sed -n '2,24p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,29p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+case "${TASK:-push}" in
+    push|sweep) ;;
+    *) echo "--task must be push or sweep, got '$TASK'" >&2; exit 2 ;;
+esac
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "$IMAGE not built — run 'make isaac.build' first." >&2
@@ -106,13 +120,14 @@ name="brainstack-isaac-harvest"
 args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g --name "$name"
       -v "$NAS_DATASETS:/data"
       -v "$NAS_CHECKPOINTS:/checkpoints"
-      -e "Z1_HARVEST_ROOT=$ROOT"
       -e "Z1_HARVEST_EPISODES=$EPISODES"
-      -e "Z1_HARVEST_FRAMES=$FRAMES"
       -e "Z1_HARVEST_FPS=$FPS")
 # Only forwarded when the caller actually chose a seed; otherwise the harvest
 # draws one and reports it.
 [[ -n "$SEED" ]] && args+=(-e "Z1_HARVEST_SEED=$SEED")
+[[ -n "$TASK" ]] && args+=(-e "Z1_HARVEST_TASK=$TASK")
+[[ -n "$FRAMES" ]] && args+=(-e "Z1_HARVEST_FRAMES=$FRAMES")
+[[ -n "$ROOT" ]] && args+=(-e "Z1_HARVEST_ROOT=$ROOT")
 [[ -n "$CAMERA" ]] && args+=(-e "Z1_HARVEST_CAMERA=$CAMERA")
 [[ -n "$CAMERA_RES" ]] && args+=(-e "Z1_HARVEST_CAMERA_RES=$CAMERA_RES")
 [[ -n "$PHYSICS_DEVICE" ]] && args+=(-e "Z1_HARVEST_PHYSICS_DEVICE=$PHYSICS_DEVICE")
@@ -128,12 +143,16 @@ for c in "${caches[@]}"; do args+=(-v "$c"); done
 mkdir -p logs
 # Timestamped when the seed is drawn, so back-to-back randomized runs do not
 # overwrite each other's evidence.
+# An explicit --task is in the name, so a push and a sweep run with the same seed
+# keep separate evidence.
+tag="${TASK:+${TASK}_}"
 if [[ -n "$SEED" ]]; then
-    log="logs/isaac_harvest_seed${SEED}.log"
+    log="logs/isaac_harvest_${tag}seed${SEED}.log"
 else
-    log="logs/isaac_harvest_$(date +%Y%m%dT%H%M%S).log"
+    log="logs/isaac_harvest_${tag}$(date +%Y%m%dT%H%M%S).log"
 fi
-echo "harvest: episodes=$EPISODES frames=$FRAMES fps=$FPS root=$ROOT"
+root_txt="${ROOT:-<task default: /data/lerobot/brainstack/z1_sim_${TASK:-push}_v0>}"
+echo "harvest: task=${TASK:-push} episodes=$EPISODES frames=${FRAMES:-<task default>} fps=$FPS root=$root_txt"
 case "$CAMERA" in 0|false|no) cam_txt=off ;; *) cam_txt="on ${CAMERA_RES:-512x512}, dataset images ${IMAGE_RES:-256x256}" ;; esac
 echo "camera:  $cam_txt   meshes: ${MESH_ROOT:-<none - primitive visuals>}"
 echo "physics: ${PHYSICS_DEVICE:-cuda:0 (default, GPU dynamics)}"
@@ -158,7 +177,8 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
     # that the code alone proves nothing.
     if [[ $rc -eq 0 ]] && grep -q "HARVEST_OK" "$log"; then
         echo
-        echo "isaac harvest: OK — $EPISODES episodes written under $ROOT (on NFS)"
+        echo "isaac harvest: OK — $EPISODES episodes written under $root_txt (on NFS)"
+        grep -m1 "^task success:" "$log" || true
         [[ $attempt -gt 1 ]] && echo "               (on attempt $attempt of $ATTEMPTS)"
         echo "randomization values are in the log above and in"
         echo "  \$ROOT/meta/brainstack_domain_randomization.jsonl"

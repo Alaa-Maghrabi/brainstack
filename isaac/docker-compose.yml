@@ -84,9 +84,14 @@ services:
       ACCEPT_EULA: "Y"
       PRIVACY_CONSENT: "Y"
       OMNI_KIT_ACCEPT_EULA: "YES"
-      Z1_HARVEST_ROOT: ${Z1_HARVEST_ROOT:-/data/lerobot/brainstack/z1_sim_sweep_v0}
+      # push (default) = scripted push-to-goal expert with next.reward/success/done;
+      # sweep = the old joint-space sweep. Empty root = the task's default
+      # (/data/lerobot/brainstack/z1_sim_push_v0 or .../z1_sim_sweep_v0).
+      Z1_HARVEST_TASK: ${Z1_HARVEST_TASK:-push}
+      Z1_HARVEST_ROOT: ${Z1_HARVEST_ROOT:-}
       Z1_HARVEST_EPISODES: ${Z1_HARVEST_EPISODES:-5}
-      Z1_HARVEST_FRAMES: ${Z1_HARVEST_FRAMES:-120}
+      # Empty = the task's default (180 push, 120 sweep).
+      Z1_HARVEST_FRAMES: ${Z1_HARVEST_FRAMES:-}
       Z1_HARVEST_FPS: ${Z1_HARVEST_FPS:-30}
       # No default on purpose: unset means the harvest draws its run seed from
       # OS entropy and prints it, so two runs randomize differently. Set it to

@@ -25,6 +25,7 @@ case " $* " in
     *) exit 0 ;;   # image inspect, GPU probe, rm -f
 esac
 n=$(( $(cat "$FAKE_COUNT" 2>/dev/null || echo 0) + 1 ))
+echo "$*" > "$FAKE_COUNT.args"
 echo "$n" > "$FAKE_COUNT"
 rc=$(echo "$FAKE_RCS" | cut -d, -f"$n")
 [[ -z "$rc" ]] && rc=$(echo "$FAKE_RCS" | awk -F, '{print $NF}')
@@ -110,10 +111,42 @@ class WrapperTest(unittest.TestCase):
         _, log = self.run_wrapper("1")
         self.assertNotIn("HARVEST_OK", log)
 
+    def _container_args(self):
+        return (self.tmp / "count.args").read_text()
+
+    def test_default_task_leaves_task_and_root_to_the_harvest(self):
+        # Unset -> z1_harvest.py picks push and derives the root from the task.
+        p, _ = self.run_wrapper("0")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        args = self._container_args()
+        self.assertNotIn("Z1_HARVEST_TASK=", args)
+        self.assertNotIn("Z1_HARVEST_ROOT=", args)
+        self.assertIn("z1_sim_push_v0", p.stdout)
+
+    def test_task_flag_is_forwarded_and_names_the_log(self):
+        env = dict(self.env, FAKE_RCS="0")
+        p = subprocess.run(
+            ["bash", str(self.tmp / "scripts" / "isaac_harvest.sh"), "--seed", "7",
+             "--task", "sweep", "--root", "/data/x"],
+            env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        args = self._container_args()
+        self.assertIn("-e Z1_HARVEST_TASK=sweep", args)
+        self.assertIn("-e Z1_HARVEST_ROOT=/data/x", args)
+        self.assertTrue((self.tmp / "logs" / "isaac_harvest_sweep_seed7.log").exists())
+
+    def test_unknown_task_is_a_precondition_error(self):
+        p = subprocess.run(
+            ["bash", str(self.tmp / "scripts" / "isaac_harvest.sh"), "--task", "pick"],
+            env=dict(self.env, FAKE_RCS="0"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--task must be push or sweep", p.stderr)
+
     def test_help_unchanged(self):
         p = subprocess.run(["bash", str(SCRIPT), "--help"], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0)
         self.assertIn("Exit codes: 0 harvested", p.stdout)
+        self.assertIn("--task push|sweep", p.stdout)
 
 
 if __name__ == "__main__":
