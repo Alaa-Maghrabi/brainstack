@@ -21,12 +21,13 @@ BASE_TAG       ?= cu128-torch2.8.0
 BASE_IMAGE     ?= brainstack-base:latest
 REMOTE_IMAGE   ?= $(REGISTRY)/$(IMAGE_NAME)
 
-STACKS := phase0-lerobot openvla worldmodels isaac groot tracking
+STACKS := phase0-lerobot openvla worldmodels isaac groot reasoner tracking
 
 LEROBOT_IMAGE  ?= brainstack-lerobot:latest
 WORLDMODELS_IMAGE ?= brainstack-worldmodels:latest
 OPENVLA_IMAGE  ?= brainstack-openvla:latest
 GROOT_IMAGE    ?= brainstack-groot:latest
+REASONER_IMAGE ?= brainstack-reasoner:latest
 TRACKING_IMAGE ?= brainstack-tracking:latest
 # This project's OWN Isaac Sim 6.0.1.0 / Python 3.12 environment. It is the one
 # stack that does NOT build FROM $(BASE_IMAGE) — isaacsim 6.0 requires python
@@ -45,6 +46,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell wm.rollout.sim \
         openvla.build openvla.smoke openvla.shell \
         groot.build groot.smoke groot.shell \
+        reasoner.build reasoner.smoke reasoner.test reasoner.shell \
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.test \
         tracking.build tracking.up tracking.down tracking.ping \
@@ -153,6 +155,26 @@ groot.shell: ## Interactive shell in the GR00T image, NFS mounted
 		-v /mnt/nas/checkpoints/brainstack:/checkpoints \
 		-v /mnt/nas/checkpoints/brainstack/models:/models:ro \
 		-e HF_HOME=/checkpoints/hf $(GROOT_IMAGE) bash
+
+reasoner.build: ## Build the Cosmos-Reason2-2B reasoner image (phase 5 — see reasoner/README.md)
+	docker build --platform linux/amd64 \
+		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
+		-t $(REASONER_IMAGE) \
+		-t $(REGISTRY)/mag/brainstack-reasoner:latest \
+		reasoner/
+
+reasoner.smoke: ## Cosmos-Reason2-2B: one instruction + one image -> JSON subgoals -> NFS + tracking
+	@REASONER_IMAGE=$(REASONER_IMAGE) $(TRACKING_URI_PASS) bash scripts/reasoner_smoke.sh $(ARGS)
+
+reasoner.test: ## Offline unit test of the subgoal parser/validator — host python3, no GPU
+	@python3 reasoner/test_subgoals_offline.py
+
+reasoner.shell: ## Interactive shell in the reasoner image, NFS mounted
+	docker run --rm -it --platform linux/amd64 --gpus all \
+		-v /mnt/nas/datasets/brainstack:/data:ro \
+		-v /mnt/nas/checkpoints/brainstack:/checkpoints \
+		-v /mnt/nas/checkpoints/brainstack/models:/models:ro \
+		-e HF_HOME=/checkpoints/hf $(REASONER_IMAGE) bash
 
 tracking.build: ## Build the tracking image (MLflow, CPU-only, NAS-resident)
 	docker build --platform linux/amd64 \

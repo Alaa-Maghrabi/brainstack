@@ -7,6 +7,8 @@
 #   worldmodels worldmodels/test_frame_unwrap.py inside brainstack-worldmodels
 #   isaac       the make isaac.test suites inside brainstack-isaac
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
+#   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
+#               the Cosmos-Reason2 smoke judges its reply by)
 #
 # Each check prints exactly one PASS/FAIL line, or SKIP when its container
 # image has not been built yet — a skip is not a failure. The script exits
@@ -88,6 +90,17 @@ if lr_out="$(timeout 300 python3 scripts/test_lerobot_wrappers.py 2>&1)"; then
 else
     fail "lerobot: test_lerobot_wrappers.py failed"
     printf '%s\n' "$lr_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 5. reasoner — the subgoal parser/validator (valid JSON, 2..8 entries, no echo
+#    of the instruction). Pure stdlib, host-only, so it never SKIPs.
+# --------------------------------------------------------------------------- #
+if rs_out="$(timeout 120 python3 reasoner/test_subgoals_offline.py 2>&1)"; then
+    pass "reasoner: test_subgoals_offline.py ok — $(suite_summary "$rs_out")"
+else
+    fail "reasoner: test_subgoals_offline.py failed"
+    printf '%s\n' "$rs_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #
