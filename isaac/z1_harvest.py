@@ -6,30 +6,40 @@ socket and no `z1_controller` in this image or this file. The only actuation is
 `SingleArticulation.apply_action` against a PhysX articulation on a USD stage.
 
 What one run does: build ONE World, stage and camera (ground + light + Z1 +
-two cubes), then per episode:
+two cubes, + a goal marker for the push task), then per episode:
   1. draw a randomization (`domain_randomization.sample`) and log every value,
   2. apply it IN PLACE to the existing prims and reset the arm to home,
-  3. drive the arm through scripted joint-space waypoints on the PhysX backend,
-  4. record commanded action, measured joint state, cube pose and (when the
-     camera works) an RGB image per frame,
+  3. drive the arm with a scripted expert on the PhysX backend,
+  4. record commanded action, measured joint state, cube (and goal) pose, the
+     task labels and (when the camera works) an RGB image per frame,
   5. write the whole batch as one LeRobot v3.0 dataset (`lerobot_writer`).
+
+Two scripted experts, chosen by Z1_HARVEST_TASK:
+
+* `push` (default) — the task: push cube_0 onto a per-episode goal drawn
+  +0.10..+0.20 m along +x from its spawn (`push_task.PushExpert`: URDF
+  kinematics + damped-least-squares IK on link06, closed loop on the measured
+  cube). Adds `next.reward` (-cube_0-to-goal distance), `next.success`
+  (within `push_task.SUCCESS_TOL_M`) and `next.done`, and widens
+  `observation.environment_state` to both cubes + the goal (17). An episode
+  succeeds when its LAST frame does; the run prints `task success: N/EPISODES`.
+* `sweep` — the original joint-space waypoint sweep, no task and no labels;
+  byte-identical to earlier harvests for the same seed.
 
 Whether the dataset carries `observation.images.harvest_camera` is decided ONCE,
 before episode 0, by probing the camera: LeRobot features are fixed for the whole
 dataset, so a run is either image+state for every episode or state-only for every
 episode, never a mix.
 
-The policy is deliberately scripted, not learned — the deliverable is the
-harvest pipeline and its schema, not task success. Episodes are labelled
-"sweep the workspace with the Z1 arm", which is what actually happens; calling
-them a pick would be a lie in the metadata.
-
 Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
 `sys.argv` itself:
 
-    Z1_HARVEST_ROOT      dataset root          (default /data/lerobot/brainstack/z1_sim_sweep_v0)
+    Z1_HARVEST_TASK      push | sweep          (default push)
+    Z1_HARVEST_ROOT      dataset root          (default follows the task:
+                                                /data/lerobot/brainstack/z1_sim_push_v0
+                                                or .../z1_sim_sweep_v0)
     Z1_HARVEST_EPISODES  episodes to record    (default 5)
-    Z1_HARVEST_FRAMES    frames per episode    (default 120)
+    Z1_HARVEST_FRAMES    frames per episode    (default 180 push, 120 sweep)
     Z1_HARVEST_FPS       recorded frame rate   (default 30)
     Z1_HARVEST_SEED      run seed              (default: drawn from OS entropy
                                                 and printed; set it to replay a run)
@@ -66,13 +76,16 @@ import numpy as np  # noqa: E402
 
 import domain_randomization as dr  # noqa: E402
 from frames import FrameStream, _blank, parse_res, to_rgb_uint8  # noqa: E402
+import push_task as pt  # noqa: E402
 from sim_arrays import as_float32, physics_backend  # noqa: E402
 import z1_urdf  # noqa: E402
 from lerobot_writer import LeRobotV3Writer, image_feature  # noqa: E402
 
-ROOT = os.environ.get("Z1_HARVEST_ROOT", "/data/lerobot/brainstack/z1_sim_sweep_v0")
+# Z1_HARVEST_TASK picks the expert; the default root follows it (Z1_HARVEST_ROOT wins).
+TASK_KIND, ROOT = pt.resolve_task(os.environ)
 EPISODES = int(os.environ.get("Z1_HARVEST_EPISODES", "5"))
-FRAMES = int(os.environ.get("Z1_HARVEST_FRAMES", "120"))
+# Default follows the task: 180 for push (room for a re-approach), 120 for sweep.
+FRAMES = int(os.environ.get("Z1_HARVEST_FRAMES") or pt.DEFAULT_FRAMES[TASK_KIND])
 FPS = int(os.environ.get("Z1_HARVEST_FPS", "30"))
 SEED, SEED_SOURCE = dr.resolve_run_seed()
 ASSET_CACHE = os.environ.get("Z1_ASSET_CACHE", "/checkpoints/isaac/assets/z1")
@@ -86,8 +99,10 @@ IMAGE_KEY = "observation.images.harvest_camera"
 PHYSICS_BACKEND, PHYSICS_DEVICE = physics_backend(os.environ.get("Z1_HARVEST_PHYSICS_DEVICE", ""))
 
 PHYSICS_HZ = 120
-TASK = "sweep the workspace with the Z1 arm"
+# The task string in meta/tasks.parquet says what the episodes actually do.
+TASK = pt.TASK_TEXT[TASK_KIND]
 ROBOT_TYPE = "unitree_z1_sim"
+GOAL_MARKER_M = (2 * pt.SUCCESS_TOL_M, 2 * pt.SUCCESS_TOL_M, 0.002)  # the tolerance square
 
 
 def waypoint_policy(limits: dict[str, tuple[float, float]], seed: int,
@@ -164,10 +179,28 @@ def build_scene(world, randomization: dict, z1_usd: str):
             color=np.array(spec["rgb"]),
             mass=spec["mass_kg"],
         )))
-    return z1, cubes, ground_material, light
+    # Push task: a flat, collision-free square on the table at the goal, the
+    # size of the success tolerance, so an image-conditioned policy can SEE
+    # where the cube has to go (the goal is also in environment_state).
+    marker = None
+    if "goal" in randomization:
+        from isaacsim.core.api.objects import VisualCuboid
+
+        marker = world.scene.add(VisualCuboid(
+            prim_path="/World/goal_marker", name="goal_marker",
+            position=_goal_marker_position(randomization), size=1.0,
+            scale=np.array(GOAL_MARKER_M), color=np.array([0.1, 0.8, 0.2]),
+        ))
+    return z1, cubes, ground_material, light, marker
 
 
-def apply_randomization(world, randomization: dict, cubes, ground_material, light) -> None:
+def _goal_marker_position(randomization: dict) -> np.ndarray:
+    gx, gy, _ = randomization["goal"]["position_m"]
+    return np.array([gx, gy, GOAL_MARKER_M[2] / 2.0])
+
+
+def apply_randomization(world, randomization: dict, cubes, ground_material, light,
+                        marker=None) -> None:
     """Write one episode's randomization onto the EXISTING scene, in place.
 
     This replaces the old per-episode `World.clear_instance()` +
@@ -199,6 +232,10 @@ def apply_randomization(world, randomization: dict, cubes, ground_material, ligh
             material.set_color(np.array(spec["rgb"], dtype=np.float32))
         cube.set_default_state(position=position, orientation=orientation,
                                linear_velocity=np.zeros(3), angular_velocity=np.zeros(3))
+    if marker is not None:
+        position = _goal_marker_position(randomization)
+        marker.set_world_pose(position=position)
+        marker.set_default_state(position=position)
 
 
 def home_arm(z1, home) -> None:
@@ -314,10 +351,23 @@ def capture_frame(world, camera, path: Path, warmup: int = 8,
         return None
 
 
-def record_episode(world, z1, cube, targets: np.ndarray, frames: int,
+def _pose7(prim) -> np.ndarray:
+    position, orientation = prim.get_world_pose()
+    return np.concatenate([as_float32(position), as_float32(orientation)])
+
+
+def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
                    steps_per_frame: int, camera=None,
-                   rest_frame: np.ndarray | None = None) -> dict[str, np.ndarray]:
+                   rest_frame: np.ndarray | None = None,
+                   expert: pt.PushExpert | None = None,
+                   goal=None) -> dict[str, np.ndarray]:
     """Drive the arm and sample the scene at the recorded frame rate.
+
+    Sweep: `targets` is the whole `(frames, 6)` joint plan, fixed up front, and
+    environment_state is cube_0's pose (7). Push: `expert` computes each
+    frame's command from cube_0's pose as measured at the end of the previous
+    frame (closed loop), and environment_state is cube_0 + cube_1 + goal (17).
+    Either way `action` is the commanded joint positions.
 
     With a camera, the LAST physics step of each recorded frame renders
     (`render=True`) and that image becomes the frame's
@@ -328,23 +378,38 @@ def record_episode(world, z1, cube, targets: np.ndarray, frames: int,
     """
     from isaacsim.core.utils.types import ArticulationAction
 
+    cube = cubes[0]
     stream = (FrameStream(frames, IMAGE_RES[0], IMAGE_RES[1], fallback=rest_frame)
               if camera is not None else None)
 
     action = np.empty((frames, 6), dtype=np.float32)
     state = np.empty((frames, 12), dtype=np.float32)
-    env_state = np.empty((frames, 7), dtype=np.float32)
+    env_state = np.empty((frames, 7 if expert is None else 17), dtype=np.float32)
 
     # The torch backend (GPU PhysX) moves actions with `.to(device)`, so a numpy
     # target would raise; the numpy backend takes them as-is.
     if PHYSICS_BACKEND == "torch":
         import torch
-        commanded = torch.as_tensor(targets, dtype=torch.float32, device=PHYSICS_DEVICE)
+
+        def to_device(a):
+            return torch.as_tensor(a, dtype=torch.float32, device=PHYSICS_DEVICE)
     else:
-        commanded = targets
+        def to_device(a):
+            return a
+    commanded = to_device(targets) if expert is None else None
+    cube_xy = _pose7(cube)[:2] if expert is not None else None
+    q_measured = None  # joints at the end of the previous frame (push only)
 
     for i in range(frames):
-        z1.apply_action(ArticulationAction(joint_positions=commanded[i]))
+        if expert is None:
+            z1.apply_action(ArticulationAction(joint_positions=commanded[i]))
+            action[i] = targets[i]
+        else:
+            action[i] = expert.step(i, cube_xy, q_measured)
+            # Velocity feedforward so the drives track the moving target
+            # (see PushExpert.velocity); the recorded action is the position.
+            z1.apply_action(ArticulationAction(joint_positions=to_device(action[i]),
+                                               joint_velocities=to_device(expert.velocity)))
         for step in range(steps_per_frame):
             world.step(render=stream is not None and step == steps_per_frame - 1)
         if stream is not None:
@@ -354,18 +419,41 @@ def record_episode(world, z1, cube, targets: np.ndarray, frames: int,
         # as_float32 brings it back to the float32 numpy the writer expects.
         positions = as_float32(z1.get_joint_positions())[:6]
         velocities = as_float32(z1.get_joint_velocities())[:6]
-        cube_pos, cube_rot = cube.get_world_pose()
-        action[i] = targets[i]
         state[i] = np.concatenate([positions, velocities])
-        env_state[i] = np.concatenate([as_float32(cube_pos), as_float32(cube_rot)])
+        if expert is None:
+            cube_pos, cube_rot = cube.get_world_pose()
+            env_state[i] = np.concatenate([as_float32(cube_pos), as_float32(cube_rot)])
+        else:
+            pose0 = _pose7(cube)
+            cube_xy, q_measured = pose0[:2], positions
+            env_state[i] = np.concatenate([pose0, _pose7(cubes[1]),
+                                           np.asarray(goal, dtype=np.float32)])
     data = {"action": action, "observation.state": state,
             "observation.environment_state": env_state}
+    if expert is not None:
+        data.update(pt.episode_labels(env_state, goal))
     if stream is not None:
         data[IMAGE_KEY] = stream.result()
         if stream.repeated:
             print(f"  warn: {stream.repeated}/{frames} camera readbacks were blank; "
                   "each repeated the previous image")
     return data
+
+
+def _check_tool_kinematics(z1, kinematics: pt.Z1Kinematics, q) -> None:
+    """Print where PhysX has link06 against where the expert's URDF FK puts it,
+    at the same measured joints — the expert is open about trusting the URDF,
+    so a disagreement must be visible in the log. Diagnostic only, never fatal."""
+    try:
+        view = z1._articulation_view._physics_view
+        names = list(view.shared_metatype.link_names)
+        transforms = as_float32(view.get_link_transforms()).reshape(-1, len(names), 7)
+        physx = transforms[0, names.index("link06"), :3].astype(np.float64)
+        urdf = kinematics.link06_position(q)
+        print(f"  link06 check: PhysX {np.round(physx, 4).tolist()} vs URDF FK "
+              f"{np.round(urdf, 4).tolist()} -> {np.linalg.norm(physx - urdf) * 1000:.1f} mm apart")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  link06 check: unavailable ({type(exc).__name__}: {exc})")
 
 
 def main() -> int:
@@ -378,7 +466,9 @@ def main() -> int:
         print(f"isaac sim: {get_version()[0]}")
     except Exception as exc:  # noqa: BLE001
         print(f"isaac sim: version unavailable ({type(exc).__name__})")
-    print(f"config: root={ROOT} episodes={EPISODES} frames={FRAMES} fps={FPS}")
+    print(f"config: task={TASK_KIND} root={ROOT} episodes={EPISODES} frames={FRAMES} fps={FPS}")
+    print(f"task: {TASK!r}" + (f" (success = cube_0 within {pt.SUCCESS_TOL_M:.2f} m of the goal "
+                               "at the last frame)" if TASK_KIND == "push" else " (no task labels)"))
     if SEED_SOURCE == "entropy":
         print(f"run seed: {SEED} (drawn from OS entropy — two runs of this command "
               f"randomize differently)")
@@ -391,17 +481,11 @@ def main() -> int:
     print(f"z1 usd: {z1_usd} (cached={gaps['cached']})")
     print(f"z1 fidelity gaps: {json.dumps({k: v for k, v in gaps.items() if k != 'source'})}")
 
-    joint_names = z1_urdf.JOINT_NAMES
-    features = {
-        "action": {"dtype": "float32", "shape": (6,), "names": joint_names},
-        "observation.state": {"dtype": "float32", "shape": (12,),
-                              "names": [f"{n}.pos" for n in joint_names]
-                                       + [f"{n}.vel" for n in joint_names]},
-        "observation.environment_state": {"dtype": "float32", "shape": (7,),
-                                          "names": ["cube_0.x", "cube_0.y", "cube_0.z",
-                                                    "cube_0.qw", "cube_0.qx",
-                                                    "cube_0.qy", "cube_0.qz"]},
-    }
+    # Sweep = the schema every earlier harvest wrote; push = a strict superset
+    # (environment_state 7 -> 17, plus next.reward / next.success / next.done).
+    features = pt.harvest_features(TASK_KIND, z1_urdf.JOINT_NAMES)
+    kinematics = pt.Z1Kinematics() if TASK_KIND == "push" else None
+    successes, final_distances = 0, []
     steps_per_frame = max(PHYSICS_HZ // FPS, 1)
     randomizations = []
     captured_frames: list[Path] = []
@@ -416,7 +500,8 @@ def main() -> int:
     world = World(stage_units_in_meters=1.0, physics_dt=1.0 / PHYSICS_HZ,
                   rendering_dt=1.0 / PHYSICS_HZ,
                   backend=PHYSICS_BACKEND, device=PHYSICS_DEVICE)
-    z1, cubes, ground_material, light = build_scene(world, dr.sample(SEED, 0, n_cubes=2), z1_usd)
+    z1, cubes, ground_material, light, marker = build_scene(
+        world, dr.sample(SEED, 0, n_cubes=2, task=TASK_KIND), z1_usd)
     camera = add_camera(world)
     world.reset()
     if camera is not None:
@@ -454,12 +539,12 @@ def main() -> int:
                              features=features, task=TASK)
 
     for episode in range(EPISODES):
-        randomization = dr.sample(SEED, episode, n_cubes=2)
+        randomization = dr.sample(SEED, episode, n_cubes=2, task=TASK_KIND)
         randomizations.append(randomization)
         print(dr.summarize(randomization))
 
         episode_t0 = time.perf_counter()
-        apply_randomization(world, randomization, cubes, ground_material, light)
+        apply_randomization(world, randomization, cubes, ground_material, light, marker)
         world.reset()
         home_arm(z1, home)
 
@@ -480,9 +565,18 @@ def main() -> int:
             print(f"  removed a stale frame from an earlier run: {frame_path}")
 
         t0 = time.perf_counter()
-        targets = waypoint_policy(limits, dr.episode_seed(SEED, episode), FRAMES)
-        data = record_episode(world, z1, cubes[0], targets, FRAMES, steps_per_frame,
-                              camera=record_camera, rest_frame=rest_frame)
+        if TASK_KIND == "push":
+            goal = randomization["goal"]["position_m"]
+            expert = pt.PushExpert(kinematics, as_float32(home), dr.spawn_pose(
+                randomization["cubes"][0])[0][:2], randomization["cubes"][0]["size_m"],
+                goal, FRAMES, FPS)
+            data = record_episode(world, z1, cubes, None, FRAMES, steps_per_frame,
+                                  camera=record_camera, rest_frame=rest_frame,
+                                  expert=expert, goal=goal)
+        else:
+            targets = waypoint_policy(limits, dr.episode_seed(SEED, episode), FRAMES)
+            data = record_episode(world, z1, cubes, targets, FRAMES, steps_per_frame,
+                                  camera=record_camera, rest_frame=rest_frame)
         moved = float(np.abs(data["observation.state"][-1, :6]
                              - data["observation.state"][0, :6]).max())
         now = time.perf_counter()
@@ -493,6 +587,21 @@ def main() -> int:
             print("HARVEST_FAIL: the arm did not move — the drives are not tracking the "
                   "commanded positions, so these episodes would record nothing")
             return 1
+        if TASK_KIND == "push":
+            line, ok, final = pt.summarize_episode(episode, data["observation.environment_state"], goal)
+            print(line)
+            track = np.abs(data["action"] - data["observation.state"][:, :6]).max(axis=0)
+            print(f"  push ep{episode}: hover IK error {expert.hover_err * 1000:.1f} mm, "
+                  f"re-approaches {expert.reapproaches}, "
+                  f"final phase {expert.phase}, max |command - measured| per joint "
+                  f"{np.round(track, 3).tolist()} rad")
+            if episode == 0:
+                _check_tool_kinematics(z1, kinematics, data["observation.state"][-1, :6])
+            randomization["final_goal_distance_m"] = final
+            randomization["success"] = ok
+            randomization["reapproaches"] = expert.reapproaches
+            successes += ok
+            final_distances.append(final)
         writer.add_episode(data)
 
     info = writer.finalize()
@@ -527,6 +636,10 @@ def main() -> int:
     else:
         print("  sim frames: none — dataset is state-only, so the world-model "
               "rollouts have no sim image to condition on")
+    if TASK_KIND == "push":
+        print(f"  final cube_0-to-goal distances (m): {[round(d, 4) for d in final_distances]}")
+        print(f"task success: {successes}/{EPISODES} (cube_0 within {pt.SUCCESS_TOL_M:.2f} m "
+              "of the goal at the last frame)")
     print("HARVEST_OK: episodes written in LeRobot v3.0 format")
     return 0
 

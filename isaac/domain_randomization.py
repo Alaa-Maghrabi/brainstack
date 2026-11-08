@@ -27,6 +27,8 @@ import secrets
 
 import numpy as np
 
+import push_task
+
 SEED_ENV = "Z1_HARVEST_SEED"
 
 # Each axis is (low, high), sampled uniformly. Chosen to be visibly different
@@ -39,6 +41,9 @@ CUBE_SIZE_M = (0.04, 0.07)
 # ~0.7 m reach so a scripted sweep can plausibly interact with the cubes.
 CUBE_X_M = (0.25, 0.50)
 CUBE_Y_M = (-0.20, 0.20)
+# The goal for cube_0 (push task only) is the 5th axis: `push_task.GOAL_DX_M`
+# along +x from the spawn, capped inside the reach. See `sample(task=...)`.
+TASKS = ("push", "sweep")
 
 
 def resolve_run_seed(environ: dict | None = None) -> tuple[int, str]:
@@ -68,8 +73,17 @@ def episode_seed(run_seed: int, episode_index: int) -> int:
     return int(np.random.SeedSequence([run_seed, episode_index]).generate_state(1)[0])
 
 
-def sample(run_seed: int, episode_index: int, n_cubes: int = 2) -> dict:
-    """Draw one episode's randomization. Pure data — the scene applies it."""
+def sample(run_seed: int, episode_index: int, n_cubes: int = 2, task: str = "sweep") -> dict:
+    """Draw one episode's randomization. Pure data — the scene applies it.
+
+    `task="push"` adds the goal axis (`goal`, see `push_task.sample_goal`) and
+    keeps cube_1 out of cube_0's push corridor. Both are drawn AFTER every
+    sweep value from the same generator, so the light, friction and cube draws
+    — and therefore a sweep harvest — are identical for a given seed whatever
+    the task; `task="sweep"` returns exactly the dict it always did.
+    """
+    if task not in TASKS:
+        raise ValueError(f"unknown task {task!r}; expected one of {TASKS}")
     seed = episode_seed(run_seed, episode_index)
     rng = np.random.default_rng(seed)
 
@@ -87,7 +101,7 @@ def sample(run_seed: int, episode_index: int, n_cubes: int = 2) -> dict:
             "rgb": [float(c) for c in rng.uniform(0.1, 1.0, size=3)],
         })
 
-    return {
+    out = {
         "episode_index": episode_index,
         "run_seed": int(run_seed),
         "episode_seed": seed,
@@ -95,6 +109,29 @@ def sample(run_seed: int, episode_index: int, n_cubes: int = 2) -> dict:
         "table_friction": uniform(TABLE_FRICTION),
         "cubes": cubes,
     }
+    if task == "push":
+        out["task"] = "push"
+        out["goal"] = push_task.sample_goal(rng, cubes[0]["position_xy_m"], cubes[0]["size_m"])
+        for other in cubes[1:]:
+            _clear_push_corridor(cubes[0], other, out["goal"])
+    return out
+
+
+def _clear_push_corridor(pushed: dict, other: dict, goal: dict) -> None:
+    """Move `other` sideways if it sits where the arm hovers, descends or
+    pushes `pushed` — a collision there would make the expert's episode a
+    two-cube shove rather than the task. Deterministic, and logged in the cube
+    record (`moved_for_push_m`) so the sidecar says what was changed."""
+    x0, y0 = pushed["position_xy_m"]
+    x1, y1 = other["position_xy_m"]
+    reach = (pushed["size_m"] + other["size_m"]) / 2.0 + push_task.CORRIDOR_HALF_WIDTH_M
+    x_lo = x0 - pushed["size_m"] - push_task.CORRIDOR_BEHIND_M
+    x_hi = goal["position_m"][0] + pushed["size_m"] + 0.03
+    if x_lo <= x1 <= x_hi and abs(y1 - y0) < reach:
+        side = -1.0 if y0 >= 0.0 else 1.0
+        new_y = y0 + side * (reach + 0.02)
+        other["moved_for_push_m"] = [0.0, float(new_y - y1)]
+        other["position_xy_m"] = [float(x1), float(new_y)]
 
 
 def spawn_pose(cube: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -119,6 +156,10 @@ def summarize(dr: dict) -> str:
         f"/{c['size_m'] * 100:.1f}cm/{c['mass_kg'] * 1000:.0f}g"
         for c in dr["cubes"]
     )
-    return (f"DR ep{dr['episode_index']:03d} seed={dr['episode_seed']} "
+    line = (f"DR ep{dr['episode_index']:03d} seed={dr['episode_seed']} "
             f"light={dr['light_intensity_lux']:.1f}lux "
             f"friction={dr['table_friction']:.3f} {cubes}")
+    if "goal" in dr:
+        gx, gy, _ = dr["goal"]["position_m"]
+        line += f" goal@({gx:.3f},{gy:.3f})/+{dr['goal']['dx_m'] * 100:.1f}cm"
+    return line

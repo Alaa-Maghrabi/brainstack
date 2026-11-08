@@ -27,6 +27,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import domain_randomization as dr  # noqa: E402
+import push_task as pt  # noqa: E402
 import z1_urdf  # noqa: E402
 from frames import FrameStream, _blank, parse_res, resize_rgb, to_rgb_uint8  # noqa: E402
 from sim_arrays import as_float32, physics_backend  # noqa: E402
@@ -242,7 +243,8 @@ def test_suite_stays_isaac_free():
 
     banned = ("isaacsim", "omni", "carb", "pxr", "z1_harvest")
     for name in ("test_harvest_offline.py", "frames.py", "sim_arrays.py",
-                 "domain_randomization.py", "z1_urdf.py", "lerobot_writer.py"):
+                 "domain_randomization.py", "z1_urdf.py", "lerobot_writer.py",
+                 "push_task.py"):
         tree = ast.parse((Path(__file__).parent / name).read_text())
         for node in ast.walk(tree):
             mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
@@ -755,6 +757,258 @@ def test_harvest_decides_the_image_feature_once():
     assert rec and any(k.arg == "camera" for k in rec[0].keywords)
 
 
+# ------------------------------------------------------------------ push task
+def _push_episode(seed: int, frames: int = FRAMES) -> dict[str, np.ndarray]:
+    """A push-schema episode whose cube_0 slides onto the goal at the end."""
+    rng = np.random.default_rng(seed)
+    goal = np.array([0.5, 0.1, 0.025])
+    env = rng.normal(size=(frames, 17)).astype(np.float32) * 0.01
+    env[:, :2] = np.linspace([0.35, 0.1], goal[:2], frames)
+    env[:, 14:] = goal
+    data = {"action": rng.normal(size=(frames, 6)).astype(np.float32),
+            "observation.state": rng.normal(size=(frames, 12)).astype(np.float32),
+            "observation.environment_state": env}
+    data.update(pt.episode_labels(env, goal))
+    return data
+
+
+def _write_push_dataset(root: Path, episodes: int = EPISODES) -> tuple[dict, list]:
+    writer = LeRobotV3Writer(root=root, fps=FPS, robot_type="unitree_z1_sim",
+                             features=pt.harvest_features("push"), task=pt.TASK_PUSH)
+    data = [_push_episode(100 + i) for i in range(episodes)]
+    for ep in data:
+        writer.add_episode(ep)
+    return writer.finalize(), data
+
+
+def test_sweep_schema_is_unchanged():
+    """`--task sweep` must keep writing the schema every earlier harvest wrote
+    (z1_sim_sweep_v0, regression 043): no labels, environment_state = cube_0's 7."""
+    features = pt.harvest_features("sweep", z1_urdf.JOINT_NAMES)
+    assert list(features) == ["action", "observation.state", "observation.environment_state"]
+    assert features["observation.environment_state"] == {
+        "dtype": "float32", "shape": (7,),
+        "names": ["cube_0.x", "cube_0.y", "cube_0.z", "cube_0.qw", "cube_0.qx",
+                  "cube_0.qy", "cube_0.qz"]}
+    assert features["observation.state"]["names"][:2] == ["joint1.pos", "joint2.pos"]
+    assert features["action"] == {"dtype": "float32", "shape": (6,), "names": z1_urdf.JOINT_NAMES}
+    assert pt.TASK_TEXT["sweep"] == TASK
+
+
+def test_push_schema_is_a_superset_with_17_named_env_columns():
+    push, sweep = pt.harvest_features("push"), pt.harvest_features("sweep")
+    assert set(sweep) < set(push)
+    assert push["action"] == sweep["action"] and push["observation.state"] == sweep["observation.state"]
+    env = push["observation.environment_state"]
+    assert env["shape"] == (17,) and len(env["names"]) == 17 == len(set(env["names"]))
+    assert env["names"][:7] == sweep["observation.environment_state"]["names"]
+    assert env["names"][7:14] == [f"cube_1.{k}" for k in ("x", "y", "z", "qw", "qx", "qy", "qz")]
+    assert env["names"][14:] == ["goal.x", "goal.y", "goal.z"]
+    assert {k: push[k]["dtype"] for k in push if k.startswith("next.")} == {
+        "next.reward": "float32", "next.success": "bool", "next.done": "bool"}
+    assert all(push[k]["shape"] == (1,) for k in push if k.startswith("next."))
+
+
+def test_bool_features_are_bool_parquet_columns():
+    """next.success / next.done must land as Arrow bool (datasets.Value('bool')),
+    not the int64 every non-float32 dtype used to fall back to."""
+    import pyarrow.parquet as pq
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        info, data = _write_push_dataset(root)
+        assert info["features"]["next.success"] == {"dtype": "bool", "shape": [1], "names": None}
+        table = pq.read_table(root / "data/chunk-000/file-000.parquet")
+        schema = {f.name: str(f.type) for f in table.schema}
+        assert schema["next.success"] == "bool" and schema["next.done"] == "bool", schema
+        assert schema["next.reward"] == "float"
+        assert schema["observation.environment_state"].startswith("list<")
+        success = table.column("next.success").to_pylist()
+        done = table.column("next.done").to_pylist()
+        assert success == np.concatenate([d["next.success"] for d in data]).tolist()
+        assert sum(done) == EPISODES and all(done[(i + 1) * FRAMES - 1] for i in range(EPISODES))
+        assert all(success[(i + 1) * FRAMES - 1] for i in range(EPISODES))
+        stats = json.loads((root / "meta/stats.json").read_text())
+        assert stats["next.success"]["max"] == [1.0] and stats["next.done"]["min"] == [0.0]
+        assert len(table.column("observation.environment_state")[0].as_py()) == 17
+
+
+def test_push_labels_reward_success_done():
+    goal = [0.5, 0.0, 0.03]
+    env = np.zeros((4, 17), dtype=np.float32)
+    env[:, 0] = [0.30, 0.40, 0.48, 0.49]
+    env[:, 2] = 0.9  # z is ignored: the distance is planar
+    labels = pt.episode_labels(env, goal)
+    assert labels["next.reward"].dtype == np.float32
+    assert np.allclose(labels["next.reward"], [-0.20, -0.10, -0.02, -0.01], atol=1e-6)
+    assert labels["next.success"].dtype == np.bool_
+    assert labels["next.success"].tolist() == [False, False, True, True]
+    assert labels["next.done"].tolist() == [False, False, False, True]
+    line, ok, final = pt.summarize_episode(3, env, goal)
+    assert ok and np.isclose(final, 0.01) and "SUCCESS" in line and "0.010 m" in line
+
+
+def test_goal_axis_is_sampled_per_episode_inside_reach():
+    """The 5th DR axis: +0.10..+0.20 m along +x from cube_0, same y, inside the
+    reach, resting height, varying across episodes and replayable."""
+    goals = []
+    for seed in range(6):
+        for episode in range(8):
+            r = dr.sample(seed, episode, task="push")
+            c0, goal = r["cubes"][0], r["goal"]
+            gx, gy, gz = goal["position_m"]
+            assert pt.GOAL_DX_M[0] <= goal["dx_m"] <= pt.GOAL_DX_M[1] + 1e-12, goal
+            assert np.isclose(gx - c0["position_xy_m"][0], goal["dx_m"])
+            assert gy == c0["position_xy_m"][1] and np.isclose(gz, c0["size_m"] / 2)
+            assert math.hypot(gx, gy) <= pt.GOAL_MAX_RADIUS_M + 1e-9
+            assert f"goal@({gx:.3f},{gy:.3f})" in dr.summarize(r)
+            goals.append((gx, gy))
+    assert len(set(goals)) == len(goals)
+    assert dr.sample(3, 2, task="push") == dr.sample(3, 2, task="push")
+    try:
+        dr.sample(1, 0, task="pick")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unknown task must be rejected")
+
+
+def test_sweep_draws_are_unchanged_by_the_goal_axis():
+    """Sweep stays byte-for-byte: seed 1 episode 0 is the canonical
+    z1_sim_sweep_v0 sidecar's first row, and the push task draws the same
+    light / friction / cube_0 (the goal comes after, from the same stream)."""
+    sweep = dr.sample(1, 0)
+    assert "goal" not in sweep and "task" not in sweep
+    assert sweep["episode_seed"] == 1835504127
+    assert sweep["light_intensity_lux"] == 2426.6217819680965
+    assert sweep["table_friction"] == 0.35792202728283096
+    assert sweep["cubes"][0]["position_xy_m"] == [0.43484475924382815, -0.1438806246988507]
+    assert sweep["cubes"][1]["position_xy_m"] == [0.28501662961048246, 9.863941056381664e-05]
+    for seed, episode in [(1, 0), (5, 3), (42, 7)]:
+        s, p = dr.sample(seed, episode), dr.sample(seed, episode, task="push")
+        assert p["cubes"][0] == s["cubes"][0]
+        for key in ("episode_seed", "light_intensity_lux", "table_friction"):
+            assert p[key] == s[key]
+
+
+def test_push_keeps_cube_1_out_of_the_corridor():
+    moved = 0
+    for seed in range(10):
+        for episode in range(10):
+            r = dr.sample(seed, episode, task="push")
+            c0, c1 = r["cubes"]
+            reach = (c0["size_m"] + c1["size_m"]) / 2 + pt.CORRIDOR_HALF_WIDTH_M
+            x_lo = c0["position_xy_m"][0] - c0["size_m"] - pt.CORRIDOR_BEHIND_M
+            x_hi = r["goal"]["position_m"][0] + c0["size_m"] + 0.03
+            x1, y1 = c1["position_xy_m"]
+            assert not (x_lo <= x1 <= x_hi and abs(y1 - c0["position_xy_m"][1]) < reach), r
+            moved += "moved_for_push_m" in c1
+    assert 0 < moved < 100
+
+
+def test_task_knob_and_default_root():
+    assert pt.resolve_task({}) == ("push", "/data/lerobot/brainstack/z1_sim_push_v0")
+    assert pt.resolve_task({"Z1_HARVEST_TASK": "sweep"}) == (
+        "sweep", "/data/lerobot/brainstack/z1_sim_sweep_v0")
+    assert pt.resolve_task({"Z1_HARVEST_TASK": "sweep", "Z1_HARVEST_ROOT": ""})[1].endswith("sweep_v0")
+    assert pt.resolve_task({"Z1_HARVEST_ROOT": "/data/x"}) == ("push", "/data/x")
+    try:
+        pt.resolve_task({"Z1_HARVEST_TASK": "pick"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unknown Z1_HARVEST_TASK must be rejected")
+    source = (Path(__file__).parent / "z1_harvest.py").read_text()
+    assert "pt.resolve_task(os.environ)" in source and "Z1_HARVEST_TASK" in source
+    assert "task success: {successes}/{EPISODES}" in source
+
+
+def test_z1_kinematics_match_the_urdf_chain():
+    """FK at zero = the sum of the URDF joint origins (all rpy 0), the tool tip
+    is link06's collision cylinder end, and the Jacobian matches finite
+    differences."""
+    kin = pt.Z1Kinematics()
+    link06 = np.array([0.0, 0.0, 0.0585]) + [0, 0, 0.045] + [-0.35, 0, 0] + [0.218, 0, 0.057] \
+        + [0.07, 0, 0] + [0.0492, 0, 0]
+    assert np.allclose(kin.link06_position(np.zeros(6)), link06)
+    tip, axis = kin.tool(np.zeros(6))
+    assert np.allclose(tip, link06 + [0.051, 0, 0]) and np.allclose(axis, [1, 0, 0])
+    assert kin.tool_radius == 0.0325
+    assert np.allclose(kin.lower, [z1_urdf.joint_limits()[n][0] for n in z1_urdf.JOINT_NAMES])
+    q = np.array([0.3, 1.5, -1.0, 0.2, -0.4, 0.7])
+    J, tip, _ = kin.jacobian(q)
+    for i in range(6):
+        dq = np.zeros(6)
+        dq[i] = 1e-6
+        assert np.allclose((kin.tool(q + dq)[0] - tip) / 1e-6, J[:3, i], atol=1e-4)
+
+
+def _toy_push(seed: int, episode: int, frames: int = 120, slip: float = 0.0):
+    """The expert against a perfectly tracking arm and a quasi-static cube
+    (a disk the tool's disk shoves out of its way). `slip` turns that fraction
+    of each shove sideways — a yawed cube sliding along its face normal."""
+    kin = pt.Z1Kinematics()
+    r = dr.sample(seed, episode, task="push")
+    c0 = r["cubes"][0]
+    cube = np.array(c0["position_xy_m"], dtype=float)
+    expert = pt.PushExpert(kin, np.zeros(6), cube, c0["size_m"], r["goal"]["position_m"], frames, 30)
+    lowest, commands = np.inf, []
+    for i in range(frames):
+        q = expert.step(i, cube)
+        commands.append(q)
+        tip, axis = kin.tool(q)
+        # Lowest point of the tool's end face: its rim, r * sin(tilt) below the tip.
+        rim = tip[2] - kin.tool_radius * math.sqrt(max(1.0 - axis[2] ** 2, 0.0))
+        lowest = min(lowest, rim, *[T[2, 3] for T in kin.frames(q)])
+        reach = expert.contact(tip[:2])  # the expert's own contact model
+        if tip[2] < c0["size_m"]:
+            gap = cube - tip[:2]
+            if np.linalg.norm(gap) < reach:
+                new = tip[:2] + gap / np.linalg.norm(gap) * reach
+                moved = new - cube
+                cube = new + slip * np.array([-moved[1], moved[0]])
+    return expert, cube, r, np.array(commands), lowest
+
+
+def test_push_expert_reapproaches_a_sliding_cube():
+    """GPU finding (t_0ff46c33): a yawed cube slides along its face normal and
+    steering from behind cannot bring it back — 5/10 misses at 5-7 cm. The
+    expert must detect the lateral drift, back off, lift, re-approach behind
+    the cube on a fresh line, and still finish within tolerance in the push
+    task's default frame budget."""
+    frames = pt.DEFAULT_FRAMES["push"]
+    assert frames >= 150
+    hits, reapproached = 0, 0
+    for seed, episode in [(1, e) for e in range(5)] + [(2, 1), (3, 4)]:
+        expert, cube, r, commands, lowest = _toy_push(seed, episode, frames=frames, slip=0.3)
+        dist = np.linalg.norm(cube - np.array(r["goal"]["position_m"][:2]))
+        hits += dist <= pt.SUCCESS_TOL_M + 0.01
+        reapproached += expert.reapproaches > 0
+        assert expert.reapproaches <= pt.MAX_REAPPROACHES
+        assert commands.shape == (frames, 6) and lowest > -0.005
+        assert np.abs(np.diff(commands, axis=0)).max() < 0.15
+    assert reapproached >= 5, reapproached
+    assert hits >= 5, hits
+
+
+def test_push_expert_solves_the_kinematic_toy():
+    """The expert's logic, without physics: every sampled episode ends with
+    cube_0 inside the tolerance, the commands respect the joint limits and
+    stay continuous, and no link frame dips below the table."""
+    kin = pt.Z1Kinematics()
+    for seed, episode in [(1, e) for e in range(5)] + [(7, 0), (7, 3), (19, 2)]:
+        expert, cube, r, commands, lowest = _toy_push(seed, episode)
+        dist = np.linalg.norm(cube - np.array(r["goal"]["position_m"][:2]))
+        assert dist <= pt.SUCCESS_TOL_M, (seed, episode, dist)
+        assert np.linalg.norm(cube - r["cubes"][0]["position_xy_m"]) >= 0.05
+        assert expert.hover_err < 2e-3 and expert.phase == "hold"
+        assert expert.reapproaches == 0  # a cube that tracks its push line needs none
+        assert commands.dtype == np.float32 and commands.shape == (120, 6)
+        assert (commands >= kin.lower - 1e-6).all() and (commands <= kin.upper + 1e-6).all()
+        assert np.abs(np.diff(commands, axis=0)).max() < 0.12  # rad per 1/30 s frame
+        assert lowest > -0.005, (seed, episode, lowest)
+
+
 def test_loads_with_real_lerobot_if_available():
     """The only end-to-end proof of compatibility. LeRobot 0.4.4 needs Python
     3.10/3.11 and this stack's image is 3.12, so it is skipped there rather
@@ -784,6 +1038,15 @@ def test_loads_with_real_lerobot_if_available():
             expected = data[i // FRAMES][IMG_KEY][i % FRAMES].transpose(2, 0, 1) / 255.0
             assert np.allclose(image.numpy(), expected, atol=1e-6)
         assert ds[0]["action"].shape[-1] == 6
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _, data = _write_push_dataset(root)
+        ds = LeRobotDataset(repo_id="brainstack/z1_sim_push_v0", root=root)
+        last = ds[FRAMES - 1]
+        assert last["observation.environment_state"].shape[-1] == 17
+        assert bool(last["next.success"]) and bool(last["next.done"])
+        assert not bool(ds[0]["next.done"])
+        assert np.isclose(float(last["next.reward"]), data[0]["next.reward"][-1])
 
 
 if __name__ == "__main__":

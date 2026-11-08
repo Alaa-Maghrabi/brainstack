@@ -61,6 +61,11 @@ QUANTILES = [0.01, 0.10, 0.50, 0.90, 0.99]
 
 IMAGE_NAMES = ["height", "width", "channels"]
 
+# Numeric feature dtype -> pyarrow type factory. `bool` is what LeRobot's sim
+# datasets use for `next.success` / `next.done` (datasets.Value("bool")); it
+# used to fall through to int64 here, which LeRobot would load as a number.
+ARROW_TYPES = {"float32": "float32", "int64": "int64", "bool": "bool_"}
+
 # Added to every dataset by LeRobot itself; callers supply only their own keys.
 DEFAULT_FEATURES = {
     "timestamp": {"dtype": "float32", "shape": (1,), "names": None},
@@ -80,6 +85,8 @@ def feature_stats(array: np.ndarray) -> dict[str, np.ndarray]:
     the safer direction to differ in, and the aggregation below is identical.
     """
     a = np.asarray(array)
+    if a.dtype == np.bool_:  # min/max/mean/quantiles of a flag, as 0.0/1.0
+        a = a.astype(np.float64)
     if a.ndim == 1:
         a = a.reshape(-1, 1)
     stats = {
@@ -205,7 +212,7 @@ class LeRobotV3Writer:
                 if list(ft.get("names") or []) != IMAGE_NAMES:
                     raise ValueError(f"{key}: image names must be {IMAGE_NAMES}, "
                                      f"got {ft.get('names')}")
-            elif ft["dtype"] in ("float32", "int64"):
+            elif ft["dtype"] in ARROW_TYPES:
                 if len(shape) != 1:
                     raise ValueError(f"{key}: only 1-D numeric features are supported here, "
                                      f"got {ft['shape']}")
@@ -294,7 +301,7 @@ class LeRobotV3Writer:
                 continue
             arrays = [ep[key] for ep in self._frames]
             stacked = np.concatenate(arrays, axis=0)
-            arrow_dtype = pa.float32() if ft["dtype"] == "float32" else pa.int64()
+            arrow_dtype = getattr(pa, ARROW_TYPES[ft["dtype"]])()
             if ft["shape"] == (1,):  # scalar column, per get_hf_features_from_features
                 columns[key] = pa.array(stacked.reshape(-1), type=arrow_dtype)
                 schema_fields.append(pa.field(key, arrow_dtype))
