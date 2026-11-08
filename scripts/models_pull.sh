@@ -90,7 +90,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     fi
     args=(run --rm --platform linux/amd64
           -v "$repo_root:/repo:ro"
-          -e HF_TOKEN -e NGC_API_KEY
+          -e HF_TOKEN -e NGC_API_KEY -e HF_HUB_DISABLE_XET
           -e "MODELS_ROOT=$root"
           -e "HOME=/tmp"
           -u "$(id -u):$(id -g)")
