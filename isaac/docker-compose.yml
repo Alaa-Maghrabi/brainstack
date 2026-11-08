@@ -94,6 +94,8 @@ services:
       Z1_HARVEST_SEED: ${Z1_HARVEST_SEED:-}
       Z1_HARVEST_CAMERA: ${Z1_HARVEST_CAMERA:-1}
       Z1_HARVEST_CAMERA_RES: ${Z1_HARVEST_CAMERA_RES:-512x512}
+      # cuda:0 = PhysX GPU dynamics + GPU broadphase; cpu = the pre-GPU path.
+      Z1_HARVEST_PHYSICS_DEVICE: ${Z1_HARVEST_PHYSICS_DEVICE:-cuda:0}
       # Container-side path; bind the host dir at /meshes yourself (the make
       # wrapper's --mesh-root does). Empty = primitive visuals.
       Z1_MESH_ROOT: ${Z1_MESH_ROOT:-}

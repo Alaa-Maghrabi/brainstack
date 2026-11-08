@@ -30,6 +30,8 @@ Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
     Z1_MESH_ROOT         optional real meshes  (default unset -> primitive visuals)
     Z1_HARVEST_CAMERA    save one RGB frame per episode (default 1)
     Z1_HARVEST_CAMERA_RES  frame size, WxH     (default 512x512)
+    Z1_HARVEST_PHYSICS_DEVICE  PhysX device: cuda:0 (GPU dynamics + GPU
+                               broadphase, default) or cpu (the old path)
 """
 
 from __future__ import annotations
@@ -51,6 +53,7 @@ import numpy as np  # noqa: E402
 
 import domain_randomization as dr  # noqa: E402
 from frames import _blank  # noqa: E402
+from sim_arrays import as_float32, physics_backend  # noqa: E402
 import z1_urdf  # noqa: E402
 from lerobot_writer import LeRobotV3Writer  # noqa: E402
 
@@ -63,6 +66,8 @@ ASSET_CACHE = os.environ.get("Z1_ASSET_CACHE", "/checkpoints/isaac/assets/z1")
 MESH_ROOT = os.environ.get("Z1_MESH_ROOT") or None
 CAMERA = os.environ.get("Z1_HARVEST_CAMERA", "1") not in ("0", "false", "no")
 CAMERA_RES = tuple(int(v) for v in os.environ.get("Z1_HARVEST_CAMERA_RES", "512x512").split("x"))
+# GPU PhysX by default; "cpu" is kept for A/B timing and as a fallback.
+PHYSICS_BACKEND, PHYSICS_DEVICE = physics_backend(os.environ.get("Z1_HARVEST_PHYSICS_DEVICE", ""))
 
 PHYSICS_HZ = 120
 TASK = "sweep the workspace with the Z1 arm"
@@ -226,19 +231,27 @@ def record_episode(world, z1, cube, targets: np.ndarray, frames: int,
     state = np.empty((frames, 12), dtype=np.float32)
     env_state = np.empty((frames, 7), dtype=np.float32)
 
+    # The torch backend (GPU PhysX) moves actions with `.to(device)`, so a numpy
+    # target would raise; the numpy backend takes them as-is.
+    if PHYSICS_BACKEND == "torch":
+        import torch
+        commanded = torch.as_tensor(targets, dtype=torch.float32, device=PHYSICS_DEVICE)
+    else:
+        commanded = targets
+
     for i in range(frames):
-        target = targets[i]
-        z1.apply_action(ArticulationAction(joint_positions=target))
+        z1.apply_action(ArticulationAction(joint_positions=commanded[i]))
         for _ in range(steps_per_frame):
             world.step(render=False)
 
-        positions = np.asarray(z1.get_joint_positions(), dtype=np.float32)[:6]
-        velocities = np.asarray(z1.get_joint_velocities(), dtype=np.float32)[:6]
+        # On the GPU pipeline every getter returns a CUDA torch tensor;
+        # as_float32 brings it back to the float32 numpy the writer expects.
+        positions = as_float32(z1.get_joint_positions())[:6]
+        velocities = as_float32(z1.get_joint_velocities())[:6]
         cube_pos, cube_rot = cube.get_world_pose()
-        action[i] = target
+        action[i] = targets[i]
         state[i] = np.concatenate([positions, velocities])
-        env_state[i] = np.concatenate([np.asarray(cube_pos, dtype=np.float32),
-                                       np.asarray(cube_rot, dtype=np.float32)])
+        env_state[i] = np.concatenate([as_float32(cube_pos), as_float32(cube_rot)])
     return {"action": action, "observation.state": state,
             "observation.environment_state": env_state}
 
@@ -295,8 +308,12 @@ def main() -> int:
         # on top of episode 1's.
         World.clear_instance()
         create_new_stage()
+        episode_t0 = time.perf_counter()
+        # device=cuda:N makes PhysicsContext switch on GPU dynamics, the GPU
+        # broadphase and fabric before world.reset() — the banner below proves it.
         world = World(stage_units_in_meters=1.0, physics_dt=1.0 / PHYSICS_HZ,
-                      rendering_dt=1.0 / PHYSICS_HZ)
+                      rendering_dt=1.0 / PHYSICS_HZ,
+                      backend=PHYSICS_BACKEND, device=PHYSICS_DEVICE)
         z1, cubes = build_scene(world, randomization, z1_usd)
         camera = add_camera(world)
         world.reset()
@@ -307,7 +324,8 @@ def main() -> int:
             physics = world.get_physics_context()
             print(f"physics: PhysX | device={physics.device} "
                   f"| gpu_dynamics={physics.is_gpu_dynamics_enabled()} "
-                  f"| solver={physics.get_solver_type()}")
+                  f"| broadphase={physics.get_broadphase_type()} "
+                  f"| solver={physics.get_solver_type()} | backend={PHYSICS_BACKEND}")
             print(f"articulation: {z1.num_dof} dof {list(z1.dof_names)}")
             if z1.num_dof < 6:
                 print(f"HARVEST_FAIL: the Z1 articulation has {z1.num_dof} dof, expected >= 6 "
@@ -334,8 +352,10 @@ def main() -> int:
         data = record_episode(world, z1, cubes[0], targets, FRAMES, steps_per_frame)
         moved = float(np.abs(data["observation.state"][-1, :6]
                              - data["observation.state"][0, :6]).max())
-        print(f"  episode {episode}: {FRAMES} frames in {time.perf_counter() - t0:.1f}s, "
-              f"max joint travel {moved:.3f} rad")
+        now = time.perf_counter()
+        print(f"  episode {episode}: {FRAMES} frames in {now - t0:.2f}s, "
+              f"max joint travel {moved:.3f} rad "
+              f"(episode wall-clock {now - episode_t0:.2f}s incl. scene build + frame)")
         if moved < 1e-3:
             print("HARVEST_FAIL: the arm did not move — the drives are not tracking the "
                   "commanded positions, so these episodes would record nothing")

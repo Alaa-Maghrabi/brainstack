@@ -23,6 +23,7 @@ Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
 `sys.argv` itself and unknown flags become its problem rather than ours:
   ISAAC_SCENE_GROUND=local|asset   default `local`
   ISAAC_SCENE_STEPS=<n>            default 60
+  ISAAC_SCENE_PHYSICS_DEVICE=cuda:0|cpu  default cuda:0 (GPU dynamics + GPU broadphase)
 """
 
 import os
@@ -36,6 +37,11 @@ simulation_app = SimulationApp({"headless": True})
 
 GROUND = os.environ.get("ISAAC_SCENE_GROUND", "local").lower()
 STEPS = int(os.environ.get("ISAAC_SCENE_STEPS", "60"))
+DEVICE = os.environ.get("ISAAC_SCENE_PHYSICS_DEVICE", "cuda:0").strip().lower() or "cuda:0"
+# torch tensors on the GPU pipeline, numpy on CPU. Inline rather than imported
+# from sim_arrays.py: isaac_readiness.py --launch-scene runs this file alone in
+# RoboLab's env, where the sibling modules are not on the path.
+BACKEND = "numpy" if DEVICE == "cpu" else "torch"
 
 exit_code = 1
 try:
@@ -50,7 +56,9 @@ try:
     except Exception as exc:  # noqa: BLE001 — a version banner must never fail the run
         print(f"isaac sim: version unavailable ({type(exc).__name__})")
 
-    world = World(stage_units_in_meters=1.0)
+    # device=cuda:N makes PhysicsContext enable GPU dynamics + the GPU
+    # broadphase before reset(); the physics banner below is the proof.
+    world = World(stage_units_in_meters=1.0, backend=BACKEND, device=DEVICE)
 
     # `add_default_ground_plane()` references a USD off the Isaac assets root,
     # which is a NETWORK fetch — and when the root is unreachable it logs an
@@ -87,7 +95,8 @@ try:
         physics = world.get_physics_context()
         print(f"physics: PhysX | device={physics.device} "
               f"| gpu_dynamics={physics.is_gpu_dynamics_enabled()} "
-              f"| solver={physics.get_solver_type()}")
+              f"| broadphase={physics.get_broadphase_type()} "
+              f"| solver={physics.get_solver_type()} | backend={BACKEND}")
     except Exception as exc:  # noqa: BLE001
         print(f"physics: PhysX | context detail unavailable ({type(exc).__name__})")
 

@@ -5,6 +5,7 @@
 # is the point of the image; `make isaac.check` is the other, read-only report.
 #
 #   scripts/isaac_scene.sh [--ground local|asset] [--steps N] [--timeout SEC]
+#                          [--physics-device cuda:0|cpu]   (default cuda:0)
 #
 # Exit codes: 0 the scene booted and stepped · 1 it did not · 2 preconditions.
 
@@ -16,6 +17,8 @@ cd "$repo_root"
 IMAGE="${ISAAC_IMAGE:-brainstack-isaac:latest}"
 GROUND="${ISAAC_SCENE_GROUND:-local}"
 STEPS="${ISAAC_SCENE_STEPS:-60}"
+# cuda:0 = PhysX GPU dynamics + GPU broadphase (default); cpu = the pre-GPU path.
+PHYSICS_DEVICE="${ISAAC_SCENE_PHYSICS_DEVICE:-cuda:0}"
 # Kit's first boot on a fresh cache compiles shaders and populates the extension
 # registry, which is minutes, not seconds. The cache volumes below make every
 # later run far quicker.
@@ -25,8 +28,9 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --ground)  GROUND="${2:-}"; shift 2 ;;
         --steps)   STEPS="${2:-}"; shift 2 ;;
+        --physics-device) PHYSICS_DEVICE="${2:-}"; shift 2 ;;
         --timeout) TIMEOUT="${2:-}"; shift 2 ;;
-        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -62,10 +66,11 @@ caches=(
 name="brainstack-isaac-scene"
 args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g --name "$name"
       -e "ISAAC_SCENE_GROUND=$GROUND"
-      -e "ISAAC_SCENE_STEPS=$STEPS")
+      -e "ISAAC_SCENE_STEPS=$STEPS"
+      -e "ISAAC_SCENE_PHYSICS_DEVICE=$PHYSICS_DEVICE")
 for c in "${caches[@]}"; do args+=(-v "$c"); done
 
-echo "scene: ground=$GROUND steps=$STEPS timeout=${TIMEOUT}s image=$IMAGE"
+echo "scene: ground=$GROUND steps=$STEPS physics=$PHYSICS_DEVICE timeout=${TIMEOUT}s image=$IMAGE"
 # tee rather than capture: a cold Kit boot is minutes of shader compilation and
 # an operator staring at a silent terminal cannot tell it from a hang. The log
 # is KEPT — a failed boot is exactly when someone wants to read it again, and

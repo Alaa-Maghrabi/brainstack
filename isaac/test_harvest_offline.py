@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import domain_randomization as dr  # noqa: E402
 import z1_urdf  # noqa: E402
 from frames import _blank  # noqa: E402
+from sim_arrays import as_float32, physics_backend  # noqa: E402
 from lerobot_writer import (  # noqa: E402
     CODEBASE_VERSION,
     LeRobotV3Writer,
@@ -163,14 +164,58 @@ def test_blank_frames_are_not_mistaken_for_renders():
     assert not _blank(rng.integers(0, 256, (64, 64, 4), dtype=np.uint8))
 
 
+def test_gpu_physics_readbacks_become_float32_numpy():
+    """GPU PhysX (torch backend) hands back CUDA tensors from every getter, and
+    `np.asarray(cuda_tensor)` raises — the writer must still get float32 numpy."""
+
+    class FakeCudaTensor:                       # torch.Tensor's readback surface
+        def __init__(self, data):
+            self._data = np.asarray(data, dtype=np.float64)
+            self.moved = False
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            self.moved = True
+            return self
+
+        def numpy(self):
+            assert self.moved, "read a CUDA tensor without .cpu() first"
+            return self._data
+
+        def __array__(self, *a, **k):            # what np.asarray would hit
+            raise TypeError("can't convert cuda:0 device type tensor to numpy")
+
+    class FakeWarpArray:
+        def numpy(self):
+            return np.arange(3, dtype=np.float64)
+
+    for value in (FakeCudaTensor([0.1, 0.2, 0.3]), FakeWarpArray(),
+                  np.array([0.1, 0.2, 0.3]), [0.1, 0.2, 0.3]):
+        out = as_float32(value)
+        assert isinstance(out, np.ndarray) and out.dtype == np.float32 and out.shape == (3,)
+
+    assert physics_backend("") == ("torch", "cuda:0")           # default = GPU dynamics
+    assert physics_backend("cuda") == ("torch", "cuda:0")
+    assert physics_backend("CUDA:1") == ("torch", "cuda:1")
+    assert physics_backend("cpu") == ("numpy", "cpu")
+    try:
+        physics_backend("gpu")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unknown physics device must be rejected, not run on CPU")
+
+
 def test_suite_stays_isaac_free():
     """The suite's dependency set is numpy, pandas, pyarrow. Importing
     `z1_harvest` builds a SimulationApp, so it must never be imported here."""
     import ast
 
     banned = ("isaacsim", "omni", "carb", "pxr", "z1_harvest")
-    for name in ("test_harvest_offline.py", "frames.py", "domain_randomization.py",
-                 "z1_urdf.py", "lerobot_writer.py"):
+    for name in ("test_harvest_offline.py", "frames.py", "sim_arrays.py",
+                 "domain_randomization.py", "z1_urdf.py", "lerobot_writer.py"):
         tree = ast.parse((Path(__file__).parent / name).read_text())
         for node in ast.walk(tree):
             mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
