@@ -233,6 +233,45 @@ def test_suite_stays_isaac_free():
     assert not leaked, f"suite dependencies pulled in Isaac modules: {leaked}"
 
 
+def test_spawn_pose_rests_cube_on_table_at_its_yaw():
+    """The one pose helper used both to author the cubes and to move them in
+    place each episode: z = half the edge, unit scalar-first yaw quaternion."""
+    for episode in range(4):
+        for cube in dr.sample(11, episode)["cubes"]:
+            position, orientation = dr.spawn_pose(cube)
+            assert np.allclose(position[:2], cube["position_xy_m"])
+            assert np.isclose(position[2], cube["size_m"] / 2.0)
+            assert np.isclose(np.linalg.norm(orientation), 1.0)
+            assert orientation[1] == orientation[2] == 0.0
+            yaw = 2.0 * math.atan2(orientation[3], orientation[0])
+            assert np.isclose(math.remainder(yaw - cube["yaw_rad"], 2 * math.pi), 0.0)
+
+
+def test_harvest_keeps_one_stage_across_episodes():
+    """Regression guard (M3, t_e7a6f132): rebuilding the stage per episode
+    (`World.clear_instance()` + `create_new_stage()`) left the RTX render
+    product black after episode 0, so only one episode ever got a frame. The
+    World, stage and camera must be built once, outside the episode loop, and
+    randomization applied in place. Read as source — importing z1_harvest
+    would boot Kit."""
+    import ast
+
+    tree = ast.parse((Path(__file__).parent / "z1_harvest.py").read_text())
+    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    loops = [n for n in ast.walk(main) if isinstance(n, ast.For)]
+    assert loops, "main() has no episode loop"
+
+    def called(node):
+        return {(c.func.attr if isinstance(c.func, ast.Attribute) else getattr(c.func, "id", ""))
+                for c in ast.walk(node) if isinstance(c, ast.Call)}
+
+    in_loop = set().union(*(called(loop) for loop in loops))
+    for rebuild in ("clear_instance", "create_new_stage", "World", "add_camera", "build_scene"):
+        assert rebuild not in in_loop, f"{rebuild}() runs inside the episode loop"
+    assert {"create_new_stage", "World", "add_camera", "build_scene"} <= called(main)
+    assert {"apply_randomization", "home_arm", "capture_frame"} <= in_loop
+
+
 def test_randomization_is_reproducible():
     """Varying is only useful if a run can be replayed exactly."""
     assert dr.sample(7, 3) == dr.sample(7, 3)

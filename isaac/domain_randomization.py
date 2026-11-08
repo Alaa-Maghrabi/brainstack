@@ -97,6 +97,21 @@ def sample(run_seed: int, episode_index: int, n_cubes: int = 2) -> dict:
     }
 
 
+def spawn_pose(cube: dict) -> tuple[np.ndarray, np.ndarray]:
+    """`(position, orientation)` of one sampled cube at rest on the table.
+
+    Position is `[x, y, size/2]` (resting on z=0), orientation a scalar-first
+    `(w, x, y, z)` quaternion for a pure yaw. Used both when the cube prims are
+    first authored and when each later episode moves them in place, so the two
+    paths cannot drift apart.
+    """
+    x, y = cube["position_xy_m"]
+    yaw = float(cube["yaw_rad"])
+    position = np.array([x, y, cube["size_m"] / 2.0], dtype=np.float64)
+    orientation = np.array([np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)], dtype=np.float64)
+    return position, orientation
+
+
 def summarize(dr: dict) -> str:
     """One line for the run log — the values, not just that they were drawn."""
     cubes = " ".join(

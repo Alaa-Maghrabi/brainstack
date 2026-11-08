@@ -5,9 +5,10 @@ SIM ONLY. Nothing here can reach hardware: there is no Unitree SDK, no DDS, no
 socket and no `z1_controller` in this image or this file. The only actuation is
 `SingleArticulation.apply_action` against a PhysX articulation on a USD stage.
 
-What one run does, per episode:
+What one run does: build ONE World, stage and camera (ground + light + Z1 +
+two cubes), then per episode:
   1. draw a randomization (`domain_randomization.sample`) and log every value,
-  2. build ground + Z1 + two cubes with those values applied,
+  2. apply it IN PLACE to the existing prims and reset the arm to home,
   3. drive the arm through scripted joint-space waypoints on the PhysX backend,
   4. record commanded action, measured joint state and cube pose per frame,
   5. write the whole batch as one LeRobot v3.0 dataset (`lerobot_writer`).
@@ -103,7 +104,11 @@ def waypoint_policy(limits: dict[str, tuple[float, float]], seed: int,
 
 
 def build_scene(world, randomization: dict, z1_usd: str):
-    """Ground + light + Z1 + cubes, with this episode's randomization applied."""
+    """Ground + light + Z1 + cubes, authored ONCE per run.
+
+    Built with episode 0's randomization; every episode (0 included) then goes
+    through `apply_randomization`, which mutates these same prims.
+    """
     from isaacsim.core.api.materials import PhysicsMaterial
     from isaacsim.core.api.objects import DynamicCuboid, GroundPlane
     from isaacsim.core.api.robots import Robot
@@ -134,19 +139,61 @@ def build_scene(world, randomization: dict, z1_usd: str):
     # DR axis 3: per-cube spawn pose, size, mass and colour.
     cubes = []
     for spec in randomization["cubes"]:
-        x, y = spec["position_xy_m"]
         size = spec["size_m"]
-        yaw = spec["yaw_rad"]
         cubes.append(world.scene.add(DynamicCuboid(
             prim_path=f"/World/{spec['name']}",
             name=spec["name"],
-            position=np.array([x, y, size / 2.0]),
-            orientation=np.array([np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]),
+            position=dr.spawn_pose(spec)[0],
+            orientation=dr.spawn_pose(spec)[1],
             size=size,
             color=np.array(spec["rgb"]),
             mass=spec["mass_kg"],
         )))
-    return z1, cubes
+    return z1, cubes, ground_material, light
+
+
+def apply_randomization(world, randomization: dict, cubes, ground_material, light) -> None:
+    """Write one episode's randomization onto the EXISTING scene, in place.
+
+    This replaces the old per-episode `World.clear_instance()` +
+    `create_new_stage()` rebuild, after which the RTX render product never
+    produced pixels again (only episode 0 ever got a frame). The stage, the
+    camera and its render product now live for the whole run.
+
+    The timeline is stopped first: every write below is a plain USD attribute,
+    and PhysX re-parses the stage on the `play()` inside `world.reset()`, so a
+    new cube size, mass or friction is what the next episode simulates. The
+    spawn pose goes through `set_default_state`, which `world.reset()` imposes.
+    """
+    from pxr import UsdPhysics
+
+    world.stop()
+    light.GetIntensityAttr().Set(float(randomization["light_intensity_lux"]))
+    friction = float(randomization["table_friction"])
+    ground_material.set_static_friction(friction)
+    ground_material.set_dynamic_friction(friction)
+    for cube, spec in zip(cubes, randomization["cubes"]):
+        position, orientation = dr.spawn_pose(spec)
+        cube.set_size(float(spec["size_m"]))
+        # Extent drives bounds/culling; DynamicCuboid only authors it at creation.
+        half = float(spec["size_m"]) / 2.0
+        cube.geom.CreateExtentAttr().Set([(-half, -half, -half), (half, half, half)])
+        UsdPhysics.MassAPI.Apply(cube.prim).CreateMassAttr().Set(float(spec["mass_kg"]))
+        material = cube.get_applied_visual_material()
+        if material is not None:
+            material.set_color(np.array(spec["rgb"], dtype=np.float32))
+        cube.set_default_state(position=position, orientation=orientation,
+                               linear_velocity=np.zeros(3), angular_velocity=np.zeros(3))
+
+
+def home_arm(z1, home) -> None:
+    """Put the arm back at its rest pose with zero velocity and a matching
+    drive target, so an episode never starts where the previous sweep ended."""
+    from isaacsim.core.utils.types import ArticulationAction
+
+    z1.set_joint_positions(home)
+    z1.set_joint_velocities(home * 0)
+    z1.apply_action(ArticulationAction(joint_positions=home))
 
 
 def add_camera(world):
@@ -183,15 +230,14 @@ def capture_frame(world, camera, path: Path, warmup: int = 8,
     than just PhysX, so a failure here must not lose the episodes: it degrades
     to a state-only dataset and says so.
 
-    A FIXED warmup is not enough. Each episode rebuilds the stage
-    (`World.clear_instance()` + `create_new_stage()`), and after a rebuild the RTX
-    render product takes far longer to produce pixels than it does on the first
-    stage of the process. With `warmup=8` the first harvest wrote one real 50 KB
-    PNG for episode 0 and four pure-black ones for episodes 1-4 — and reported
-    "sim frames: 5", because black is neither None nor size 0. So step until the
-    frame is non-blank instead of assuming a step count, and treat exhausting the
-    budget as the documented state-only degradation rather than a saved black
-    rectangle.
+    A FIXED warmup is not enough: the first RTX render of the process takes many
+    frames to produce pixels, and with `warmup=8` an old harvest wrote pure-black
+    PNGs and reported "sim frames: 5", because black is neither None nor size 0.
+    So step until the frame is non-blank instead of assuming a step count, and
+    treat exhausting the budget as the documented state-only degradation rather
+    than a saved black rectangle. (Episodes 1+ used to stay black for good
+    because each one rebuilt the stage; the run now keeps one stage, so the
+    same render product serves every episode.)
     """
     from PIL import Image
 
@@ -296,41 +342,45 @@ def main() -> int:
     randomizations = []
     captured_frames: list[Path] = []
 
+    # ONE World, stage and camera for the whole run. Rebuilding them per episode
+    # (`World.clear_instance()` + `create_new_stage()`) left the RTX render
+    # product black for every episode after the first, so randomization is now
+    # applied by mutating these prims (`apply_randomization`).
+    # device=cuda:N makes PhysicsContext switch on GPU dynamics, the GPU
+    # broadphase and fabric before world.reset() — the banner below proves it.
+    create_new_stage()
+    world = World(stage_units_in_meters=1.0, physics_dt=1.0 / PHYSICS_HZ,
+                  rendering_dt=1.0 / PHYSICS_HZ,
+                  backend=PHYSICS_BACKEND, device=PHYSICS_DEVICE)
+    z1, cubes, ground_material, light = build_scene(world, dr.sample(SEED, 0, n_cubes=2), z1_usd)
+    camera = add_camera(world)
+    world.reset()
+    if camera is not None:
+        camera.initialize()
+
+    physics = world.get_physics_context()
+    print(f"physics: PhysX | device={physics.device} "
+          f"| gpu_dynamics={physics.is_gpu_dynamics_enabled()} "
+          f"| broadphase={physics.get_broadphase_type()} "
+          f"| solver={physics.get_solver_type()} | backend={PHYSICS_BACKEND}")
+    print(f"articulation: {z1.num_dof} dof {list(z1.dof_names)}")
+    if z1.num_dof < 6:
+        print(f"HARVEST_FAIL: the Z1 articulation has {z1.num_dof} dof, expected >= 6 "
+              "— the URDF import did not produce a driveable arm")
+        return 1
+    # The rest pose PhysX parsed from the USD; every episode starts from it.
+    home = z1.get_joint_positions()
+    home = home.clone() if hasattr(home, "clone") else np.array(home, copy=True)
+
     for episode in range(EPISODES):
         randomization = dr.sample(SEED, episode, n_cubes=2)
         randomizations.append(randomization)
         print(dr.summarize(randomization))
 
-        # A fresh stage and World per episode: randomizing spawn poses, masses
-        # and materials is cleaner as a rebuild than as a mutation, and it also
-        # proves the scene builds repeatedly rather than once. Both halves are
-        # required — a new World on the old stage would stack episode 2's prims
-        # on top of episode 1's.
-        World.clear_instance()
-        create_new_stage()
         episode_t0 = time.perf_counter()
-        # device=cuda:N makes PhysicsContext switch on GPU dynamics, the GPU
-        # broadphase and fabric before world.reset() — the banner below proves it.
-        world = World(stage_units_in_meters=1.0, physics_dt=1.0 / PHYSICS_HZ,
-                      rendering_dt=1.0 / PHYSICS_HZ,
-                      backend=PHYSICS_BACKEND, device=PHYSICS_DEVICE)
-        z1, cubes = build_scene(world, randomization, z1_usd)
-        camera = add_camera(world)
+        apply_randomization(world, randomization, cubes, ground_material, light)
         world.reset()
-        if camera is not None:
-            camera.initialize()
-
-        if episode == 0:
-            physics = world.get_physics_context()
-            print(f"physics: PhysX | device={physics.device} "
-                  f"| gpu_dynamics={physics.is_gpu_dynamics_enabled()} "
-                  f"| broadphase={physics.get_broadphase_type()} "
-                  f"| solver={physics.get_solver_type()} | backend={PHYSICS_BACKEND}")
-            print(f"articulation: {z1.num_dof} dof {list(z1.dof_names)}")
-            if z1.num_dof < 6:
-                print(f"HARVEST_FAIL: the Z1 articulation has {z1.num_dof} dof, expected >= 6 "
-                      "— the URDF import did not produce a driveable arm")
-                return 1
+        home_arm(z1, home)
 
         # Captured BEFORE the sweep, so the frame shows the randomized scene at
         # rest — that is the conditioning image a world model should imagine
@@ -355,7 +405,7 @@ def main() -> int:
         now = time.perf_counter()
         print(f"  episode {episode}: {FRAMES} frames in {now - t0:.2f}s, "
               f"max joint travel {moved:.3f} rad "
-              f"(episode wall-clock {now - episode_t0:.2f}s incl. scene build + frame)")
+              f"(episode wall-clock {now - episode_t0:.2f}s incl. randomize + reset + frame)")
         if moved < 1e-3:
             print("HARVEST_FAIL: the arm did not move — the drives are not tracking the "
                   "commanded positions, so these episodes would record nothing")
