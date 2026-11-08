@@ -28,13 +28,16 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import domain_randomization as dr  # noqa: E402
 import z1_urdf  # noqa: E402
-from frames import _blank  # noqa: E402
+from frames import FrameStream, _blank, parse_res, resize_rgb, to_rgb_uint8  # noqa: E402
 from sim_arrays import as_float32, physics_backend  # noqa: E402
 from lerobot_writer import (  # noqa: E402
     CODEBASE_VERSION,
+    IMAGE_NAMES,
     LeRobotV3Writer,
     aggregate_stats,
     feature_stats,
+    image_feature,
+    image_stats,
 )
 
 FPS = 30
@@ -61,6 +64,30 @@ def _write_dataset(root: Path, episodes: int = EPISODES) -> tuple[dict, list]:
     writer = LeRobotV3Writer(root=root, fps=FPS, robot_type="unitree_z1_sim",
                              features=FEATURES, task=TASK)
     data = [_episode(i) for i in range(episodes)]
+    for ep in data:
+        writer.add_episode(ep)
+    return writer.finalize(), data
+
+
+# Non-square on purpose, so a height/width swap anywhere fails loudly.
+IMG_KEY = "observation.images.harvest_camera"
+IMG_H, IMG_W = 20, 32
+IMAGE_FEATURES = {**FEATURES, IMG_KEY: image_feature(height=IMG_H, width=IMG_W)}
+
+
+def _image_episode(seed: int, frames: int = FRAMES, h: int = IMG_H, w: int = IMG_W):
+    """State as `_episode`, plus a per-frame image whose channels have
+    different, known levels — non-uniform pixels, like a real render."""
+    rng = np.random.default_rng(1000 + seed)
+    img = rng.integers(0, 256, size=(frames, h, w, 3), dtype=np.uint8)
+    img[..., 0] //= 2           # R in [0, 127]: channel stats must differ
+    return {**_episode(seed, frames), IMG_KEY: img}
+
+
+def _write_image_dataset(root: Path, episodes: int = EPISODES) -> tuple[dict, list]:
+    writer = LeRobotV3Writer(root=root, fps=FPS, robot_type="unitree_z1_sim",
+                             features=IMAGE_FEATURES, task=TASK)
+    data = [_image_episode(i) for i in range(episodes)]
     for ep in data:
         writer.add_episode(ep)
     return writer.finalize(), data
@@ -473,6 +500,261 @@ def test_writer_rejects_malformed_episodes():
             raise AssertionError(f"writer accepted an episode with {why}")
 
 
+# ------------------------------------------------------------ camera images
+def test_image_feature_info_and_column_type():
+    """`observation.images.*` is `dtype: image`, shape [H, W, 3], names
+    [height, width, channels]; its parquet column is the HF `datasets.Image`
+    storage struct {bytes: binary, path: string} — no video, no ffmpeg."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        info, _ = _write_image_dataset(root)
+        on_disk = json.loads((root / "meta/info.json").read_text())
+        assert on_disk == info
+        ft = on_disk["features"][IMG_KEY]
+        assert ft == {"dtype": "image", "shape": [IMG_H, IMG_W, 3], "names": IMAGE_NAMES}
+        assert IMAGE_NAMES == ["height", "width", "channels"]
+        assert on_disk["video_path"] is None
+
+        col = pq.read_table(root / "data/chunk-000/file-000.parquet").schema.field(IMG_KEY).type
+        assert pa.types.is_struct(col), col
+        fields = {col.field(i).name: col.field(i).type for i in range(col.num_fields)}
+        assert set(fields) == {"bytes", "path"}, fields
+        assert pa.types.is_binary(fields["bytes"]) and pa.types.is_string(fields["path"])
+
+
+def test_image_bytes_decode_to_the_recorded_frames():
+    """Every row's bytes are a PNG that decodes to exactly the (H, W, 3) uint8
+    frame recorded at that index (lossless), with path None."""
+    import io
+
+    import pyarrow.parquet as pq
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _, data = _write_image_dataset(root)
+        rows = pq.read_table(root / "data/chunk-000/file-000.parquet").to_pydict()
+        assert len(rows[IMG_KEY]) == EPISODES * FRAMES
+        expected = np.concatenate([ep[IMG_KEY] for ep in data])
+        for i in (0, 1, FRAMES - 1, FRAMES, EPISODES * FRAMES - 1):
+            cell = rows[IMG_KEY][i]
+            assert cell["path"] is None
+            assert cell["bytes"][:8] == b"\x89PNG\r\n\x1a\n", "not PNG bytes"
+            img = Image.open(io.BytesIO(cell["bytes"]))
+            assert img.mode == "RGB"
+            pixels = np.asarray(img)
+            assert pixels.shape == (IMG_H, IMG_W, 3) and pixels.dtype == np.uint8
+            assert np.array_equal(pixels, expected[i]), f"row {i} decodes to another frame"
+
+
+def test_image_stats_are_per_channel_3x1x1():
+    """LeRobot's `_validate_stat_value` rejects image stats not shaped (3, 1, 1)
+    and normalises them to [0, 1]; the values must also be the true channel
+    stats, aggregated across episodes, in stats.json AND the episodes parquet."""
+    import pyarrow.parquet as pq
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _, data = _write_image_dataset(root)
+        stats = json.loads((root / "meta/stats.json").read_text())[IMG_KEY]
+        every = np.concatenate([ep[IMG_KEY] for ep in data]).astype(np.float64) / 255.0
+        for key in ("min", "max", "mean", "std", "q01", "q10", "q50", "q90", "q99"):
+            value = np.asarray(stats[key])
+            assert value.shape == (3, 1, 1), (key, value.shape)
+            assert (0.0 <= value).all() and (value <= 1.0).all(), key
+        # FRAMES < 100, so LeRobot's sampler keeps every frame: exact match.
+        assert np.allclose(np.asarray(stats["mean"]).reshape(3), every.mean(axis=(0, 1, 2)))
+        assert np.allclose(np.asarray(stats["std"]).reshape(3), every.std(axis=(0, 1, 2)))
+        assert np.allclose(np.asarray(stats["max"]).reshape(3), every.max(axis=(0, 1, 2)))
+        assert stats["max"][0][0][0] <= 127 / 255 + 1e-9 < stats["max"][1][0][0]  # R halved
+        assert stats["count"] == [EPISODES * FRAMES]
+        # Vector stats are untouched by the change: still flat (n,).
+        assert len(json.loads((root / "meta/stats.json").read_text())["action"]["mean"]) == 6
+
+        eps = pq.read_table(root / "meta/episodes/chunk-000/file-000.parquet").to_pydict()
+        ep_mean = np.asarray(eps[f"stats/{IMG_KEY}/mean"][0])
+        assert ep_mean.shape == (3, 1, 1), ep_mean.shape
+        assert np.allclose(ep_mean.reshape(3),
+                           data[0][IMG_KEY].astype(np.float64).mean(axis=(0, 1, 2)) / 255.0)
+        assert eps[f"stats/{IMG_KEY}/count"] == [[FRAMES]] * EPISODES
+        assert len(eps["stats/action/mean"][0]) == 6
+
+
+def test_image_stats_sample_and_downsample_like_lerobot():
+    """Above 100 frames LeRobot samples (count < T); a >= 300 px frame is
+    strided down — the count and shape must follow, not the raw size."""
+    rng = np.random.default_rng(3)
+    big = rng.integers(0, 256, size=(120, 512, 512, 3), dtype=np.uint8)
+    s = image_stats(big)
+    assert list(s["count"]) == [100]           # estimate_num_samples(120) = 100
+    assert all(v.shape == (3, 1, 1) for k, v in s.items() if k != "count")
+    merged = aggregate_stats([{IMG_KEY: s}, {IMG_KEY: s}])[IMG_KEY]
+    assert merged["mean"].shape == (3, 1, 1) and list(merged["count"]) == [200]
+    assert np.allclose(merged["mean"], s["mean"]) and np.allclose(merged["std"], s["std"])
+
+
+def test_mixed_state_and_image_layout():
+    """Adding the image key must not disturb the state columns: same types,
+    same indices, same values as a state-only dataset of the same episodes."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+        _write_dataset(Path(a))
+        _write_image_dataset(Path(b))
+        plain = pq.read_table(Path(a) / "data/chunk-000/file-000.parquet")
+        mixed = pq.read_table(Path(b) / "data/chunk-000/file-000.parquet")
+        assert set(mixed.column_names) == set(plain.column_names) | {IMG_KEY}
+        for name in plain.column_names:
+            assert mixed.schema.field(name).type == plain.schema.field(name).type, name
+            assert mixed.column(name).to_pylist() == plain.column(name).to_pylist(), name
+        assert pa.types.is_list(mixed.schema.field("action").type)
+        assert pa.types.is_int64(mixed.schema.field("index").type)
+        info = json.loads((Path(b) / "meta/info.json").read_text())
+        assert info["total_frames"] == EPISODES * FRAMES
+        assert info["features"]["action"]["shape"] == [6]
+
+
+def test_writer_rejects_malformed_images():
+    for bad_ft in ({"dtype": "image", "shape": (IMG_H, IMG_W), "names": IMAGE_NAMES},
+                   {"dtype": "image", "shape": (IMG_H, IMG_W, 4), "names": IMAGE_NAMES},
+                   {"dtype": "image", "shape": (IMG_H, IMG_W, 3), "names": None},
+                   {"dtype": "video", "shape": (IMG_H, IMG_W, 3), "names": IMAGE_NAMES},
+                   {"dtype": "float32", "shape": (2, 3), "names": None}):
+        try:
+            LeRobotV3Writer(root="/nonexistent", fps=FPS, robot_type="x",
+                            features={**FEATURES, IMG_KEY: bad_ft}, task=TASK)
+        except ValueError:
+            continue
+        raise AssertionError(f"writer accepted feature {bad_ft}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        writer = LeRobotV3Writer(root=Path(tmp), fps=FPS, robot_type="x",
+                                 features=IMAGE_FEATURES, task=TASK)
+        good = _image_episode(0)
+        for bad, why in (
+            ({**good, IMG_KEY: good[IMG_KEY].astype(np.float32)}, "float pixels"),
+            ({**good, IMG_KEY: good[IMG_KEY][:, :, :IMG_H]}, "wrong width"),
+            ({**good, IMG_KEY: good[IMG_KEY].transpose(0, 2, 1, 3)}, "H/W swapped"),
+            ({k: v for k, v in good.items() if k != IMG_KEY}, "missing image"),
+        ):
+            try:
+                writer.add_episode(bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"writer accepted an episode with {why}")
+
+
+def test_frame_helpers():
+    """Annotator output -> dataset frame: RGBA/float/tensor to uint8 RGB, area
+    resize, WxH parsing."""
+    assert parse_res("256x256") == (256, 256)
+    assert parse_res("320x240") == (320, 240) and parse_res("128") == (128, 128)
+    for bad in ("", "0x256", "256x", "axb", "1x2x3", "-4x4"):
+        try:
+            parse_res(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"parse_res accepted {bad!r}")
+
+    rgba = np.zeros((8, 6, 4), dtype=np.uint8)
+    rgba[..., 3] = 255
+    assert to_rgb_uint8(rgba).shape == (8, 6, 3)
+    assert to_rgb_uint8(np.ones((8, 6, 3), dtype=np.float32)).max() == 255
+
+    class FakeTensor:
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.full((4, 4, 4), 7, dtype=np.uint8)
+
+    assert to_rgb_uint8(FakeTensor()).shape == (4, 4, 3)
+
+    frame = np.zeros((512, 512, 3), dtype=np.uint8)
+    frame[:, 256:] = 200                     # left dark, right bright
+    small = resize_rgb(frame, 256, 256)
+    assert small.shape == (256, 256, 3) and small.dtype == np.uint8
+    assert small[:, :127].max() == 0 and small[:, 129:].min() == 200
+    assert resize_rgb(frame, 512, 512) is frame
+    assert resize_rgb(frame, 320, 240).shape == (240, 320, 3)    # WxH order
+
+
+def test_frame_stream_never_writes_a_blank_frame():
+    """A blank readback mid-episode repeats the previous image (counted);
+    leading blanks take the rest-pose frame; no good frame at all is an error."""
+    def img(v):
+        a = np.zeros((16, 16, 3), dtype=np.uint8)
+        a[0, 0] = v
+        a[1:, :] = v // 2
+        return a
+
+    black = np.zeros((16, 16, 4), dtype=np.uint8)
+    s = FrameStream(4, 8, 8, fallback=img(200))
+    for i, rgb in enumerate((black, img(100), None, img(50))):
+        s.add(i, rgb)
+    out = s.result()
+    assert out.shape == (4, 8, 8, 3) and s.repeated == 2
+    assert np.array_equal(out[0], resize_rgb(img(200), 8, 8))   # rest-pose fallback
+    assert np.array_equal(out[2], out[1])                       # repeated previous
+    assert not any(_blank(f) for f in out)
+
+    s = FrameStream(3, 16, 16)
+    for i, rgb in enumerate((None, img(10), img(20))):
+        s.add(i, rgb)
+    assert np.array_equal(s.result()[0], img(10))               # back-filled
+
+    s = FrameStream(2, 16, 16)
+    s.add(0, None)
+    s.add(1, black)
+    try:
+        s.result()
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("an episode with no usable frame produced pixels")
+
+
+def test_harvest_decides_the_image_feature_once():
+    """Features are fixed at writer construction, so the camera probe and the
+    writer must run once, before the episode loop, probe first — never per
+    episode (that would yield a dataset whose episodes disagree on keys)."""
+    import ast
+
+    source = (Path(__file__).parent / "z1_harvest.py").read_text()
+    tree = ast.parse(source)
+    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    loop = next(n for n in ast.walk(main) if isinstance(n, ast.For))
+
+    def calls(node, name):
+        return [c for c in ast.walk(node) if isinstance(c, ast.Call)
+                and (getattr(c.func, "id", None) == name or getattr(c.func, "attr", None) == name)]
+
+    in_loop = {id(c) for c in ast.walk(loop)}
+    probe, writer = calls(main, "probe_camera"), calls(main, "LeRobotV3Writer")
+    assert len(probe) == 1 and len(writer) == 1, (len(probe), len(writer))
+    assert id(probe[0]) not in in_loop and id(writer[0]) not in in_loop
+    assert probe[0].lineno < writer[0].lineno < loop.lineno
+    # Probe after the rest pose is read: it steps physics.
+    home = next(n for n in ast.walk(main) if isinstance(n, ast.Assign)
+                and any(getattr(t, "id", None) == "home" for t in n.targets))
+    assert home.lineno < probe[0].lineno
+    # The image key and the state-only message both exist, and the sidecar
+    # stale-frame removal (wm.rollout.sim relies on it) survives.
+    assert '"observation.images.harvest_camera"' in source
+    assert "image feature: dropped" in source
+    assert "frame_path.unlink()" in source and '"sim_frames"' in source
+    # Recording renders: record_episode gets the camera.
+    rec = calls(loop, "record_episode")
+    assert rec and any(k.arg == "camera" for k in rec[0].keywords)
+
+
 def test_loads_with_real_lerobot_if_available():
     """The only end-to-end proof of compatibility. LeRobot 0.4.4 needs Python
     3.10/3.11 and this stack's image is 3.12, so it is skipped there rather
@@ -490,6 +772,18 @@ def test_loads_with_real_lerobot_if_available():
         assert ds.num_frames == EPISODES * FRAMES
         sample = ds[0]
         assert sample["action"].shape[-1] == 6
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _, data = _write_image_dataset(root)
+        ds = LeRobotDataset(repo_id="brainstack/z1_sim_sweep_v0", root=root)
+        assert ds.meta.camera_keys == [IMG_KEY], ds.meta.camera_keys
+        assert ds.meta.stats[IMG_KEY]["mean"].shape == (3, 1, 1)
+        for i in (0, FRAMES + 3):
+            image = ds[i][IMG_KEY]
+            assert tuple(image.shape) == (3, IMG_H, IMG_W), image.shape
+            expected = data[i // FRAMES][IMG_KEY][i % FRAMES].transpose(2, 0, 1) / 255.0
+            assert np.allclose(image.numpy(), expected, atol=1e-6)
+        assert ds[0]["action"].shape[-1] == 6
 
 
 if __name__ == "__main__":

@@ -10,8 +10,14 @@ two cubes), then per episode:
   1. draw a randomization (`domain_randomization.sample`) and log every value,
   2. apply it IN PLACE to the existing prims and reset the arm to home,
   3. drive the arm through scripted joint-space waypoints on the PhysX backend,
-  4. record commanded action, measured joint state and cube pose per frame,
+  4. record commanded action, measured joint state, cube pose and (when the
+     camera works) an RGB image per frame,
   5. write the whole batch as one LeRobot v3.0 dataset (`lerobot_writer`).
+
+Whether the dataset carries `observation.images.harvest_camera` is decided ONCE,
+before episode 0, by probing the camera: LeRobot features are fixed for the whole
+dataset, so a run is either image+state for every episode or state-only for every
+episode, never a mix.
 
 The policy is deliberately scripted, not learned — the deliverable is the
 harvest pipeline and its schema, not task success. Episodes are labelled
@@ -29,8 +35,14 @@ Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
                                                 and printed; set it to replay a run)
     Z1_ASSET_CACHE       URDF->USD cache       (default /checkpoints/isaac/assets/z1)
     Z1_MESH_ROOT         optional real meshes  (default unset -> primitive visuals)
-    Z1_HARVEST_CAMERA    save one RGB frame per episode (default 1)
-    Z1_HARVEST_CAMERA_RES  frame size, WxH     (default 512x512)
+    Z1_HARVEST_CAMERA    RGB camera on (default 1): a per-frame image feature
+                         in the dataset + one sidecar PNG per episode
+    Z1_HARVEST_CAMERA_RES  render + sidecar PNG size, WxH (default 512x512)
+    Z1_HARVEST_IMAGE_RES   in-dataset image size, WxH (default 256x256; frames
+                           are area-downsampled from the render)
+    Z1_HARVEST_PROBE_BUDGET  rendered frames the pre-run camera probe may spend
+                             before declaring the run state-only (default 188;
+                             0 forces the state-only path, for testing it)
     Z1_HARVEST_PHYSICS_DEVICE  PhysX device: cuda:0 (GPU dynamics + GPU
                                broadphase, default) or cpu (the old path)
 """
@@ -53,10 +65,10 @@ simulation_app = SimulationApp({"headless": True})
 import numpy as np  # noqa: E402
 
 import domain_randomization as dr  # noqa: E402
-from frames import _blank  # noqa: E402
+from frames import FrameStream, _blank, parse_res, to_rgb_uint8  # noqa: E402
 from sim_arrays import as_float32, physics_backend  # noqa: E402
 import z1_urdf  # noqa: E402
-from lerobot_writer import LeRobotV3Writer  # noqa: E402
+from lerobot_writer import LeRobotV3Writer, image_feature  # noqa: E402
 
 ROOT = os.environ.get("Z1_HARVEST_ROOT", "/data/lerobot/brainstack/z1_sim_sweep_v0")
 EPISODES = int(os.environ.get("Z1_HARVEST_EPISODES", "5"))
@@ -66,7 +78,10 @@ SEED, SEED_SOURCE = dr.resolve_run_seed()
 ASSET_CACHE = os.environ.get("Z1_ASSET_CACHE", "/checkpoints/isaac/assets/z1")
 MESH_ROOT = os.environ.get("Z1_MESH_ROOT") or None
 CAMERA = os.environ.get("Z1_HARVEST_CAMERA", "1") not in ("0", "false", "no")
-CAMERA_RES = tuple(int(v) for v in os.environ.get("Z1_HARVEST_CAMERA_RES", "512x512").split("x"))
+CAMERA_RES = parse_res(os.environ.get("Z1_HARVEST_CAMERA_RES", "512x512"))
+IMAGE_RES = parse_res(os.environ.get("Z1_HARVEST_IMAGE_RES", "256x256"))
+PROBE_BUDGET = int(os.environ.get("Z1_HARVEST_PROBE_BUDGET", "188"))
+IMAGE_KEY = "observation.images.harvest_camera"
 # GPU PhysX by default; "cpu" is kept for A/B timing and as a fallback.
 PHYSICS_BACKEND, PHYSICS_DEVICE = physics_backend(os.environ.get("Z1_HARVEST_PHYSICS_DEVICE", ""))
 
@@ -201,9 +216,10 @@ def add_camera(world):
 
     This is what makes the sim data usable by the world models — a V-JEPA 2 or
     Cosmos rollout conditions on an IMAGE, and a state-only harvest gives them
-    nothing to look at. It is a sidecar PNG, not a LeRobot feature key: adding
-    `observation.images.*` properly means video encoding and a v3.0 video path,
-    which is a bigger change than this pass needs.
+    nothing to look at. It feeds two things: the per-frame
+    `observation.images.harvest_camera` feature (PNG bytes in the data parquet,
+    downsampled to IMAGE_RES — no video encoder needed) and one full-size sidecar
+    PNG per episode, which `make wm.rollout.sim` conditions on.
 
     Isaac's `Camera` wrapper uses `camera_axes="world"` (+Z up, +X forward), so
     an identity orientation looks along +X. Hence yaw 180 to face back at the
@@ -222,8 +238,38 @@ def add_camera(world):
     return camera
 
 
+def probe_camera(world, camera, budget: int) -> bool:
+    """Does the camera produce a real image within `budget` rendered frames?
+
+    Run once, before episode 0, because it decides the dataset's features for
+    the whole run (LeRobot features cannot change between episodes). Stepping
+    here costs nothing in the data: every episode starts with
+    `apply_randomization` + `world.reset()`. The first RTX render of the process
+    is the slow one (minutes on gpu-worker), so it is paid here.
+    """
+    if camera is None:
+        return False
+    try:
+        rgb = camera.get_rgb()
+        steps = 0
+        while _blank(rgb) and steps < budget:
+            world.step(render=True)
+            rgb = camera.get_rgb()
+            steps += 1
+        if _blank(rgb):
+            print(f"camera probe: still blank after {steps} rendered frames")
+            return False
+        frame = to_rgb_uint8(rgb)
+        print(f"camera probe: rendered after {steps} frames "
+              f"({frame.shape[1]}x{frame.shape[0]}, pixel range {frame.min()}-{frame.max()})")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"camera probe: failed ({type(exc).__name__}: {exc})")
+        return False
+
+
 def capture_frame(world, camera, path: Path, warmup: int = 8,
-                  max_extra_steps: int = 180) -> bool:
+                  max_extra_steps: int = 180) -> np.ndarray | None:
     """Render until the camera returns an actual image, then save it. Never fatal.
 
     Rendering is the one part of this harvest that needs the RTX path rather
@@ -238,6 +284,8 @@ def capture_frame(world, camera, path: Path, warmup: int = 8,
     than a saved black rectangle. (Episodes 1+ used to stay black for good
     because each one rebuilt the stage; the run now keeps one stage, so the
     same render product serves every episode.)
+
+    Returns the saved `(H, W, 3)` uint8 frame, or None if nothing was saved.
     """
     from PIL import Image
 
@@ -252,26 +300,36 @@ def capture_frame(world, camera, path: Path, warmup: int = 8,
             extra += 1
         if _blank(rgb):
             print(f"  warn: camera still blank after {warmup + extra} rendered "
-                  "frames; continuing state-only")
-            return False
+                  "frames; no sidecar frame for this episode")
+            return None
         if extra:
             print(f"  (camera needed {warmup + extra} rendered frames)")
-        array = np.asarray(rgb)
-        if array.dtype != np.uint8:
-            array = (np.clip(array, 0.0, 1.0) * 255).astype(np.uint8)
+        array = to_rgb_uint8(rgb)
         path.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(array[..., :3]).save(path)
-        return True
+        Image.fromarray(array).save(path)
+        return array
     except Exception as exc:  # noqa: BLE001
         print(f"  warn: RGB capture failed ({type(exc).__name__}: {exc}); "
-              "continuing state-only")
-        return False
+              "no sidecar frame for this episode")
+        return None
 
 
 def record_episode(world, z1, cube, targets: np.ndarray, frames: int,
-                   steps_per_frame: int) -> dict[str, np.ndarray]:
-    """Drive the arm and sample the scene at the recorded frame rate."""
+                   steps_per_frame: int, camera=None,
+                   rest_frame: np.ndarray | None = None) -> dict[str, np.ndarray]:
+    """Drive the arm and sample the scene at the recorded frame rate.
+
+    With a camera, the LAST physics step of each recorded frame renders
+    (`render=True`) and that image becomes the frame's
+    `observation.images.harvest_camera`, so image and state describe the same
+    instant. Physics is identical either way — only rendering is added. A
+    single blank readback repeats the previous image (`FrameStream`); the count
+    is printed, never hidden.
+    """
     from isaacsim.core.utils.types import ArticulationAction
+
+    stream = (FrameStream(frames, IMAGE_RES[0], IMAGE_RES[1], fallback=rest_frame)
+              if camera is not None else None)
 
     action = np.empty((frames, 6), dtype=np.float32)
     state = np.empty((frames, 12), dtype=np.float32)
@@ -287,8 +345,10 @@ def record_episode(world, z1, cube, targets: np.ndarray, frames: int,
 
     for i in range(frames):
         z1.apply_action(ArticulationAction(joint_positions=commanded[i]))
-        for _ in range(steps_per_frame):
-            world.step(render=False)
+        for step in range(steps_per_frame):
+            world.step(render=stream is not None and step == steps_per_frame - 1)
+        if stream is not None:
+            stream.add(i, camera.get_rgb())
 
         # On the GPU pipeline every getter returns a CUDA torch tensor;
         # as_float32 brings it back to the float32 numpy the writer expects.
@@ -298,8 +358,14 @@ def record_episode(world, z1, cube, targets: np.ndarray, frames: int,
         action[i] = targets[i]
         state[i] = np.concatenate([positions, velocities])
         env_state[i] = np.concatenate([as_float32(cube_pos), as_float32(cube_rot)])
-    return {"action": action, "observation.state": state,
+    data = {"action": action, "observation.state": state,
             "observation.environment_state": env_state}
+    if stream is not None:
+        data[IMAGE_KEY] = stream.result()
+        if stream.repeated:
+            print(f"  warn: {stream.repeated}/{frames} camera readbacks were blank; "
+                  "each repeated the previous image")
+    return data
 
 
 def main() -> int:
@@ -336,8 +402,6 @@ def main() -> int:
                                                     "cube_0.qw", "cube_0.qx",
                                                     "cube_0.qy", "cube_0.qz"]},
     }
-    writer = LeRobotV3Writer(root=ROOT, fps=FPS, robot_type=ROBOT_TYPE,
-                             features=features, task=TASK)
     steps_per_frame = max(PHYSICS_HZ // FPS, 1)
     randomizations = []
     captured_frames: list[Path] = []
@@ -372,6 +436,23 @@ def main() -> int:
     home = z1.get_joint_positions()
     home = home.clone() if hasattr(home, "clone") else np.array(home, copy=True)
 
+    # Decided ONCE, after `home` is read (the probe steps physics): LeRobot
+    # features are fixed at writer construction, so a camera that cannot render
+    # now makes the whole run state-only rather than some episodes image-less.
+    record_camera = camera if probe_camera(world, camera, PROBE_BUDGET) else None
+    if record_camera is not None:
+        features[IMAGE_KEY] = image_feature(height=IMAGE_RES[1], width=IMAGE_RES[0])
+        print(f"image feature: {IMAGE_KEY} {IMAGE_RES[0]}x{IMAGE_RES[1]} "
+              f"(rendered at {CAMERA_RES[0]}x{CAMERA_RES[1]}), every frame of every episode")
+    elif camera is None:
+        print("image feature: dropped — camera disabled (Z1_HARVEST_CAMERA=0); "
+              "the dataset is state-only")
+    else:
+        print(f"image feature: dropped — the camera probe found no image within "
+              f"{PROBE_BUDGET} rendered frames; the dataset is state-only for every episode")
+    writer = LeRobotV3Writer(root=ROOT, fps=FPS, robot_type=ROBOT_TYPE,
+                             features=features, task=TASK)
+
     for episode in range(EPISODES):
         randomization = dr.sample(SEED, episode, n_cubes=2)
         randomizations.append(randomization)
@@ -386,7 +467,8 @@ def main() -> int:
         # rest — that is the conditioning image a world model should imagine
         # forward from, not a blurred mid-motion pose.
         frame_path = Path(ROOT) / "sim_frames" / f"episode_{episode:06d}.png"
-        if camera is not None and capture_frame(world, camera, frame_path):
+        rest_frame = capture_frame(world, camera, frame_path) if camera is not None else None
+        if rest_frame is not None:
             randomization["sim_frame"] = str(frame_path)
             captured_frames.append(frame_path)
             print(f"  sim frame: {frame_path} ({CAMERA_RES[0]}x{CAMERA_RES[1]})")
@@ -399,7 +481,8 @@ def main() -> int:
 
         t0 = time.perf_counter()
         targets = waypoint_policy(limits, dr.episode_seed(SEED, episode), FRAMES)
-        data = record_episode(world, z1, cubes[0], targets, FRAMES, steps_per_frame)
+        data = record_episode(world, z1, cubes[0], targets, FRAMES, steps_per_frame,
+                              camera=record_camera, rest_frame=rest_frame)
         moved = float(np.abs(data["observation.state"][-1, :6]
                              - data["observation.state"][0, :6]).max())
         now = time.perf_counter()
@@ -427,6 +510,11 @@ def main() -> int:
     print(f"  {info['total_episodes']} episodes, {info['total_frames']} frames, "
           f"codebase_version={info['codebase_version']}, fps={info['fps']}")
     print(f"  randomization log: {sidecar}")
+    if IMAGE_KEY in info["features"]:
+        print(f"  image feature: {IMAGE_KEY} shape {info['features'][IMAGE_KEY]['shape']} "
+              f"on all {info['total_frames']} frames")
+    else:
+        print("  image feature: none (state-only dataset)")
     # What THIS run captured, not what is on disk: globbing the directory counted
     # a previous run's files, so a harvest whose camera produced one usable frame
     # still reported five.

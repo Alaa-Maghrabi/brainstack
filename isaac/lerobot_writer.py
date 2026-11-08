@@ -28,10 +28,21 @@ one-parquet-per-episode):
 Type mapping follows `get_hf_features_from_features`: a feature of shape `(1,)`
 is a SCALAR column, and shape `(n,)` with n > 1 is a list column. Getting that
 backwards is the difference between a dataset LeRobot loads and one it rejects.
+
+Camera frames are `dtype: "image"` features of shape `(H, W, 3)`, names
+`["height", "width", "channels"]` — LeRobot maps those to `datasets.Image()`,
+whose Arrow storage is `struct<bytes: binary, path: string>`. Each frame is
+stored as PNG bytes with `path = None` (what LeRobot's own `embed_images` leaves
+behind), so the dataset needs no video encoder: there is no ffmpeg/pyav in the
+Isaac image, and `video_path` stays null. Image stats follow
+`compute_episode_stats`: sampled frames (`sample_indices`), downsampled when a
+side is >= 300 px (`auto_downsample_height_width`), per channel, scaled to
+[0, 1], shape `(3, 1, 1)`; `count` is the number of SAMPLED frames.
 """
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 
@@ -47,6 +58,8 @@ DEFAULT_CHUNK_SIZE = 1000
 DEFAULT_DATA_FILE_SIZE_IN_MB = 100
 DEFAULT_VIDEO_FILE_SIZE_IN_MB = 200
 QUANTILES = [0.01, 0.10, 0.50, 0.90, 0.99]
+
+IMAGE_NAMES = ["height", "width", "channels"]
 
 # Added to every dataset by LeRobot itself; callers supply only their own keys.
 DEFAULT_FEATURES = {
@@ -79,6 +92,59 @@ def feature_stats(array: np.ndarray) -> dict[str, np.ndarray]:
     for q in QUANTILES:
         stats[f"q{int(q * 100):02d}"] = np.quantile(a, q, axis=0)
     return stats
+
+
+def _sample_indices(length: int) -> list[int]:
+    """`compute_stats.sample_indices` with `estimate_num_samples`' defaults
+    (min 100, max 10 000, power 0.75)."""
+    min_samples = min(100, length)
+    n = max(min_samples, min(int(length**0.75), 10_000))
+    return np.round(np.linspace(0, length - 1, n)).astype(int).tolist()
+
+
+def image_stats(frames: np.ndarray) -> dict[str, np.ndarray]:
+    """Per-channel stats of a `(T, H, W, 3)` uint8 episode, LeRobot-shaped.
+
+    Mirrors `compute_episode_stats` for `dtype: image`: sample frames, go
+    channel-first, downsample large frames by an integer stride, reduce over
+    (frame, height, width), divide by 255 — so every stat but `count` is
+    `(3, 1, 1)` in [0, 1], the shape `_validate_stat_value` demands.
+    """
+    a = np.asarray(frames)
+    if a.ndim != 4 or a.shape[-1] != 3:
+        raise ValueError(f"image stats need (T, H, W, 3), got {a.shape}")
+    sampled = a[_sample_indices(a.shape[0])].transpose(0, 3, 1, 2)  # (N, 3, H, W)
+    _, _, height, width = sampled.shape
+    if max(height, width) >= 300:
+        step = int(width / 150) if width > height else int(height / 150)
+        sampled = sampled[:, :, ::step, ::step]
+    x = sampled.astype(np.float64)
+    axes = (0, 2, 3)
+    stats = {
+        "min": x.min(axis=axes, keepdims=True),
+        "max": x.max(axis=axes, keepdims=True),
+        "mean": x.mean(axis=axes, keepdims=True),
+        "std": x.std(axis=axes, keepdims=True),
+    }
+    for q in QUANTILES:
+        stats[f"q{int(q * 100):02d}"] = np.quantile(x, q, axis=axes, keepdims=True)
+    out = {k: np.squeeze(v / 255.0, axis=0) for k, v in stats.items()}
+    out["count"] = np.array([sampled.shape[0]])
+    return out
+
+
+def encode_png(frame: np.ndarray) -> bytes:
+    """One `(H, W, 3)` uint8 frame as PNG bytes — lossless, no video codec."""
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(frame, dtype=np.uint8)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def image_feature(height: int, width: int) -> dict:
+    """The feature entry for one RGB camera key at `height` x `width`."""
+    return {"dtype": "image", "shape": (int(height), int(width), 3), "names": list(IMAGE_NAMES)}
 
 
 def aggregate_stats(stats_list: list[dict[str, dict]]) -> dict[str, dict]:
@@ -116,8 +182,12 @@ class LeRobotV3Writer:
     """Accumulate episodes in memory, then write the whole dataset once.
 
     In-memory is the right call at this scale — a harvest batch is a handful of
-    short state-only episodes (tens of KB) — and it means the dataset on NFS is
-    either complete or absent, never half-written from a crashed run.
+    short episodes: tens of KB of state plus PNG-encoded camera frames (images
+    are encoded and their stats taken in `add_episode`, so raw pixels are not
+    kept) — and it means the dataset on NFS is either complete or absent, never
+    half-written from a crashed run. Everything lands in ONE data file; with
+    images a big harvest can pass the 100 MB guideline, which LeRobot reads
+    fine (the figure only matters when appending).
     """
 
     def __init__(self, root: str | Path, fps: int, robot_type: str,
@@ -128,15 +198,29 @@ class LeRobotV3Writer:
         self.task = task
         self.features = {**features, **DEFAULT_FEATURES}
         for key, ft in features.items():
-            if len(ft["shape"]) != 1:
-                raise ValueError(f"{key}: only 1-D features are supported here, got {ft['shape']}")
+            shape = tuple(ft["shape"])
+            if ft["dtype"] == "image":
+                if len(shape) != 3 or shape[2] != 3:
+                    raise ValueError(f"{key}: image features are (H, W, 3), got {ft['shape']}")
+                if list(ft.get("names") or []) != IMAGE_NAMES:
+                    raise ValueError(f"{key}: image names must be {IMAGE_NAMES}, "
+                                     f"got {ft.get('names')}")
+            elif ft["dtype"] in ("float32", "int64"):
+                if len(shape) != 1:
+                    raise ValueError(f"{key}: only 1-D numeric features are supported here, "
+                                     f"got {ft['shape']}")
+            else:
+                raise ValueError(f"{key}: unsupported dtype {ft['dtype']!r}")
+            self.features[key] = {**ft, "shape": shape}
+        self.image_keys = [k for k, ft in self.features.items() if ft["dtype"] == "image"]
         self._episodes: list[dict] = []
         self._frames: list[dict] = []
         self._total_frames = 0
 
     # ---------------------------------------------------------------- episodes
     def add_episode(self, data: dict[str, np.ndarray]) -> dict:
-        """`data` maps each caller-supplied feature key to a `(T, n)` array."""
+        """`data` maps each caller-supplied feature key to a `(T, n)` array, or
+        to a `(T, H, W, 3)` uint8 array for an image key."""
         missing = {k for k in self.features if k not in DEFAULT_FEATURES} - set(data)
         if missing:
             raise ValueError(f"episode is missing features: {sorted(missing)}")
@@ -150,14 +234,26 @@ class LeRobotV3Writer:
         ep_index = len(self._episodes)
         start = self._total_frames
 
-        frame = {k: np.asarray(v, dtype=self.features[k]["dtype"]) for k, v in data.items()}
+        stats: dict[str, dict] = {}
+        frame: dict = {}
+        for key, value in data.items():
+            ft = self.features[key]
+            if ft["dtype"] != "image":
+                frame[key] = np.asarray(value, dtype=ft["dtype"])
+                continue
+            pixels = np.asarray(value)
+            if pixels.dtype != np.uint8 or pixels.shape[1:] != ft["shape"]:
+                raise ValueError(f"{key}: expected uint8 (T, {', '.join(map(str, ft['shape']))}), "
+                                 f"got {pixels.dtype} {pixels.shape}")
+            stats[key] = image_stats(pixels)
+            frame[key] = [encode_png(f) for f in pixels]
         frame["timestamp"] = (np.arange(length, dtype=np.float32) / self.fps)
         frame["frame_index"] = np.arange(length, dtype=np.int64)
         frame["episode_index"] = np.full(length, ep_index, dtype=np.int64)
         frame["index"] = np.arange(start, start + length, dtype=np.int64)
         frame["task_index"] = np.zeros(length, dtype=np.int64)  # one task per harvest
 
-        stats = {k: feature_stats(v) for k, v in frame.items()}
+        stats.update({k: feature_stats(v) for k, v in frame.items() if k not in stats})
         self._frames.append(frame)
         self._total_frames += length
         episode = {
@@ -188,7 +284,14 @@ class LeRobotV3Writer:
 
         # -- data/chunk-000/file-000.parquet: every frame of every episode.
         columns, schema_fields = {}, []
+        image_type = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
         for key, ft in self.features.items():
+            if ft["dtype"] == "image":  # datasets.Image() storage: {bytes: PNG, path: None}
+                columns[key] = pa.array([{"bytes": b, "path": None}
+                                         for ep in self._frames for b in ep[key]],
+                                        type=image_type)
+                schema_fields.append(pa.field(key, image_type))
+                continue
             arrays = [ep[key] for ep in self._frames]
             stacked = np.concatenate(arrays, axis=0)
             arrow_dtype = pa.float32() if ft["dtype"] == "float32" else pa.int64()
@@ -204,6 +307,7 @@ class LeRobotV3Writer:
         pq.write_table(pa.table(columns, schema=pa.schema(schema_fields)), data_path)
 
         # -- meta/episodes/...: one row per episode, stats flattened as stats/<ft>/<stat>.
+        # Values keep their shape: (n,) lists for vectors, (3, 1, 1) nested lists for images.
         ep_cols: dict[str, list] = {}
         for ep in self._episodes:
             for key, value in ep.items():
@@ -213,7 +317,7 @@ class LeRobotV3Writer:
             for ft_key, ft_stats in ep["_stats"].items():
                 for stat_key, value in ft_stats.items():
                     ep_cols.setdefault(f"stats/{ft_key}/{stat_key}", []).append(
-                        np.asarray(value).reshape(-1).tolist())
+                        np.asarray(value).tolist())
         episodes_path = self.root / EPISODES_PATH.format(chunk_index=0, file_index=0)
         episodes_path.parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.table(ep_cols), episodes_path)
@@ -227,7 +331,7 @@ class LeRobotV3Writer:
 
         # -- meta/stats.json
         agg = aggregate_stats([ep["_stats"] for ep in self._episodes])
-        stats_json = {k: {sk: np.asarray(sv).reshape(-1).tolist() for sk, sv in v.items()}
+        stats_json = {k: {sk: np.asarray(sv).tolist() for sk, sv in v.items()}
                       for k, v in agg.items()}
         (self.root / STATS_PATH).write_text(json.dumps(stats_json, indent=4) + "\n")
 
@@ -244,7 +348,7 @@ class LeRobotV3Writer:
             "fps": self.fps,
             "splits": {"train": f"0:{len(self._episodes)}"},
             "data_path": DATA_PATH,
-            "video_path": None,  # state-only harvest; no cameras yet
+            "video_path": None,  # camera frames are PNG-in-parquet image features, not videos
             "features": {k: {"dtype": ft["dtype"], "shape": list(ft["shape"]),
                              "names": ft["names"]}
                          for k, ft in self.features.items()},

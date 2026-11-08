@@ -6,10 +6,15 @@
 #   scripts/isaac_harvest.sh [--episodes N] [--frames N] [--fps N] [--seed N]
 #                            [--root PATH] [--timeout SEC] [--attempts N]
 #                            [--no-camera] [--camera-res WxH] [--mesh-root DIR]
-#                            [--physics-device cuda:0|cpu]
+#                            [--physics-device cuda:0|cpu] [--image-res WxH]
+#                            [--probe-budget N]
 #
-#   --no-camera       skip the per-episode RGB frame     (Z1_HARVEST_CAMERA=0)
-#   --camera-res WxH  RGB frame size, default 512x512    (Z1_HARVEST_CAMERA_RES)
+#   --no-camera       no RGB at all: state-only dataset, no sidecar PNG
+#                     (Z1_HARVEST_CAMERA=0)
+#   --camera-res WxH  render + sidecar PNG size, default 512x512 (Z1_HARVEST_CAMERA_RES)
+#   --image-res WxH   per-frame dataset image size, default 256x256 (Z1_HARVEST_IMAGE_RES)
+#   --probe-budget N  rendered frames the pre-run camera probe may take before
+#                     the run goes state-only; 0 forces it (Z1_HARVEST_PROBE_BUDGET)
 #   --mesh-root DIR   host dir of real meshes, mounted read-only at /meshes
 #                     (Z1_MESH_ROOT); unset -> primitive visuals
 #   --physics-device  PhysX device, default cuda:0 = GPU dynamics; cpu = old path
@@ -46,6 +51,8 @@ CAMERA="${Z1_HARVEST_CAMERA:-}"
 CAMERA_RES="${Z1_HARVEST_CAMERA_RES:-}"
 MESH_ROOT="${Z1_MESH_ROOT:-}"
 PHYSICS_DEVICE="${Z1_HARVEST_PHYSICS_DEVICE:-}"
+IMAGE_RES="${Z1_HARVEST_IMAGE_RES:-}"
+PROBE_BUDGET="${Z1_HARVEST_PROBE_BUDGET:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -60,7 +67,9 @@ while [[ $# -gt 0 ]]; do
         --camera-res) CAMERA_RES="${2:-}"; shift 2 ;;
         --mesh-root)  MESH_ROOT="${2:-}"; shift 2 ;;
         --physics-device) PHYSICS_DEVICE="${2:-}"; shift 2 ;;
-        -h|--help)  sed -n '2,19p' "$0"; exit 0 ;;
+        --image-res)  IMAGE_RES="${2:-}"; shift 2 ;;
+        --probe-budget) PROBE_BUDGET="${2:-}"; shift 2 ;;
+        -h|--help)  sed -n '2,24p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -107,6 +116,8 @@ args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g --name "$name"
 [[ -n "$CAMERA" ]] && args+=(-e "Z1_HARVEST_CAMERA=$CAMERA")
 [[ -n "$CAMERA_RES" ]] && args+=(-e "Z1_HARVEST_CAMERA_RES=$CAMERA_RES")
 [[ -n "$PHYSICS_DEVICE" ]] && args+=(-e "Z1_HARVEST_PHYSICS_DEVICE=$PHYSICS_DEVICE")
+[[ -n "$IMAGE_RES" ]] && args+=(-e "Z1_HARVEST_IMAGE_RES=$IMAGE_RES")
+[[ -n "$PROBE_BUDGET" ]] && args+=(-e "Z1_HARVEST_PROBE_BUDGET=$PROBE_BUDGET")
 # The host dir is bound read-only at a fixed path; the container only sees /meshes.
 if [[ -n "$MESH_ROOT" ]]; then
     [[ -d "$MESH_ROOT" ]] || { echo "--mesh-root $MESH_ROOT is not a directory." >&2; exit 2; }
@@ -123,7 +134,7 @@ else
     log="logs/isaac_harvest_$(date +%Y%m%dT%H%M%S).log"
 fi
 echo "harvest: episodes=$EPISODES frames=$FRAMES fps=$FPS root=$ROOT"
-case "$CAMERA" in 0|false|no) cam_txt=off ;; *) cam_txt="on ${CAMERA_RES:-512x512}" ;; esac
+case "$CAMERA" in 0|false|no) cam_txt=off ;; *) cam_txt="on ${CAMERA_RES:-512x512}, dataset images ${IMAGE_RES:-256x256}" ;; esac
 echo "camera:  $cam_txt   meshes: ${MESH_ROOT:-<none - primitive visuals>}"
 echo "physics: ${PHYSICS_DEVICE:-cuda:0 (default, GPU dynamics)}"
 echo "seed:    ${SEED:-<unset — drawn from OS entropy, printed by the run below>}"
