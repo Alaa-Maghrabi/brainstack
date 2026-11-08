@@ -38,7 +38,7 @@ TRACKING_URI_PASS = $(if $(TRACKING_URI),TRACKING_URI=$(TRACKING_URI))
 # Inspected read-only by isaac.check; belongs to the RoboLab project, never modified.
 ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
 
-.PHONY: help verify smoke nas.dirs gitea.push base.build base.push base.shell \
+.PHONY: help verify test smoke nas.dirs gitea.push base.build base.push base.shell \
         models.pull models.list models.status models.check \
         lerobot.build lerobot.smoke lerobot.shell lerobot.eval \
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell wm.rollout.sim \
@@ -56,6 +56,10 @@ help: ## List available targets
 
 verify: ## Check the environment: repo layout, NFS, Blackwell GPU stack, base image
 	@BRAINSTACK_BASE_IMAGE=$(BASE_IMAGE) scripts/verify.sh
+
+test: ## Offline gate, no GPU: milestones gates + worldmodels & isaac test suites
+	@WORLDMODELS_IMAGE=$(WORLDMODELS_IMAGE) ISAAC_IMAGE=$(ISAAC_IMAGE) \
+		bash scripts/test_offline.sh
 
 base.build: ## Build the shared Blackwell base image (linux/amd64)
 	docker build --platform linux/amd64 \

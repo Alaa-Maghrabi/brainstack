@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+#
+# make test — the offline gate: the checks that must pass on any checkout with
+# no GPU and no tracking service.
+#
+#   milestones  scripts/track.py show-milestones lists all 7 roadmap gates
+#   worldmodels worldmodels/test_frame_unwrap.py inside brainstack-worldmodels
+#   isaac       the make isaac.test suites inside brainstack-isaac
+#
+# Each check prints exactly one PASS/FAIL line, or SKIP when its container
+# image has not been built yet — a skip is not a failure. The script exits
+# non-zero if and only if a check that ran actually failed.
+#
+# Image names follow the Makefile's ?= defaults and can be overridden the same
+# way (make test ISAAC_IMAGE=...).
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+WORLDMODELS_IMAGE="${WORLDMODELS_IMAGE:-brainstack-worldmodels:latest}"
+ISAAC_IMAGE="${ISAAC_IMAGE:-brainstack-isaac:latest}"
+# M0..M6 — one gate per phase, MILESTONES.md.
+EXPECT_GATES=7
+
+fails=0
+
+pass() { printf '\033[32mPASS\033[0m  %s\n' "$*"; }
+fail() { printf '\033[31mFAIL\033[0m  %s\n' "$*"; fails=$((fails + 1)); }
+skip() { printf '\033[33mSKIP\033[0m  %s\n' "$*"; }
+
+# The suites print "  ok <test>" lines plus a "<name>: N failed, M passed"
+# summary; the summary is the one-line detail a PASS verdict carries.
+suite_summary() { printf '%s\n' "$1" | grep -oE '[0-9]+ failed, [0-9]+ passed' | tr '\n' ' '; }
+
+# --------------------------------------------------------------------------- #
+# 1. milestones — the roadmap table still lists every gate.
+#
+# show-milestones exits 0 as long as ANY row parses, so a deleted row is only
+# caught by counting: the gate must list all seven.
+# --------------------------------------------------------------------------- #
+if ms="$(python3 scripts/track.py show-milestones 2>/dev/null)"; then
+    gates="$(printf '%s\n' "$ms" | grep -cE '^[[:space:]]*M[0-6][[:space:]]')"
+    if [ "$gates" -eq "$EXPECT_GATES" ]; then
+        pass "milestones: $gates/$EXPECT_GATES gates listed (M0-M6)"
+    else
+        fail "milestones: expected $EXPECT_GATES gates (M0-M6), got $gates"
+        printf '%s\n' "$ms" | sed 's/^/    /'
+    fi
+else
+    fail "milestones: scripts/track.py show-milestones failed (missing or unparsable MILESTONES.md?)"
+fi
+
+# --------------------------------------------------------------------------- #
+# 2. worldmodels — the frame-unwrap suite, in-image where imageio/ffmpeg exist.
+# --------------------------------------------------------------------------- #
+if ! timeout 60 docker image inspect "$WORLDMODELS_IMAGE" >/dev/null 2>&1; then
+    skip "worldmodels: $WORLDMODELS_IMAGE not built yet (make wm.build)"
+elif wm_out="$(timeout 300 docker run --rm --platform linux/amd64 \
+        "$WORLDMODELS_IMAGE" python /opt/brainstack/test_frame_unwrap.py 2>&1)"; then
+    pass "worldmodels: test_frame_unwrap.py ok — $(suite_summary "$wm_out")"
+else
+    fail "worldmodels: test_frame_unwrap.py failed in $WORLDMODELS_IMAGE"
+    printf '%s\n' "$wm_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3. isaac — the offline harvest suites, reusing make isaac.test so the two
+#    stay in step. The image check guards the whole suite.
+# --------------------------------------------------------------------------- #
+if ! timeout 60 docker image inspect "$ISAAC_IMAGE" >/dev/null 2>&1; then
+    skip "isaac: $ISAAC_IMAGE not built yet (make isaac.build)"
+elif isaac_out="$(timeout 900 make isaac.test ISAAC_IMAGE="$ISAAC_IMAGE" 2>&1)"; then
+    pass "isaac: isaac.test ok — $(suite_summary "$isaac_out")"
+else
+    fail "isaac: isaac.test failed in $ISAAC_IMAGE"
+    printf '%s\n' "$isaac_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+if [ "$fails" -gt 0 ]; then
+    printf '\033[31m%d offline check(s) failed\033[0m\n' "$fails"
+    exit 1
+fi
+echo "all offline checks passed"
