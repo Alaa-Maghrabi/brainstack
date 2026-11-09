@@ -5,22 +5,26 @@
 
 Fake docker/timeout shims on PATH, a recording scripts/track.sh, a fake
 models/manifest.yaml; no GPU, no docker, no NFS, no tracking server. Pins the
-tracked run names and metrics, the container argv, the fresh-artifact guard and
-— the one the task cares most about — that a missing gated backbone is a BLOCKED
-exit 2 that prints the manifest's request_url rather than anything that tries to
-download.
+tracked run names and metrics, the container argv, the fresh-artifact guard, the
+run-keyed default eval output dir (and its refuse-overwrite / --overwrite /
+--output behaviour) and — the one the task cares most about — that a missing
+gated backbone is a BLOCKED exit 2 that prints the manifest's request_url rather
+than anything that tries to download.
 """
 import json
 import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "groot"))
+import eval_libero  # noqa: E402  (host-importable: stdlib + groot_common only)
 REQUEST_URL = "https://huggingface.co/nvidia/Cosmos-Reason2-2B?fake=manifest"
 
 # Only the container run of our entry points does anything; `image inspect` and
@@ -137,6 +141,40 @@ class _Base(unittest.TestCase):
 
     def flag(self, argv, name):
         return argv[argv.index(name) + 1]
+
+
+class DefaultOutputDirTest(unittest.TestCase):
+    """eval_libero.default_output_dir — pure, no GPU/docker."""
+
+    def test_same_checkpoint_name_from_two_runs_lands_in_different_dirs(self):
+        a = eval_libero.default_output_dir(
+            "/checkpoints/groot/finetune/groot-n1.7-libero/checkpoint-200", "/checkpoints/groot/eval")
+        b = eval_libero.default_output_dir(
+            "/checkpoints/groot/finetune/_verify_t_307a3025/checkpoint-200", "/checkpoints/groot/eval")
+        self.assertEqual(a, "/checkpoints/groot/eval/groot-n1.7-libero/checkpoint-200")
+        self.assertEqual(b, "/checkpoints/groot/eval/_verify_t_307a3025/checkpoint-200")
+        self.assertNotEqual(a, b)
+
+    def test_trailing_slash_is_ignored(self):
+        self.assertEqual(
+            eval_libero.default_output_dir("/checkpoints/groot/finetune/x/checkpoint-200/",
+                                           "/checkpoints/groot/eval"),
+            "/checkpoints/groot/eval/x/checkpoint-200")
+
+    def test_bare_checkpoint_name_falls_back_to_name_only(self):
+        self.assertEqual(
+            eval_libero.default_output_dir("checkpoint-200", "/checkpoints/groot/eval"),
+            "/checkpoints/groot/eval/checkpoint-200")
+
+    def test_run_root_as_policy_keys_by_run_name(self):
+        self.assertEqual(
+            eval_libero.default_output_dir("/checkpoints/groot/finetune/run-a", "/checkpoints/groot/eval"),
+            "/checkpoints/groot/eval/finetune/run-a")
+
+    def test_default_root_comes_from_the_env_or_the_builtin(self):
+        self.assertEqual(
+            eval_libero.default_output_dir("/a/b/ckpt-1"),
+            os.path.join(eval_libero.DEFAULT_OUTPUT_ROOT, "b", "ckpt-1"))
 
 
 class TrainTest(_Base):
@@ -258,7 +296,7 @@ class EvalTest(_Base):
         self.assertIn("/opt/brainstack/eval_libero.py", argv)
         self.assertEqual(self.flag(argv, "--task-suite"), "libero_spatial")
         self.assertEqual(self.flag(argv, "--episodes"), "5")
-        self.assertEqual(self.flag(argv, "--output"), "/checkpoints/groot/eval/checkpoint-200")
+        self.assertEqual(self.flag(argv, "--output"), "/checkpoints/groot/eval/x/checkpoint-200")
         self.assertIn("MUJOCO_GL=egl", argv)
         self.assertNotIn("PYOPENGL_PLATFORM=osmesa", argv)
         self.assertIn("HF_HUB_OFFLINE=1", argv)
@@ -270,6 +308,50 @@ class EvalTest(_Base):
             self.assertIn(m, t, t)
         self.assertIn("EVAL_OK", r.stdout)
         self.assertIn("libero_success_rate=0.4000 over 50 episodes", r.stdout)
+
+    def test_default_output_keyed_by_run_dir(self):
+        (self.ck / "groot/finetune/y/checkpoint-200").mkdir(parents=True)
+        (self.ck / "groot/finetune/y/checkpoint-200/config.json").write_text("{}")
+        r = self.run_script("groot_eval.sh", "--policy", "/checkpoints/groot/finetune/y/checkpoint-200")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.flag(self.argv(), "--output"), "/checkpoints/groot/eval/y/checkpoint-200")
+
+    def test_refuses_existing_default_output(self):
+        out = self.ck / "groot/eval/x/checkpoint-200"
+        out.mkdir(parents=True)
+        (out / "eval_info.json").write_text("{}")
+        r = self.run_script("groot_eval.sh", "--policy", self.POLICY)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("already contains eval_info.json", r.stderr)
+        self.assertIn("--overwrite", r.stderr)
+        self.assertFalse(self.argv_file.exists())
+        self.assertEqual(self.track(), [])
+
+    def test_overwrite_allows_existing_default_output(self):
+        out = self.ck / "groot/eval/x/checkpoint-200"
+        out.mkdir(parents=True)
+        (out / "eval_info.json").write_text("{}")
+        r = self.run_script("groot_eval.sh", "--policy", self.POLICY, "--overwrite")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("EVAL_OK", r.stdout)
+        self.assertTrue((out / "eval_info.json").exists())
+
+    def test_explicit_output_bypasses_refusal(self):
+        (self.ck / "groot/eval/x/checkpoint-200").mkdir(parents=True)
+        (self.ck / "groot/eval/x/checkpoint-200/eval_info.json").write_text("{}")
+        r = self.run_script("groot_eval.sh", "--policy", self.POLICY,
+                            "--output", "/checkpoints/groot/eval/elsewhere")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.flag(self.argv(), "--output"), "/checkpoints/groot/eval/elsewhere")
+        self.assertTrue((self.ck / "groot/eval/elsewhere/eval_info.json").exists())
+        self.assertIn("EVAL_OK", r.stdout)
+
+    def test_bare_checkpoint_name_defaults_to_name_only(self):
+        (self.tmp / "checkpoint-200").mkdir()
+        (self.tmp / "checkpoint-200/config.json").write_text("{}")
+        r = self.run_script("groot_eval.sh", "--policy", "checkpoint-200")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.flag(self.argv(), "--output"), "/checkpoints/groot/eval/checkpoint-200")
 
     def test_osmesa_and_passthrough(self):
         r = self.run_script("groot_eval.sh", "--policy", self.POLICY, "--mujoco-gl", "osmesa",

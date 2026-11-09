@@ -7,7 +7,7 @@
 #
 #   scripts/groot_eval.sh --policy PATH [--task-suite libero_spatial] [--episodes N]
 #                         [--n-envs N] [--n-action-steps N] [--max-episode-steps N]
-#                         [--output DIR] [--timeout SEC] [--run-name NAME]
+#                         [--output DIR] [--overwrite] [--timeout SEC] [--run-name NAME]
 #                         [--mujoco-gl egl|osmesa] [--seed N] [--tasks 0,3]
 #
 # --episodes is PER TASK (5 over libero_spatial's 10 tasks = 50 rollouts), as in
@@ -37,6 +37,9 @@ POLICY="${GROOT_EVAL_POLICY:-}"
 SUITE="${GROOT_EVAL_SUITE:-libero_spatial}"
 EPISODES="${GROOT_EVAL_EPISODES:-5}"
 OUTPUT="${GROOT_EVAL_OUTPUT:-}"
+OUTPUT_GIVEN=0
+[[ -n "$OUTPUT" ]] && OUTPUT_GIVEN=1
+OVERWRITE=0
 RUN_NAME="${GROOT_EVAL_RUN_NAME:-groot-n1.7-libero-eval}"
 MUJOCO_GL="${GROOT_EVAL_MUJOCO_GL:-egl}"
 TIMEOUT="${GROOT_EVAL_TIMEOUT:-7200}"
@@ -47,7 +50,8 @@ while [[ $# -gt 0 ]]; do
         --policy)     POLICY="${2:-}"; shift 2 ;;
         --task-suite) SUITE="${2:-}"; shift 2 ;;
         --episodes)   EPISODES="${2:-}"; shift 2 ;;
-        --output)     OUTPUT="${2:-}"; shift 2 ;;
+        --output)     OUTPUT="${2:-}"; OUTPUT_GIVEN=1; shift 2 ;;
+        --overwrite)  OVERWRITE=1; shift ;;
         --timeout)    TIMEOUT="${2:-}"; shift 2 ;;
         --run-name)   RUN_NAME="${2:-}"; shift 2 ;;
         --mujoco-gl)  MUJOCO_GL="${2:-}"; shift 2 ;;
@@ -62,7 +66,17 @@ case "$MUJOCO_GL" in egl|osmesa) ;; *) echo "--mujoco-gl must be egl or osmesa" 
 for v in EPISODES TIMEOUT; do
     [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || { echo "$v must be a positive integer (got '${!v}')" >&2; exit 2; }
 done
-[[ -n "$OUTPUT" ]] || OUTPUT="/checkpoints/groot/eval/$(basename "${POLICY%/}")"
+if [[ -z "$OUTPUT" ]]; then
+    # Mirror groot/eval_libero.py:default_output_dir — key by run dir + checkpoint
+    # name so each run's checkpoint-N eval gets its own dir on NFS.
+    p="${POLICY%/}"
+    ck="$(basename "$p")"
+    run="$(basename "$(dirname "$p")")"
+    case "$run" in
+        .|"") OUTPUT="/checkpoints/groot/eval/${ck:-policy}" ;;
+        *)    OUTPUT="/checkpoints/groot/eval/$run/$ck" ;;
+    esac
+fi
 
 request_url="$(python3 - "$repo_root/models/manifest.yaml" cosmos-reason2-2b <<'PY'
 import re, sys
@@ -103,6 +117,11 @@ host_policy="${POLICY/#\/models/$NAS_CHECKPOINTS/models}"
 host_policy="${host_policy/#\/checkpoints/$NAS_CHECKPOINTS}"
 [[ -f "$host_policy/config.json" ]] || { echo "policy $POLICY has no config.json ($host_policy)." >&2; exit 2; }
 host_output="${OUTPUT/#\/checkpoints/$NAS_CHECKPOINTS}"
+if [[ "$OUTPUT_GIVEN" -eq 0 && "$OVERWRITE" -eq 0 && -f "$host_output/eval_info.json" ]]; then
+    echo "REFUSED: $OUTPUT already contains eval_info.json — a previous eval of this checkpoint is there." >&2
+    echo "  Re-run with --overwrite to replace it, or --output <dir> to write elsewhere." >&2
+    exit 2
+fi
 
 # A closed-loop eval is a MuJoCo simulator plus a 3B policy per chunk; on CPU it
 # is not slow, it is useless, so this is a hard failure.

@@ -21,6 +21,7 @@ Usage (inside brainstack-groot, NFS mounted):
     python eval_libero.py --policy /checkpoints/groot/finetune/<run>/checkpoint-200
                           [--task-suite libero_spatial] [--episodes 5] [--n-envs 1]
                           [--n-action-steps 8] [--max-episode-steps 300] [--output DIR]
+                          [--overwrite]
 """
 
 from __future__ import annotations
@@ -45,6 +46,20 @@ DEFAULT_MAX_STEPS = {"libero_spatial": 300, "libero_object": 300, "libero_goal":
                      "libero_10": 520, "libero_90": 400}
 
 
+def default_output_dir(policy: str, root: str = DEFAULT_OUTPUT_ROOT) -> str:
+    """Default eval output dir, keyed by the run dir plus the checkpoint name.
+
+    <root>/<run dir>/<checkpoint-N>, so every run's `checkpoint-200` lands in its
+    own dir instead of overwriting the previous run's `eval_info.json`. A policy
+    path with no parent dir (a bare checkpoint name) falls back to <root>/<name>.
+    Pure — unit-tested offline in scripts/test_groot_wrappers.py.
+    """
+    p = policy.rstrip("/")
+    name = os.path.basename(p) or "policy"
+    parent = os.path.basename(os.path.dirname(p))
+    return os.path.join(root, parent, name) if parent else os.path.join(root, name)
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--policy", required=True, help="checkpoint dir (checkpoint-N or the run root)")
@@ -56,7 +71,11 @@ def parse_args() -> argparse.Namespace:
                     help="actions executed per predicted 16-step chunk (upstream LIBERO default 8)")
     ap.add_argument("--max-episode-steps", type=int, default=None, help="default: per-suite table")
     ap.add_argument("--seed", type=int, default=7)
-    ap.add_argument("--output", default=None, help="default: /checkpoints/groot/eval/<policy basename>")
+    ap.add_argument("--output", default=None,
+                    help="default: $GROOT_EVAL_OUTPUT_ROOT/<run dir>/<checkpoint name> "
+                         "(root: /checkpoints/groot/eval)")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="allow the default output dir even if it already has an eval_info.json")
     ap.add_argument("--video-dir", default=None, help="record rollouts here (default: off)")
     ap.add_argument("--backbone", default=gc.DEFAULT_BACKBONE)
     ap.add_argument("--embodiment", default="LIBERO_PANDA")
@@ -78,7 +97,13 @@ def main() -> int:
               file=sys.stderr)
         return gc.EXIT_PRECONDITION
     max_steps = args.max_episode_steps or DEFAULT_MAX_STEPS[args.task_suite]
-    output = args.output or os.path.join(DEFAULT_OUTPUT_ROOT, os.path.basename(args.policy.rstrip("/")) or "policy")
+    output = args.output or default_output_dir(args.policy)
+    if args.output is None and not args.overwrite and os.path.isfile(os.path.join(output, "eval_info.json")):
+        print(f"REFUSED: default output dir {output} already contains eval_info.json — "
+              "a previous eval of this checkpoint is there.", file=sys.stderr)
+        print("  Re-run with --overwrite to replace it, or --output <dir> to write elsewhere.",
+              file=sys.stderr)
+        return gc.EXIT_PRECONDITION
     mujoco_gl = os.environ.get("MUJOCO_GL", "egl")
 
     import numpy as np
