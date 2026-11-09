@@ -47,7 +47,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         openvla.build openvla.smoke openvla.shell \
         groot.build groot.smoke groot.shell groot.train groot.eval groot.test \
         groot.serve groot.serve.check \
-        reasoner.build reasoner.smoke reasoner.test reasoner.shell \
+        reasoner.build reasoner.smoke reasoner.test reasoner.shell reasoner.loop \
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.test \
         tracking.build tracking.up tracking.down tracking.ping \
@@ -186,8 +186,12 @@ reasoner.build: ## Build the Cosmos-Reason2-2B reasoner image (phase 5 — see r
 reasoner.smoke: ## Cosmos-Reason2-2B: one instruction + one image -> JSON subgoals -> NFS + tracking
 	@REASONER_IMAGE=$(REASONER_IMAGE) $(TRACKING_URI_PASS) bash scripts/reasoner_smoke.sh $(ARGS)
 
-reasoner.test: ## Offline unit test of the subgoal parser/validator — host python3, no GPU
+reasoner.test: ## Offline: subgoal parser/validator + the M5 loop logic and wrapper — host python3, no GPU
 	@python3 reasoner/test_subgoals_offline.py
+	@python3 reasoner/test_loop_offline.py
+
+reasoner.loop: ## M5 loop (GPU job): reasoner subgoals -> served GR00T on LIBERO vs flat control -> NFS + tracking — ARGS="[--policy <ckpt>] [--episodes 5] [--dry-run]"
+	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/reasoner_loop.sh $(ARGS)
 
 reasoner.shell: ## Interactive shell in the reasoner image, NFS mounted
 	docker run --rm -it --platform linux/amd64 --gpus all \

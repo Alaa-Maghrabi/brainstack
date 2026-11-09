@@ -11,6 +11,14 @@
 # 86xx block in ENVIRONMENT.md in the same commit. Never expose to the internet,
 # never use Funnel.
 #
+# The M5 loop (`make reasoner.loop`, reasoner/loop_libero.py) is NOT a service of
+# this stack on purpose: it needs the LIBERO simulator and the GR00T policy
+# server, which live in the groot image, so scripts/reasoner_loop.sh runs it in
+# brainstack-groot with this directory bind-mounted (/opt/brainstack-reasoner)
+# and sequences plan -> serve (groot compose `serve` equivalent) -> run. This
+# image stays the planner's home: the smoke, the prompt contract and the
+# offline tests (including the loop's, run at build time).
+#
 # The smoke needs the manifest entry cosmos-reason2-2b (gated, see README.md)
 # and one harvested sim frame under /data. `make reasoner.smoke` also logs the
 # tracked run; `compose run` does not.

@@ -8,7 +8,11 @@
 #   isaac       the make isaac.test suites inside brainstack-isaac
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
-#               the Cosmos-Reason2 smoke judges its reply by)
+#               the Cosmos-Reason2 smoke judges its reply by) and
+#               reasoner/test_loop_offline.py (host: the M5 loop's switching rule,
+#               episode runner on fakes, summary, wrapper; in brainstack-groot with
+#               the NFS model store mounted: the real LiberoEnv on osmesa stepped
+#               through the real ZMQ protocol to a stub policy)
 #   groot       scripts/test_groot_wrappers.py (host, shimmed docker),
 #               groot/test_libero_v3_offline.py inside brainstack-groot (the
 #               LeRobot-v3 bridge the fine-tune reads the NFS dataset through) and
@@ -111,6 +115,18 @@ else
 fi
 
 # --------------------------------------------------------------------------- #
+# 5b. reasoner loop (host) — the M5 loop's switching rule, run_episode on a fake
+#     env + client, summarize(), the CLI dry run and scripts/reasoner_loop.sh
+#     with docker/track.sh shimmed. Never SKIPs (the in-image cases skip here).
+# --------------------------------------------------------------------------- #
+if rl_out="$(timeout 300 python3 reasoner/test_loop_offline.py 2>&1)"; then
+    pass "reasoner: test_loop_offline.py ok — $(suite_summary "$rl_out")"
+else
+    fail "reasoner: test_loop_offline.py failed"
+    printf '%s\n' "$rl_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
 # 6. groot (host) — train/eval wrapper logic: run names, metrics, the blocked
 #    path for the gated backbone, the fresh-artifact guard. Never SKIPs.
 # --------------------------------------------------------------------------- #
@@ -153,6 +169,30 @@ elif gp_out="$(timeout 600 docker run --rm --platform linux/amd64 \
 else
     fail "groot: test_policy_client_offline.py failed in $GROOT_IMAGE"
     printf '%s\n' "$gp_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 9. reasoner loop (in-image, TREE copy) — the real LiberoEnv (libero_spatial
+#    task 0, CPU osmesa) stepped by run_episode through the real ZMQ protocol to
+#    the stub policy of groot/test_policy_client_offline.py: the instruction
+#    switches at the budget, both modes start from the same seeded frame. Needs
+#    gr00t + LIBERO + the NFS model store (LIBERO assets), so it SKIPs without
+#    the groot image or the NFS mount.
+# --------------------------------------------------------------------------- #
+NAS_MODELS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}/models"
+if ! timeout 60 docker image inspect "$GROOT_IMAGE" >/dev/null 2>&1; then
+    skip "reasoner: $GROOT_IMAGE not built yet (make groot.build) — loop integration test"
+elif [ ! -d "$NAS_MODELS/libero-assets" ]; then
+    skip "reasoner: $NAS_MODELS/libero-assets not on NFS (make models.pull NAME=libero-assets) — loop integration test"
+elif rli_out="$(timeout 900 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/reasoner:/opt/brainstack-reasoner:ro" -v "$NAS_MODELS:/models:ro" \
+        -e MUJOCO_GL=osmesa -e PYOPENGL_PLATFORM=osmesa \
+        "$GROOT_IMAGE" python /opt/brainstack-reasoner/test_loop_offline.py 2>&1)" \
+     && printf '%s\n' "$rli_out" | grep -q '^  ok test_flat_and_subgoal_episodes_share_the_seeded_start_and_switch_once$'; then
+    pass "reasoner: test_loop_offline.py in-image (real LiberoEnv + stub server) ok — $(suite_summary "$rli_out")"
+else
+    fail "reasoner: test_loop_offline.py in-image failed or the LiberoEnv case did not run in $GROOT_IMAGE"
+    printf '%s\n' "$rli_out" | grep -v 'robosuite WARNING\|task orders' | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #

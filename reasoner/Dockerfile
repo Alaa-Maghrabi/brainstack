@@ -46,11 +46,14 @@ assert transformers.__version__ == "4.57.3", transformers.__version__
 print("ok: Qwen3-VL classes import")
 PY
 
-COPY subgoals.py smoke_reasoner.py test_subgoals_offline.py /opt/brainstack/
+COPY subgoals.py smoke_reasoner.py test_subgoals_offline.py loop_libero.py test_loop_offline.py /opt/brainstack/
 
 # The parser the smoke judges the model by is unit-tested at build time; a
-# broken parser would otherwise only surface as a failed GPU run.
-RUN python /opt/brainstack/test_subgoals_offline.py
+# broken parser would otherwise only surface as a failed GPU run. The M5 loop's
+# switching logic gets the same gate (its LIBERO/ZMQ cases skip here: the loop
+# RUNS in brainstack-groot, which hosts LIBERO — see README.md).
+RUN python /opt/brainstack/test_subgoals_offline.py \
+    && python /opt/brainstack/test_loop_offline.py
 
 WORKDIR /workspace
 CMD ["python", "/opt/brainstack/smoke_reasoner.py"]

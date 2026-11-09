@@ -1,0 +1,771 @@
+#!/usr/bin/env python3
+"""Offline test of the M5 loop — reasoner/loop_libero.py + scripts/reasoner_loop.sh. No GPU, no server.
+
+    python3 reasoner/test_loop_offline.py          # host: stdlib (+ numpy if present)
+    make reasoner.test                             # same, after the parser suite
+    python /opt/brainstack-reasoner/test_loop_offline.py   # inside brainstack-groot: + the
+                                                   # real LiberoEnv against a stub policy server
+
+What is pinned:
+  * the switching rule (fixed budget, chunk-aligned, last subgoal open-ended,
+    --steps-per-subgoal override, degenerate counts), the seed rule, plan lookup
+    and the fallback for an invalid plan;
+  * run_episode against a fake env + fake client: WHICH instruction every
+    get_action carried and at which step it changed, success/termination
+    accounting, the observation/action shapes the server contract needs, the
+    start-frame hash that proves flat and subgoal share a reset;
+  * summarize(): both rates, the paired comparison, subgoal statistics;
+  * the CLI dry run; the host wrapper (fake docker / track.sh): container argv
+    for plan/serve/run, tracked run `reasoner-libero-loop` (phase 5) with both
+    rates, the fresh-artifact guard, BLOCKED on missing reasoner weights, the
+    port check, --dry-run running nothing;
+  * in-image only (skipped elsewhere): a real libero_spatial env on osmesa
+    stepped by run_episode through the real ZMQ protocol to a stub policy.
+
+Prints "  ok <test>" per case (skips as "  skip <test>") and
+"loop: N failed, M passed"; exit 1 on any failure.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import loop_libero as ll  # noqa: E402
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - host without numpy
+    np = None
+
+INSTRUCTION = "pick up the black bowl between the plate and the ramekin and place it on the plate"
+SUBGOALS = ["locate the black bowl", "move above the black bowl", "close the gripper", "lift the bowl",
+            "move above the plate", "lower and release"]
+ACTION_KEYS = ["x", "y", "z", "roll", "pitch", "yaw", "gripper"]
+STATE_KEYS = ["x", "y", "z", "roll", "pitch", "yaw", "gripper"]
+VIDEO_KEYS = ["image", "wrist_image"]
+HORIZON = 16
+
+
+# --------------------------------------------------------------------------- #
+class ScheduleTest(unittest.TestCase):
+    def test_budget_is_chunk_aligned_floor(self):
+        # 300 / 8 = 37.5 -> 4 chunks of 8 = 32
+        self.assertEqual(ll.subgoal_budget(8, 300, 8), 32)
+        # 300 / 5 = 60 -> 7 chunks = 56
+        self.assertEqual(ll.subgoal_budget(5, 300, 8), 56)
+        # 300 / 2 = 150 -> 18 chunks = 144
+        self.assertEqual(ll.subgoal_budget(2, 300, 8), 144)
+        # exact fit
+        self.assertEqual(ll.subgoal_budget(3, 48, 8), 16)
+
+    def test_budget_never_below_one_chunk(self):
+        # 300 / 50 = 6 < 8 -> one chunk
+        self.assertEqual(ll.subgoal_budget(50, 300, 8), 8)
+
+    def test_override(self):
+        self.assertEqual(ll.subgoal_budget(8, 300, 8, steps_per_subgoal=40), 40)
+        with self.assertRaises(ValueError):
+            ll.subgoal_budget(8, 300, 8, steps_per_subgoal=0)
+
+    def test_bad_inputs(self):
+        with self.assertRaises(ValueError):
+            ll.subgoal_budget(0, 300, 8)
+        with self.assertRaises(ValueError):
+            ll.subgoal_budget(2, 0, 8)
+        with self.assertRaises(ValueError):
+            ll.SubgoalSchedule([], 300, 8)
+
+    def test_index_switches_on_chunk_boundaries_and_last_is_open_ended(self):
+        s = ll.SubgoalSchedule(SUBGOALS[:3], 300, 8)  # budget 96
+        self.assertEqual(s.budget, 96)
+        self.assertEqual(s.switch_steps, [0, 96, 192])
+        self.assertEqual([s.index_at(t) for t in (0, 95, 96, 191, 192, 287, 288, 299)], [0, 0, 1, 1, 2, 2, 2, 2])
+        self.assertEqual(s.instruction_at(100), SUBGOALS[1])
+        self.assertEqual(s.reachable(), 3)
+        with self.assertRaises(ValueError):
+            s.index_at(-1)
+
+    def test_more_subgoals_than_budget_allows_are_unreachable_and_reported(self):
+        s = ll.SubgoalSchedule([f"s{i}" for i in range(8)], 16, 8)  # 16/8=2 -> 0 chunks -> min one chunk
+        self.assertEqual(s.budget, 8)
+        self.assertEqual(s.reachable(), 2)
+        d = s.describe()
+        self.assertEqual(d["reachable_subgoals"], 2)
+        self.assertEqual(d["n_subgoals"], 8)
+        self.assertIn("last subgoal keeps the remainder", d["rule"])
+
+    def test_single_subgoal_degenerates_to_flat(self):
+        s = ll.SubgoalSchedule(["do it"], 300, 8)
+        self.assertEqual([s.index_at(t) for t in (0, 150, 299)], [0, 0, 0])
+
+
+class PlanHelpersTest(unittest.TestCase):
+    def test_seed_rule_and_key(self):
+        self.assertEqual(ll.episode_seed(7, 0, 0), 7)
+        self.assertEqual(ll.episode_seed(7, 3, 4), 3011)
+        self.assertEqual(ll.plan_key(3, 3011), "task03_seed3011")
+        seeds = {ll.episode_seed(7, t, e) for t in range(10) for e in range(5)}
+        self.assertEqual(len(seeds), 50)
+
+    def test_plan_subgoals_fallback(self):
+        self.assertIsNone(ll.plan_subgoals(None))
+        self.assertIsNone(ll.plan_subgoals({"valid": False, "subgoals": ["a", "b"]}))
+        self.assertIsNone(ll.plan_subgoals({"valid": True, "subgoals": []}))
+        self.assertEqual(ll.plan_subgoals({"valid": True, "subgoals": SUBGOALS}), SUBGOALS)
+
+    def test_default_step_budgets_match_the_eval(self):
+        self.assertEqual(ll.DEFAULT_MAX_STEPS["libero_spatial"], 300)
+        self.assertEqual(ll.DEFAULT_MAX_STEPS["libero_10"], 520)
+
+
+# --------------------------------------------------------------------------- #
+class FakeEnv:
+    """LiberoEnv-shaped: flat obs, info['success'] once `success_at` steps were taken, frame from the seed."""
+
+    def __init__(self, success_at=None, h=8, w=8):
+        self.success_at = success_at
+        self.h, self.w = h, w
+        self.steps = 0
+        self.actions = []
+        self.seed = None
+
+    def _obs(self):
+        rng = np.random.default_rng(self.seed)
+        frame = rng.integers(0, 255, (self.h, self.w, 3), dtype=np.uint8)
+        return {"video.image": frame, "video.wrist_image": frame[::-1].copy(),
+                "state.x": [0.1], "state.y": [0.2], "state.z": [0.3], "state.roll": [0.0], "state.pitch": [0.0],
+                "state.yaw": [0.0], "state.gripper": np.array([0.02, -0.02]),
+                ll.LANGUAGE_KEY: "the env's own task text"}
+
+    def reset(self, seed=None, options=None):
+        self.seed = seed
+        self.steps = 0
+        return self._obs(), {"success": False}
+
+    def step(self, action):
+        self.actions.append(action)
+        self.steps += 1
+        done = self.success_at is not None and self.steps >= self.success_at
+        return self._obs(), 0.0, False, False, {"success": done}
+
+    def close(self):
+        pass
+
+
+class FakeClient:
+    """Records the instruction of every get_action; answers a constant (1, HORIZON, 1) chunk per key."""
+
+    def __init__(self, horizon=HORIZON):
+        self.horizon = horizon
+        self.instructions = []
+        self.resets = 0
+
+    def get_action(self, observation, options=None):
+        for k in VIDEO_KEYS:
+            v = observation["video"][k]
+            assert v.dtype == np.uint8 and v.ndim == 5 and v.shape[:2] == (1, 1), v.shape
+        for k in STATE_KEYS:
+            v = observation["state"][k]
+            assert v.dtype == np.float32 and v.ndim == 3 and v.shape[:2] == (1, 1), (k, v.shape)
+        assert observation["state"]["gripper"].shape == (1, 1, 2)
+        self.instructions.append(observation["language"][ll.LANGUAGE_KEY][0][0])
+        action = {k: np.full((1, self.horizon, 1), 0.25, np.float32) for k in ACTION_KEYS}
+        action["gripper"][0, :, 0] = 1.0
+        return action, {"server_latency_ms": 1.0}
+
+    def reset(self, options=None):
+        self.resets += 1
+        return {}
+
+
+def run(env, client, **kw):
+    base = dict(instruction=INSTRUCTION, seed=7, max_steps=48, n_action_steps=8, action_keys=ACTION_KEYS,
+                state_keys=STATE_KEYS, video_keys=VIDEO_KEYS, action_horizon=HORIZON)
+    base.update(kw)
+    return ll.run_episode(env, client, **base)
+
+
+@unittest.skipUnless(np is not None, "numpy not available on this host")
+class EpisodeTest(unittest.TestCase):
+    def test_flat_sends_the_instruction_every_chunk(self):
+        env, client = FakeEnv(success_at=20), FakeClient()
+        rec = run(env, client, mode="flat", subgoals=None)
+        self.assertTrue(rec["success"])
+        self.assertEqual(rec["steps"], 20)
+        self.assertEqual(rec["success_step"], 20)
+        self.assertEqual(rec["chunk_requests"], 3)  # 8 + 8 + 4
+        self.assertEqual(client.instructions, [INSTRUCTION] * 3)
+        self.assertEqual(rec["switches"], [{"step": 0, "index": 0, "instruction": INSTRUCTION}])
+        self.assertEqual(rec["subgoals_issued"], 0)
+        self.assertEqual(rec["subgoals"], [])
+        self.assertIsNone(rec["schedule"])
+        self.assertFalse(rec["fallback_flat"])
+        self.assertEqual(client.resets, 1)
+        self.assertEqual(env.seed, 7)
+
+    def test_subgoal_switches_at_the_budget_and_last_is_open_ended(self):
+        env, client = FakeEnv(success_at=None), FakeClient()
+        rec = run(env, client, mode="subgoal", subgoals=SUBGOALS[:3])  # 48/3 = 16 -> switches 0, 16, 32
+        self.assertFalse(rec["success"])
+        self.assertEqual(rec["steps"], 48)
+        self.assertEqual(rec["chunk_requests"], 6)
+        self.assertEqual(client.instructions, [SUBGOALS[0]] * 2 + [SUBGOALS[1]] * 2 + [SUBGOALS[2]] * 2)
+        self.assertEqual([s["step"] for s in rec["switches"]], [0, 16, 32])
+        self.assertEqual([s["instruction"] for s in rec["switches"]], SUBGOALS[:3])
+        self.assertEqual(rec["subgoals_issued"], 3)
+        self.assertEqual(rec["n_subgoals"], 3)
+        self.assertEqual(rec["schedule"]["budget_steps"], 16)
+        self.assertFalse(rec["terminated_early"])
+        self.assertIsNone(rec["success_step"])
+
+    def test_subgoal_success_mid_plan_issues_only_the_reached_ones(self):
+        env, client = FakeEnv(success_at=19), FakeClient()
+        rec = run(env, client, mode="subgoal", subgoals=SUBGOALS[:3])
+        self.assertTrue(rec["success"])
+        self.assertEqual(rec["steps"], 19)
+        self.assertEqual(rec["subgoals_issued"], 2)
+        self.assertEqual(client.instructions, [SUBGOALS[0], SUBGOALS[0], SUBGOALS[1]])
+
+    def test_override_budget(self):
+        env, client = FakeEnv(), FakeClient()
+        rec = run(env, client, mode="subgoal", subgoals=SUBGOALS[:3], steps_per_subgoal=8)
+        self.assertEqual([s["step"] for s in rec["switches"]], [0, 8, 16])
+        self.assertEqual(client.instructions[:4], [SUBGOALS[0], SUBGOALS[1], SUBGOALS[2], SUBGOALS[2]])
+
+    def test_last_subgoal_keeps_the_remainder_when_budget_does_not_divide(self):
+        env, client = FakeEnv(), FakeClient()
+        rec = run(env, client, mode="subgoal", subgoals=SUBGOALS[:3], max_steps=40)  # 40/3=13 -> 8/subgoal
+        self.assertEqual(rec["schedule"]["budget_steps"], 8)
+        self.assertEqual(client.instructions, [SUBGOALS[0], SUBGOALS[1], SUBGOALS[2], SUBGOALS[2], SUBGOALS[2]])
+
+    def test_invalid_plan_falls_back_to_flat_and_is_flagged(self):
+        env, client = FakeEnv(success_at=8), FakeClient()
+        rec = run(env, client, mode="subgoal", subgoals=None)
+        self.assertTrue(rec["fallback_flat"])
+        self.assertEqual(client.instructions, [INSTRUCTION])
+        self.assertEqual(rec["n_subgoals"], 0)
+        self.assertEqual(rec["subgoals_issued"], 0)
+
+    def test_same_seed_same_start_frame_different_seed_differs(self):
+        a = run(FakeEnv(success_at=1), FakeClient(), mode="flat", subgoals=None, seed=11)
+        b = run(FakeEnv(success_at=1), FakeClient(), mode="subgoal", subgoals=SUBGOALS, seed=11)
+        c = run(FakeEnv(success_at=1), FakeClient(), mode="flat", subgoals=None, seed=12)
+        self.assertEqual(a["start_frame_sha256"], b["start_frame_sha256"])
+        self.assertNotEqual(a["start_frame_sha256"], c["start_frame_sha256"])
+        self.assertEqual(len(a["start_frame_sha256"]), 64)
+
+    def test_env_receives_the_chunk_rows_as_libero_action_keys(self):
+        env, client = FakeEnv(success_at=3), FakeClient()
+        run(env, client, mode="flat", subgoals=None)
+        self.assertEqual(len(env.actions), 3)
+        act = env.actions[0]
+        self.assertEqual(sorted(act), sorted(f"action.{k}" for k in ACTION_KEYS))
+        self.assertEqual(act["action.x"].shape, (1,))
+        self.assertAlmostEqual(float(act["action.x"][0]), 0.25)
+        self.assertAlmostEqual(float(act["action.gripper"][0]), 1.0)
+
+    def test_horizon_mismatch_is_an_error(self):
+        with self.assertRaises(RuntimeError):
+            run(FakeEnv(), FakeClient(horizon=40), mode="flat", subgoals=None)
+
+    def test_bad_mode_and_steps(self):
+        with self.assertRaises(ValueError):
+            run(FakeEnv(), FakeClient(), mode="hybrid", subgoals=None)
+        with self.assertRaises(ValueError):
+            run(FakeEnv(), FakeClient(), mode="flat", subgoals=None, n_action_steps=0)
+
+    def test_build_observation_and_env_action_shapes(self):
+        obs = FakeEnv().reset(seed=1)[0]
+        o = ll.build_observation(obs, "go", video_keys=VIDEO_KEYS, state_keys=STATE_KEYS)
+        self.assertEqual(o["video"]["image"].shape, (1, 1, 8, 8, 3))
+        self.assertEqual(o["video"]["image"].dtype, np.uint8)
+        self.assertEqual(o["state"]["x"].shape, (1, 1, 1))
+        self.assertEqual(o["state"]["gripper"].shape, (1, 1, 2))
+        self.assertEqual(o["state"]["gripper"].dtype, np.float32)
+        self.assertEqual(o["language"], {ll.LANGUAGE_KEY: [["go"]]})
+        with self.assertRaises(ValueError):
+            ll.build_observation(obs, "  ", video_keys=VIDEO_KEYS, state_keys=STATE_KEYS)
+        action = {k: np.zeros((1, 16, 1), np.float32) for k in ACTION_KEYS}
+        action["x"][0, 5, 0] = 0.7
+        self.assertAlmostEqual(float(ll.env_action(action, 5, ACTION_KEYS)["action.x"][0]), 0.7)
+        with self.assertRaises(IndexError):
+            ll.env_action(action, 16, ACTION_KEYS)
+        with self.assertRaises(ValueError):
+            ll.env_action({k: np.zeros((16, 1), np.float32) for k in ACTION_KEYS}, 0, ACTION_KEYS)
+
+
+# --------------------------------------------------------------------------- #
+def rec(task_id, seed, mode, success, *, n_subgoals=4, issued=3, fallback=False, sha="s", steps=100, lat=150.0):
+    return {"task_id": task_id, "task_name": f"t{task_id}", "instruction": "i", "seed": seed, "mode": mode,
+            "success": success, "n_subgoals": n_subgoals if mode == "subgoal" and not fallback else 0,
+            "subgoals_issued": issued if mode == "subgoal" and not fallback else 0, "fallback_flat": fallback,
+            "start_frame_sha256": sha, "steps": steps, "policy_latency_ms": lat,
+            "start_frame_match": mode == "subgoal" and not fallback}
+
+
+class SummaryTest(unittest.TestCase):
+    def test_rates_pairs_and_subgoal_stats(self):
+        eps = [rec(0, 7, "flat", True), rec(0, 7, "subgoal", True, n_subgoals=6, issued=6),
+               rec(0, 8, "flat", False, sha="a"), rec(0, 8, "subgoal", True, sha="a", n_subgoals=2, issued=2),
+               rec(1, 1007, "flat", True), rec(1, 1007, "subgoal", False),
+               rec(1, 1008, "flat", False), rec(1, 1008, "subgoal", False, fallback=True)]
+        plans = {"plans": {"a": {"latency_ms": 1000.0}, "b": {"latency_ms": 1400.0}}}
+        s = ll.summarize(eps, plans)
+        self.assertEqual(s["episodes"], 8)
+        self.assertEqual((s["episodes_flat"], s["episodes_subgoal"]), (4, 4))
+        self.assertAlmostEqual(s["libero_success_rate_flat"], 0.5)
+        self.assertAlmostEqual(s["libero_success_rate_subgoal"], 0.5)
+        self.assertEqual((s["n_success_flat"], s["n_success_subgoal"]), (2, 2))
+        self.assertEqual(s["paired"], {"complete_pairs": 4, "subgoal_wins": 1, "flat_wins": 1, "same_start_frame": 4})
+        self.assertEqual(s["plan_failures"], 1)
+        self.assertAlmostEqual(s["mean_subgoal_count"], 4.0)  # (6 + 2 + 4) / 3, the fallback excluded
+        self.assertAlmostEqual(s["mean_subgoals_issued"], (6 + 2 + 3) / 3, places=2)
+        self.assertAlmostEqual(s["reasoner_latency_ms"], 1200.0)
+        self.assertAlmostEqual(s["policy_latency_ms"], 150.0)
+        self.assertEqual(s["start_frame_matches_plan"], 3)
+        self.assertEqual([r["task_id"] for r in s["per_task"]], [0, 1])
+        self.assertEqual(s["per_task"][0]["success_subgoal"], 2)
+        self.assertEqual(s["per_task"][1]["success_flat"], 1)
+
+    def test_empty_and_single_mode(self):
+        s = ll.summarize([], None)
+        self.assertIsNone(s["libero_success_rate_flat"])
+        self.assertEqual(s["paired"]["complete_pairs"], 0)
+        s = ll.summarize([rec(0, 7, "flat", True)], None)
+        self.assertEqual(s["libero_success_rate_flat"], 1.0)
+        self.assertIsNone(s["libero_success_rate_subgoal"])
+        self.assertIsNone(s["mean_subgoal_count"])
+
+
+# --------------------------------------------------------------------------- #
+class CliTest(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(HERE / "loop_libero.py"), *args],
+                              capture_output=True, text=True, timeout=120)
+
+    def test_dry_run_needs_no_gpu_and_prints_the_switching_rule(self):
+        r = self.run_cli("--output", "/tmp/x", "--dry-run", "--tasks", "0,3", "--episodes", "2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("DRY_RUN_OK", r.stdout)
+        cfg = json.loads(r.stdout.split("DRY_RUN_OK")[0])
+        self.assertEqual(cfg["tasks"], [0, 3])
+        self.assertEqual(cfg["episodes_total"], 8)
+        self.assertEqual(cfg["max_episode_steps"], 300)
+        self.assertEqual(cfg["switching"]["example_8_subgoals"]["budget_steps"], 32)
+        self.assertEqual(cfg["policy_server"], "tcp://127.0.0.1:8604")
+
+    def test_help_and_bad_values(self):
+        self.assertEqual(self.run_cli("--help").returncode, 0)
+        r = self.run_cli("--output", "/tmp/x", "--episodes", "0")
+        self.assertEqual(r.returncode, 2)
+
+
+# --------------------------------------------------------------------------- #
+FAKE_DOCKER = r"""#!/usr/bin/env bash
+# What each docker invocation of the loop wrapper would do, without docker.
+case " $* " in
+    *" image inspect "*) exit 0 ;;
+    *" container inspect "*) exit 1 ;;            # no stale server container
+    *" logs "*|*" rm -f "*) exit 0 ;;
+    *"/opt/brainstack/serve_policy.py"*)
+        printf '%s\n' "$@" > "$FAKE_SERVE_ARGV"
+        [[ "${FAKE_SERVE_RC:-0}" == 0 ]] || exit "$FAKE_SERVE_RC"
+        echo deadbeefcafe1234; exit 0 ;;
+    *"loop_libero.py"*) ;;
+    *) exit 0 ;;                                   # the `--gpus all IMAGE true` probe
+esac
+host_ckpt=""; out=""; phase=""; prev=""
+for a in "$@"; do
+    [[ "$prev" == -v && "$a" == *:/checkpoints ]] && host_ckpt="${a%:/checkpoints}"
+    [[ "$prev" == --output ]] && out="$a"
+    [[ "$prev" == --phase ]] && phase="$a"
+    prev="$a"
+done
+host_out="$host_ckpt${out#/checkpoints}"
+mkdir -p "$host_out"
+case "$phase" in
+    plan)
+        printf '%s\n' "$@" > "$FAKE_PLAN_ARGV"
+        [[ "${FAKE_PLAN_RC:-0}" == 0 ]] || exit "$FAKE_PLAN_RC"
+        echo '{"plans": {}, "n_plans": 2, "n_valid": 2, "reasoner": {"vram": {"measured": true, "peak_allocated_gib": 4.06}}}' > "$host_out/plans.json"
+        echo PLAN_OK ;;
+    run)
+        printf '%s\n' "$@" > "$FAKE_RUN_ARGV"
+        [[ "${FAKE_RUN_RC:-0}" == 0 ]] || exit "$FAKE_RUN_RC"
+        cat > "$host_out/summary.json" <<EOF
+{"episodes": 100, "episodes_flat": 50, "episodes_subgoal": 50,
+ "libero_success_rate_flat": 0.92, "libero_success_rate_subgoal": 0.84, "n_success_flat": 46, "n_success_subgoal": 42,
+ "mean_subgoal_count": 6.2, "mean_subgoals_issued": 4.1, "plan_failures": 0,
+ "reasoner_latency_ms": 1390.5, "policy_latency_ms": 151.2,
+ "paired": {"complete_pairs": 50, "subgoal_wins": 2, "flat_wins": 6, "same_start_frame": 50},
+ "task_suite": "libero_spatial", "task_ids": [0,1,2,3,4,5,6,7,8,9], "episodes_per_task": 5, "seed": 7,
+ "max_episode_steps": 300, "n_action_steps": 8, "steps_per_subgoal_override": null, "mujoco_gl": "egl",
+ "policy": "/checkpoints/groot/finetune/groot-n1.7-libero-20k/checkpoint-20000",
+ "reasoner": {"model_dir": "/models/cosmos-reason2-2b"}, "harness": "h", "loop_seconds": 1234.5,
+ "vram": {"measured": ${FAKE_VRAM:-true}, "peak_allocated_gib": 5.951,
+          "reasoner": {"measured": true, "peak_allocated_gib": 4.06}, "policy": {"measured": true, "peak_allocated_gib": 5.951}}}
+EOF
+        [[ -n "${FAKE_STALE:-}" ]] && touch -d '2020-01-01' "$host_out/summary.json"
+        echo LOOP_OK ;;
+esac
+exit 0
+"""
+FAKE_TIMEOUT = '#!/usr/bin/env bash\nshift\nexec "$@"\n'
+FAKE_TRACK = '#!/usr/bin/env bash\nprintf \'%s\\n\' "$@" > "$FAKE_TRACK"\n'
+FAKE_MANIFEST = """models:
+  - name: cosmos-reason2-2b
+    repo: nvidia/Cosmos-Reason2-2B
+    gated: true
+    request_url: https://huggingface.co/nvidia/Cosmos-Reason2-2B?fake=manifest
+"""
+POLICY = "/checkpoints/groot/finetune/groot-n1.7-libero-20k/checkpoint-20000"
+
+
+def _exe(path, text):
+    path.write_text(text)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+@unittest.skipUnless((HERE.parent / "scripts" / "reasoner_loop.sh").is_file(),
+                     "needs the repo's scripts/ next to reasoner/ (host checkout)")
+class WrapperTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="reasoner_loop_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        scripts = self.tmp / "scripts"
+        scripts.mkdir()
+        for s in ("reasoner_loop.sh", "groot_serve.sh"):
+            shutil.copy(HERE.parent / "scripts" / s, scripts / s)
+        _exe(scripts / "track.sh", FAKE_TRACK)
+        (self.tmp / "models").mkdir()
+        (self.tmp / "models" / "manifest.yaml").write_text(FAKE_MANIFEST)
+        (self.tmp / "reasoner").mkdir()
+        for f in ("loop_libero.py", "subgoals.py"):
+            (self.tmp / "reasoner" / f).write_text("# copy\n")
+        shim = self.tmp / "shim"
+        shim.mkdir()
+        _exe(shim / "docker", FAKE_DOCKER)
+        _exe(shim / "timeout", FAKE_TIMEOUT)
+        self.ck = self.tmp / "checkpoints"
+        for d in ("models/libero-assets", "models/cosmos-reason2-2b", "groot/finetune/groot-n1.7-libero-20k/checkpoint-20000"):
+            (self.ck / d).mkdir(parents=True)
+        (self.ck / "models/cosmos-reason2-2b/config.json").write_text("{}")
+        (self.ck / "groot/finetune/groot-n1.7-libero-20k/checkpoint-20000/config.json").write_text("{}")
+        self.files = {k: self.tmp / f"{k}.txt" for k in ("plan", "run", "serve", "track")}
+        self.env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}", "NAS_CHECKPOINTS": str(self.ck),
+                    "FAKE_PLAN_ARGV": str(self.files["plan"]), "FAKE_RUN_ARGV": str(self.files["run"]),
+                    "FAKE_SERVE_ARGV": str(self.files["serve"]), "FAKE_TRACK": str(self.files["track"])}
+        for k in ("FAKE_PLAN_RC", "FAKE_RUN_RC", "FAKE_SERVE_RC", "FAKE_STALE", "FAKE_VRAM"):
+            self.env.pop(k, None)
+
+    def run_script(self, *args, **env):
+        return subprocess.run(["bash", str(self.tmp / "scripts" / "reasoner_loop.sh"), *args], cwd=self.tmp,
+                              env={**self.env, **env}, capture_output=True, text=True, timeout=120)
+
+    def argv(self, which):
+        p = self.files[which]
+        return p.read_text().splitlines() if p.exists() else None
+
+    @staticmethod
+    def flag(argv, name):
+        return argv[argv.index(name) + 1]
+
+    def test_default_runs_plan_serve_run_and_logs_both_rates(self):
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        plan, serve, run_ = self.argv("plan"), self.argv("serve"), self.argv("run")
+        self.assertIsNotNone(plan)
+        self.assertIsNotNone(serve)
+        self.assertIsNotNone(run_)
+        out = "/checkpoints/reasoner/loop/groot-n1.7-libero-20k/checkpoint-20000"
+        # plan: GPU, reasoner tree mounted, phase plan, device required
+        self.assertIn("--gpus", plan)
+        self.assertIn(f"{self.tmp}/reasoner:/opt/brainstack-reasoner:ro", plan)
+        self.assertIn("/opt/brainstack-reasoner/loop_libero.py", plan)
+        self.assertEqual(self.flag(plan, "--phase"), "plan")
+        self.assertEqual(self.flag(plan, "--output"), out)
+        self.assertEqual(self.flag(plan, "--episodes"), "5")
+        self.assertEqual(self.flag(plan, "--task-suite"), "libero_spatial")
+        self.assertEqual(self.flag(plan, "--reasoner-model"), "/models/cosmos-reason2-2b")
+        self.assertIn("--require-device", plan)
+        self.assertIn("MUJOCO_GL=egl", plan)
+        self.assertIn("HF_HUB_OFFLINE=1", plan)
+        self.assertNotIn("--network", plan)
+        self.assertIn(f"{self.ck}/models:/models:ro", plan)
+        # serve: the loop's own container name, the default policy, loopback publish
+        self.assertEqual(self.flag(serve, "--name"), "brainstack-groot-serve-loop")
+        self.assertEqual(self.flag(serve, "--policy"), POLICY)
+        self.assertEqual(self.flag(serve, "-p"), "127.0.0.1:8604:8604")
+        self.assertIn("-d", serve)
+        # run: host network to reach the published port, GPU for EGL, phase run
+        self.assertIn("host", run_)
+        self.assertIn("--network", run_)
+        self.assertIn("--gpus", run_)
+        self.assertEqual(self.flag(run_, "--phase"), "run")
+        self.assertEqual(self.flag(run_, "--port"), "8604")
+        self.assertEqual(self.flag(run_, "--host"), "127.0.0.1")
+        self.assertEqual(self.flag(run_, "--output"), out)
+        self.assertNotIn("--require-device", run_)
+        # tracked
+        t = self.argv("track")
+        self.assertEqual(self.flag(t, "--run-name"), "reasoner-libero-loop")
+        self.assertEqual(self.flag(t, "--phase"), "5")
+        for m in ("--metric=libero_success_rate_flat=0.9200", "--metric=libero_success_rate_subgoal=0.8400",
+                  "--metric=vram_peak_gib=5.951", "--metric=mean_subgoal_count=6.2", "--metric=reasoner_latency_ms=1390.5",
+                  "--metric=policy_latency_ms=151.2", "--metric=plan_failures=0", "--metric=paired_subgoal_wins=2",
+                  "--metric=vram_peak_gib_reasoner=4.06", "--metric=vram_peak_gib_policy=5.951",
+                  f"--param=policy={POLICY}", "--param=env=libero/libero_spatial", "--param=switching=fixed-budget",
+                  "--param=finetuned=true"):
+            self.assertIn(m, t, t)
+        self.assertIn("REASONER_LOOP_OK", r.stdout)
+        self.assertIn("flat 0.9200 vs subgoal 0.8400", r.stdout)
+        self.assertTrue((self.tmp / "logs").is_dir())
+
+    def test_passthrough_and_osmesa_and_override(self):
+        r = self.run_script("--episodes", "2", "--tasks", "0,3", "--steps-per-subgoal", "40", "--seed", "11",
+                            "--mujoco-gl", "osmesa", "--port", "8605", "--max-new-tokens", "256",
+                            "--policy", "/checkpoints/groot/finetune/groot-n1.7-libero-20k/checkpoint-20000",
+                            "--output", "/checkpoints/reasoner/loop/custom")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        plan, run_, serve = self.argv("plan"), self.argv("run"), self.argv("serve")
+        for argv in (plan, run_):
+            self.assertEqual(self.flag(argv, "--episodes"), "2")
+            self.assertEqual(self.flag(argv, "--tasks"), "0,3")
+            self.assertEqual(self.flag(argv, "--steps-per-subgoal"), "40")
+            self.assertEqual(self.flag(argv, "--seed"), "11")
+            self.assertEqual(self.flag(argv, "--max-new-tokens"), "256")
+            self.assertEqual(self.flag(argv, "--output"), "/checkpoints/reasoner/loop/custom")
+            self.assertIn("MUJOCO_GL=osmesa", argv)
+            self.assertIn("PYOPENGL_PLATFORM=osmesa", argv)
+        self.assertEqual(self.flag(run_, "--port"), "8605")
+        self.assertEqual(self.flag(serve, "-p"), "127.0.0.1:8605:8604")
+
+    def test_dry_run_runs_nothing_and_exits_0_even_when_blocked(self):
+        shutil.rmtree(self.ck / "models/cosmos-reason2-2b")
+        r = self.run_script("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIsNone(self.argv("plan"))
+        self.assertIsNone(self.argv("serve"))
+        self.assertIsNone(self.argv("run"))
+        self.assertIsNone(self.argv("track"))
+        self.assertIn("DRY_RUN_OK", r.stdout)
+        self.assertIn("MISSING  reasoner weights", r.stdout)
+        self.assertIn("preconditions not met", r.stdout)
+        self.assertIn("1. plan:", r.stdout)
+        self.assertIn("2. serve:", r.stdout)
+        self.assertIn("3. run:", r.stdout)
+        self.assertIn("/opt/brainstack-reasoner/loop_libero.py", r.stdout)
+        self.assertIn("robolab-job start reasoner-loop --gpu", r.stdout)
+
+    def test_dry_run_all_met(self):
+        r = self.run_script("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("all preconditions met", r.stdout)
+
+    def test_missing_reasoner_weights_is_blocked_with_request_url(self):
+        shutil.rmtree(self.ck / "models/cosmos-reason2-2b")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("BLOCKED", r.stderr)
+        self.assertIn("request_url: https://huggingface.co/nvidia/Cosmos-Reason2-2B?fake=manifest", r.stderr)
+        self.assertIsNone(self.argv("plan"))
+
+    def test_missing_policy_or_assets_is_a_precondition(self):
+        shutil.rmtree(self.ck / "models/libero-assets")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LIBERO assets", r.stdout)
+        r = self.run_script("--policy", "/checkpoints/groot/finetune/nope/checkpoint-1")
+        self.assertEqual(r.returncode, 2)
+
+    def test_existing_summary_refused_unless_overwrite(self):
+        out = self.ck / "reasoner/loop/groot-n1.7-libero-20k/checkpoint-20000"
+        out.mkdir(parents=True)
+        (out / "summary.json").write_text("{}")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIsNone(self.argv("plan"))
+        r = self.run_script("--overwrite")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--overwrite", self.argv("plan"))
+        self.assertIn("--overwrite", self.argv("run"))
+
+    def test_port_in_use_is_a_precondition(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        self.addCleanup(s.close)
+        port = s.getsockname()[1]
+        r = self.run_script("--port", str(port))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f"127.0.0.1:{port} free", r.stdout)
+        self.assertIsNone(self.argv("plan"))
+        # --phase plan does not need the port
+        r = self.run_script("--port", str(port), "--phase", "plan")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_phase_plan_only_and_phase_run_only(self):
+        r = self.run_script("--phase", "plan")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIsNotNone(self.argv("plan"))
+        self.assertIsNone(self.argv("serve"))
+        self.assertIsNone(self.argv("run"))
+        self.assertIsNone(self.argv("track"))
+        self.assertIn("PLAN_DONE", r.stdout)
+        for f in self.files.values():
+            f.unlink(missing_ok=True)
+        r = self.run_script("--phase", "run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIsNone(self.argv("plan"))
+        self.assertIsNotNone(self.argv("serve"))
+        self.assertIsNotNone(self.argv("run"))
+        self.assertIsNotNone(self.argv("track"))
+
+    def test_plan_failure_stops_before_the_server(self):
+        r = self.run_script(FAKE_PLAN_RC="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIsNone(self.argv("serve"))
+        self.assertIn("plan phase FAILED", r.stderr)
+        r = self.run_script(FAKE_PLAN_RC="2")
+        self.assertEqual(r.returncode, 2)
+
+    def test_server_failure_and_run_failure_are_not_logged(self):
+        r = self.run_script(FAKE_SERVE_RC="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIsNone(self.argv("run"))
+        self.assertIsNone(self.argv("track"))
+        r = self.run_script(FAKE_RUN_RC="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIsNone(self.argv("track"))
+
+    def test_stale_or_unmeasured_summary_is_refused(self):
+        r = self.run_script(FAKE_STALE="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("does not describe this run", r.stderr)
+        self.assertIsNone(self.argv("track"))
+        shutil.rmtree(self.ck / "reasoner")  # the stale summary the fake run left behind
+        r = self.run_script(FAKE_VRAM="false")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIsNone(self.argv("track"))
+
+    def test_bad_arguments(self):
+        self.assertEqual(self.run_script("--mujoco-gl", "glfw").returncode, 2)
+        self.assertEqual(self.run_script("--phase", "x").returncode, 2)
+        self.assertEqual(self.run_script("--suite", "nope").returncode, 2)
+        self.assertEqual(self.run_script("--episodes", "0").returncode, 2)
+        self.assertEqual(self.run_script("--port", "99999").returncode, 2)
+        self.assertEqual(self.run_script("--bogus").returncode, 2)
+        self.assertEqual(self.run_script("--help").returncode, 0)
+
+
+# --------------------------------------------------------------------------- #
+def _in_groot_image() -> bool:
+    try:
+        import gr00t  # noqa: F401
+        import zmq  # noqa: F401
+        import libero  # noqa: F401
+    except ImportError:
+        return False
+    return os.path.isdir(os.environ.get("LIBERO_ASSETS", "/models/libero-assets")) and \
+        os.path.isfile(os.path.join(ll.GROOT_DIR, "test_policy_client_offline.py"))
+
+
+@unittest.skipUnless(_in_groot_image(), "needs brainstack-groot with /models/libero-assets mounted")
+class LiberoStubServerIntegrationTest(unittest.TestCase):
+    """The real LiberoEnv (osmesa) stepped by run_episode through the real ZMQ protocol to a stub policy."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("MUJOCO_GL", "osmesa")
+        os.environ.setdefault("PYOPENGL_PLATFORM", "osmesa")
+        sys.path.insert(0, ll.GROOT_DIR)
+        import policy_client as pc
+        import test_policy_client_offline as proto
+
+        class RecordingStub(proto.StubPolicy):
+            def __init__(self):
+                super().__init__()
+                self.texts = []
+
+            def get_action(self, observation, options=None):
+                self.texts.append(observation["language"][ll.LANGUAGE_KEY][0][0])
+                return super().get_action(observation, options)
+
+        cls.pc = pc
+        cls.stub = RecordingStub()
+        cls.server = proto.StubServer(cls.stub)
+        cls.suite = ll.load_suite("libero_spatial")
+        cls.task = cls.suite.get_task(0)
+        cls.env = ll.make_env(cls.task)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.env.close()
+        cls.server.stop()
+
+    def test_flat_and_subgoal_episodes_share_the_seeded_start_and_switch_once(self):
+        with self.server.client(timeout_ms=20000) as client:
+            info = client.info()
+            kw = dict(instruction=self.task.language, seed=ll.episode_seed(7, 0, 0), max_steps=16, n_action_steps=8,
+                      action_keys=info["modality"]["action"], state_keys=info["modality"]["state"],
+                      video_keys=info["modality"]["video"], action_horizon=int(info["action_horizon"]))
+            self.stub.texts.clear()
+            flat = ll.run_episode(self.env, client, mode="flat", subgoals=None, **kw)
+            self.assertEqual(self.stub.texts, [self.task.language] * 2)
+            self.stub.texts.clear()
+            sub = ll.run_episode(self.env, client, mode="subgoal", subgoals=SUBGOALS[:2], **kw)
+            self.assertEqual(self.stub.texts, [SUBGOALS[0], SUBGOALS[1]])
+        for r in (flat, sub):
+            self.assertFalse(r["success"])  # a constant stub action does not solve LIBERO
+            self.assertEqual(r["steps"], 16)
+            self.assertEqual(r["chunk_requests"], 2)
+            self.assertFalse(r["terminated_early"])
+        self.assertEqual(flat["start_frame_sha256"], sub["start_frame_sha256"])
+        self.assertEqual([s["step"] for s in sub["switches"]], [0, 8])
+        self.assertEqual(sub["schedule"]["budget_steps"], 8)
+        self.assertEqual(self.stub.resets, 2)
+
+    def test_start_frame_hash_is_reproducible_and_seed_sensitive(self):
+        a, _ = self.env.reset(seed=1007)
+        b, _ = self.env.reset(seed=1007)
+        c, _ = self.env.reset(seed=1008)
+        self.assertEqual(ll.frame_sha256(a["video.image"]), ll.frame_sha256(b["video.image"]))
+        self.assertNotEqual(ll.frame_sha256(a["video.image"]), ll.frame_sha256(c["video.image"]))
+        self.assertEqual(a["video.image"].shape, (256, 256, 3))
+
+
+# --------------------------------------------------------------------------- #
+class _Result(unittest.TextTestResult):
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        print(f"  ok {test.id().rsplit('.', 1)[-1]}")
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        print(f"  skip {test.id().rsplit('.', 1)[-1]} ({reason})")
+
+
+def main() -> int:
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    runner = unittest.TextTestRunner(resultclass=_Result, verbosity=0, stream=open(os.devnull, "w"))
+    res = runner.run(suite)
+    for test, tb in res.failures + res.errors:
+        print(f"  FAIL {test.id().rsplit('.', 1)[-1]}\n{tb}")
+    failed = len(res.failures) + len(res.errors)
+    passed = res.testsRun - failed - len(res.skipped)
+    print(f"loop: {failed} failed, {passed} passed" + (f", {len(res.skipped)} skipped" if res.skipped else ""))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

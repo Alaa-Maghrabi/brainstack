@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+#
+# M5 loop (make reasoner.loop): reasoner subgoals -> the served GR00T on LIBERO,
+# against the flat-instruction control, tracked as run `reasoner-libero-loop`
+# (phase 5). Three containers in sequence, all brainstack-groot (it hosts LIBERO,
+# the ZMQ client deps and transformers 4.57.3 — reasoner/README.md says why):
+#
+#   1. plan   reasoner/loop_libero.py --phase plan  (GPU): seeded start frames ->
+#             Cosmos-Reason2-2B subgoals -> <output>/plans.json; the reasoner is
+#             freed when the container exits.
+#   2. serve  scripts/groot_serve.sh --detach (GPU): the policy server on 127.0.0.1:<port>.
+#   3. run    reasoner/loop_libero.py --phase run (GPU for EGL, --network host):
+#             flat + subgoal episodes per (task, seed) -> episodes/*.json + summary.json.
+#   then the server is stopped and the summary's metrics are logged.
+#
+#   scripts/reasoner_loop.sh [--policy PATH] [--episodes 5] [--tasks 0,3] [--suite libero_spatial]
+#                            [--seed 7] [--max-episode-steps N] [--steps-per-subgoal N]
+#                            [--n-action-steps 8] [--max-new-tokens 512] [--mujoco-gl egl|osmesa]
+#                            [--port 8604] [--output DIR] [--run-name NAME] [--phase plan|run|all]
+#                            [--overwrite] [--timeout SEC] [--dry-run]
+#
+# --policy defaults to the 20k fine-tune's checkpoint-20000 (libero_spatial 0.92).
+# --output defaults to /checkpoints/reasoner/loop/<run dir>/<checkpoint name>.
+# --dry-run prints the preflight status and the exact docker commands, runs nothing,
+#   and exits 0 even without the GPU or the images.
+#
+# GPU: llama-server holds ~26 GB of the 5090, so run the whole loop as ONE GPU job:
+#   robolab-job start reasoner-loop --gpu --dir <repo> -- make reasoner.loop
+# One GPU job at a time on this board. The reasoner tree is bind-mounted into the
+# container, so an edit to reasoner/loop_libero.py is live without an image build.
+#
+# Exit 0 summary written + logged · 1 a phase failed · 2 preconditions (weights,
+# assets, policy, port, image).
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+IMAGE="${GROOT_IMAGE:-brainstack-groot:latest}"
+NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
+REASONER_MODEL="${REASONER_MODEL:-/models/cosmos-reason2-2b}"
+POLICY="${REASONER_LOOP_POLICY:-/checkpoints/groot/finetune/groot-n1.7-libero-20k/checkpoint-20000}"
+PORT="${REASONER_LOOP_PORT:-8604}"
+EPISODES="${REASONER_LOOP_EPISODES:-5}"
+SUITE="${REASONER_LOOP_SUITE:-libero_spatial}"
+SEED="${REASONER_LOOP_SEED:-7}"
+MUJOCO_GL="${REASONER_LOOP_MUJOCO_GL:-egl}"
+OUTPUT="${REASONER_LOOP_OUTPUT:-}"
+RUN_NAME="${REASONER_LOOP_RUN_NAME:-reasoner-libero-loop}"
+PHASE="all"
+TIMEOUT="${REASONER_LOOP_TIMEOUT:-10800}"
+READY_TIMEOUT="${GROOT_SERVE_READY_TIMEOUT:-900}"
+NAME="brainstack-groot-serve-loop"
+DRY_RUN=0
+OVERWRITE=0
+extra=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --policy)     POLICY="${2:-}"; shift 2 ;;
+        --port)       PORT="${2:-}"; shift 2 ;;
+        --episodes)   EPISODES="${2:-}"; shift 2 ;;
+        --suite|--task-suite) SUITE="${2:-}"; shift 2 ;;
+        --seed)       SEED="${2:-}"; shift 2 ;;
+        --mujoco-gl)  MUJOCO_GL="${2:-}"; shift 2 ;;
+        --output)     OUTPUT="${2:-}"; shift 2 ;;
+        --run-name)   RUN_NAME="${2:-}"; shift 2 ;;
+        --phase)      PHASE="${2:-}"; shift 2 ;;
+        --timeout)    TIMEOUT="${2:-}"; shift 2 ;;
+        --overwrite)  OVERWRITE=1; shift ;;
+        --dry-run)    DRY_RUN=1; shift ;;
+        --tasks|--max-episode-steps|--steps-per-subgoal|--n-action-steps|--max-new-tokens|--modes|--timeout-ms)
+                      extra+=("$1" "${2:-}"); shift 2 ;;
+        -h|--help)    sed -n '2,36p' "$0"; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+[[ "$PORT" =~ ^[1-9][0-9]*$ && "$PORT" -le 65535 ]] || { echo "--port must be a TCP port (got '$PORT')" >&2; exit 2; }
+for v in EPISODES TIMEOUT; do
+    [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || { echo "$v must be a positive integer (got '${!v}')" >&2; exit 2; }
+done
+[[ "$SEED" =~ ^[0-9]+$ ]] || { echo "--seed must be a non-negative integer (got '$SEED')" >&2; exit 2; }
+case "$MUJOCO_GL" in egl|osmesa) ;; *) echo "--mujoco-gl must be egl or osmesa" >&2; exit 2 ;; esac
+case "$PHASE" in plan|run|all) ;; *) echo "--phase must be plan, run or all" >&2; exit 2 ;; esac
+case "$SUITE" in libero_spatial|libero_object|libero_goal|libero_10|libero_90) ;;
+    *) echo "--suite must be a LIBERO suite (got '$SUITE')" >&2; exit 2 ;; esac
+if [[ -z "$OUTPUT" ]]; then
+    # Keyed like the eval and the serve check: <root>/<run dir>/<checkpoint name>.
+    p="${POLICY%/}"
+    ck="$(basename "$p")"
+    run="$(basename "$(dirname "$p")")"
+    case "$run" in
+        .|"") OUTPUT="/checkpoints/reasoner/loop/${ck:-policy}" ;;
+        *)    OUTPUT="/checkpoints/reasoner/loop/$run/$ck" ;;
+    esac
+fi
+host_output="${OUTPUT/#\/checkpoints/$NAS_CHECKPOINTS}"
+host_policy="${POLICY/#\/models/$NAS_CHECKPOINTS/models}"
+host_policy="${host_policy/#\/checkpoints/$NAS_CHECKPOINTS}"
+host_reasoner="${REASONER_MODEL/#\/models/$NAS_CHECKPOINTS/models}"
+
+request_url="$(python3 - "$repo_root/models/manifest.yaml" cosmos-reason2-2b <<'PY'
+import re, sys
+path, name = sys.argv[1], sys.argv[2]
+block = False
+for line in open(path):
+    if re.match(r"^\s*-\s*name:\s*", line):
+        block = line.split(":", 1)[1].strip() == name
+    elif block:
+        m = re.match(r"^\s*request_url:\s*(\S+)", line)
+        if m:
+            print(m.group(1)); break
+PY
+)"
+request_url="${request_url:-https://huggingface.co/nvidia/Cosmos-Reason2-2B}"
+
+# ----------------------------------------------------------------- preflight
+# Every check is reported in --dry-run and enforced otherwise.
+problems=()
+check() {  # check <ok 0/1> <label> <hint>
+    if [[ "$1" -eq 0 ]]; then printf '  ok       %s\n' "$2"; else printf '  MISSING  %s — %s\n' "$2" "$3"; problems+=("$2"); fi
+}
+echo "preflight:"
+docker image inspect "$IMAGE" >/dev/null 2>&1; check $? "image $IMAGE" "make groot.build"
+[[ -d "$NAS_CHECKPOINTS" && -d "$NAS_CHECKPOINTS/models" ]]; check $? "NFS $NAS_CHECKPOINTS{,/models}" "make nas.dirs"
+[[ -f "$host_reasoner/config.json" ]]; check $? "reasoner weights $REASONER_MODEL (cosmos-reason2-2b, GATED)" \
+    "accept $request_url, HF_TOKEN in .env, HF_HUB_DISABLE_XET=1 make models.pull NAME=cosmos-reason2-2b"
+[[ -d "$NAS_CHECKPOINTS/models/libero-assets" ]]; check $? "LIBERO assets /models/libero-assets" "make models.pull NAME=libero-assets"
+[[ -f "$host_policy/config.json" ]]; check $? "policy $POLICY (config.json)" "a checkpoint-N dir written by make groot.train"
+[[ -f "$repo_root/reasoner/loop_libero.py" && -f "$repo_root/reasoner/subgoals.py" ]]; check $? "reasoner/loop_libero.py + subgoals.py" "git checkout"
+if [[ "$OVERWRITE" -eq 0 && -f "$host_output/summary.json" ]]; then
+    check 1 "output $OUTPUT has no summary.json yet" "pass --overwrite or --output <dir>"
+else
+    check 0 "output $OUTPUT (host $host_output)"
+fi
+if [[ "$PHASE" != plan ]]; then
+    python3 - "$PORT" <<'PY' 2>/dev/null
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    s.bind(("127.0.0.1", int(sys.argv[1])))
+finally:
+    s.close()
+PY
+    check $? "host port 127.0.0.1:$PORT free" "another server is up; pass --port"
+fi
+gpu_ok=1
+if [[ "$DRY_RUN" -eq 1 ]]; then
+    docker run --rm --gpus all "$IMAGE" true >/dev/null 2>&1 && gpu_ok=0
+    check $gpu_ok "GPU attachable (--gpus all)" "run as a GPU job: robolab-job start reasoner-loop --gpu --dir $repo_root -- make reasoner.loop"
+fi
+
+common=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
+        -v "$NAS_CHECKPOINTS:/checkpoints"
+        -v "$NAS_CHECKPOINTS/models:/models:ro"
+        -v "$repo_root/reasoner:/opt/brainstack-reasoner:ro"
+        -e HF_HOME=/checkpoints/hf
+        -e HF_HUB_DISABLE_TELEMETRY=1
+        -e HF_HUB_OFFLINE=1
+        -e WANDB_MODE=disabled
+        -e REASONER_MODEL="$REASONER_MODEL"
+        -e MUJOCO_GL="$MUJOCO_GL")
+[[ "$MUJOCO_GL" == osmesa ]] && common+=(-e PYOPENGL_PLATFORM=osmesa)
+loop_args=(--output "$OUTPUT" --task-suite "$SUITE" --episodes "$EPISODES" --seed "$SEED"
+           --reasoner-model "$REASONER_MODEL" "${extra[@]}")
+[[ "$OVERWRITE" -eq 1 ]] && loop_args+=(--overwrite)
+plan_cmd=(docker "${common[@]}" "$IMAGE" python /opt/brainstack-reasoner/loop_libero.py
+          --phase plan --require-device cuda "${loop_args[@]}")
+serve_cmd=(bash scripts/groot_serve.sh --policy "$POLICY" --port "$PORT" --name "$NAME" --detach)
+run_cmd=(docker "${common[@]}" --network host "$IMAGE" python /opt/brainstack-reasoner/loop_libero.py
+         --phase run --host 127.0.0.1 --port "$PORT" --ready-timeout "$READY_TIMEOUT" "${loop_args[@]}")
+
+echo
+echo "run:      $RUN_NAME (phase 5) -> $OUTPUT"
+echo "policy:   $POLICY  (server $NAME on 127.0.0.1:$PORT)"
+echo "env:      $SUITE · $EPISODES episodes PER TASK · modes flat + subgoal · seed $SEED · MUJOCO_GL=$MUJOCO_GL ${extra[*]:-}"
+echo "phase:    $PHASE"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo
+    echo "dry run — nothing executed. The commands, in order:"
+    [[ "$PHASE" != run ]]  && { echo; printf '  1. plan:  '; printf '%q ' "${plan_cmd[@]}"; echo; }
+    [[ "$PHASE" != plan ]] && { echo; printf '  2. serve: '; printf '%q ' "${serve_cmd[@]}"; echo
+                                echo; printf '  3. run:   '; printf '%q ' "${run_cmd[@]}"; echo
+                                echo; echo "  4. docker rm -f $NAME; scripts/track.sh log --run-name $RUN_NAME --phase 5 ..."; }
+    echo
+    if [[ ${#problems[@]} -gt 0 ]]; then
+        echo "preconditions not met (${#problems[@]}): ${problems[*]}"
+    else
+        echo "all preconditions met"
+    fi
+    echo "GPU job: robolab-job start reasoner-loop --gpu --dir $repo_root -- make reasoner.loop ARGS=\"--policy $POLICY\""
+    echo "DRY_RUN_OK"
+    exit 0
+fi
+if [[ ${#problems[@]} -gt 0 ]]; then
+    echo "reasoner loop: BLOCKED — preconditions not met: ${problems[*]}" >&2
+    [[ ! -f "$host_reasoner/config.json" ]] && echo "  request_url: $request_url" >&2
+    exit 2
+fi
+# A 2B VLM planning 50 frames and a MuJoCo sim behind a 3B policy on CPU is not
+# slow, it is useless: hard failure, as the eval and the server.
+if ! docker run --rm --gpus all "$IMAGE" true >/dev/null 2>&1; then
+    echo "FAIL: a container on this host cannot get the GPU (--gpus all)." >&2
+    echo "      Run 'make verify' to see the host GPU state, or run this as a GPU job." >&2
+    exit 2
+fi
+echo "GPU: attaching (--gpus all)"
+
+mkdir -p logs
+slug="$(basename "$(dirname "$OUTPUT")")_$(basename "$OUTPUT")"
+log="logs/reasoner_loop_${slug}.log"
+server_log="logs/reasoner_loop_${slug}_server.log"
+echo "log:      $log  (server: $server_log)"
+started="$(date +%s)"
+
+# --------------------------------------------------------------------- plan
+if [[ "$PHASE" != run ]]; then
+    echo
+    echo "== 1/3 plan: start frames -> Cosmos-Reason2-2B subgoals -> $OUTPUT/plans.json"
+    timeout "$TIMEOUT" "${plan_cmd[@]}" 2>&1 | tee "$log"
+    rc=${PIPESTATUS[0]}
+    if [[ $rc -ne 0 ]]; then
+        [[ $rc -eq 124 ]] && echo "reasoner loop: plan phase timed out" >&2
+        echo "reasoner loop: plan phase FAILED (exit $rc) — see $log" >&2
+        exit $(( rc == 2 ? 2 : 1 ))
+    fi
+    [[ "$PHASE" == plan ]] && { echo; echo "PLAN_DONE: $OUTPUT/plans.json (run --phase run to drive the policy)"; exit 0; }
+fi
+
+# -------------------------------------------------------------------- serve
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+cleanup() {
+    docker logs "$NAME" > "$server_log" 2>&1 || true
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+echo
+echo "== 2/3 serve: scripts/groot_serve.sh --detach (container $NAME, 127.0.0.1:$PORT)"
+GROOT_IMAGE="$IMAGE" NAS_CHECKPOINTS="$NAS_CHECKPOINTS" "${serve_cmd[@]}" 2>&1 | tee -a "$log"
+rc=${PIPESTATUS[0]}
+if [[ $rc -ne 0 ]]; then
+    echo "reasoner loop: the policy server did not start (exit $rc) — see above." >&2
+    exit $(( rc == 2 ? 2 : 1 ))
+fi
+
+# ---------------------------------------------------------------------- run
+echo
+echo "== 3/3 run: flat + subgoal episodes against 127.0.0.1:$PORT -> $OUTPUT/summary.json"
+timeout "$TIMEOUT" "${run_cmd[@]}" 2>&1 | tee -a "$log"
+rc=${PIPESTATUS[0]}
+if [[ $rc -ne 0 || ! -f "$host_output/summary.json" ]]; then
+    echo
+    if [[ $rc -eq 124 ]]; then
+        echo "reasoner loop: FAILED — run phase timed out after ${TIMEOUT}s" >&2
+    elif [[ $rc -eq 2 ]]; then
+        echo "reasoner loop: BLOCKED/precondition (exit 2) — see above. Logs: $log, $server_log" >&2
+    else
+        echo "reasoner loop: FAILED — exit $rc, no $host_output/summary.json. Logs: $log, $server_log" >&2
+    fi
+    exit $(( rc == 2 ? 2 : 1 ))
+fi
+
+# ----------------------------------------------------------------- tracking
+metrics="$(python3 - "$host_output/summary.json" "$started" <<'PY'
+import json, os, sys
+path, started = sys.argv[1], int(sys.argv[2])
+if os.path.getmtime(path) < started:
+    print(f"MISMATCH {path} was not written by this run", file=sys.stderr); sys.exit(3)
+s = json.load(open(path))
+vram = s.get("vram") or {}
+if s.get("libero_success_rate_flat") is None or s.get("libero_success_rate_subgoal") is None:
+    print("MISMATCH summary lacks one of the two success rates — both modes must have run", file=sys.stderr); sys.exit(3)
+if not vram.get("measured"):
+    print("MISMATCH vram was not measured — refusing to log a loop without it", file=sys.stderr); sys.exit(3)
+def opt(name, val, fmt="{}"):
+    return [f"--metric={name}=" + fmt.format(val)] if val is not None else []
+out = [f"--metric=libero_success_rate_flat={s['libero_success_rate_flat']:.4f}",
+       f"--metric=libero_success_rate_subgoal={s['libero_success_rate_subgoal']:.4f}",
+       f"--metric=vram_peak_gib={vram['peak_allocated_gib']}",
+       f"--metric=episodes={s['episodes']}",
+       f"--metric=episodes_per_mode={s['episodes_flat']}",
+       f"--metric=plan_failures={s['plan_failures']}",
+       f"--metric=paired_subgoal_wins={s['paired']['subgoal_wins']}",
+       f"--metric=paired_flat_wins={s['paired']['flat_wins']}",
+       f"--metric=loop_seconds={s['loop_seconds']}",
+       f"--metric=max_episode_steps={s['max_episode_steps']}"]
+out += opt("mean_subgoal_count", s.get("mean_subgoal_count"))
+out += opt("mean_subgoals_issued", s.get("mean_subgoals_issued"))
+out += opt("reasoner_latency_ms", s.get("reasoner_latency_ms"))
+out += opt("policy_latency_ms", s.get("policy_latency_ms"))
+out += opt("vram_peak_gib_reasoner", (vram.get("reasoner") or {}).get("peak_allocated_gib"))
+out += opt("vram_peak_gib_policy", (vram.get("policy") or {}).get("peak_allocated_gib"))
+out += [f"--param=policy={s['policy']}",
+        f"--param=reasoner={(s.get('reasoner') or {}).get('model_dir')}",
+        f"--param=env=libero/{s['task_suite']}",
+        f"--param=tasks={len(s['task_ids'])}",
+        f"--param=episodes_per_task={s['episodes_per_task']}",
+        f"--param=n_action_steps={s['n_action_steps']}",
+        f"--param=switching=fixed-budget{'' if s.get('steps_per_subgoal_override') is None else '=' + str(s['steps_per_subgoal_override'])}",
+        f"--param=seed={s['seed']}",
+        f"--param=mujoco_gl={s['mujoco_gl']}",
+        f"--param=harness={s['harness']}",
+        "--param=finetuned=true"]
+print(f"FLAT={s['libero_success_rate_flat']:.4f}")
+print(f"SUBGOAL={s['libero_success_rate_subgoal']:.4f}")
+print(f"VRAM={vram['peak_allocated_gib']}")
+print("\n".join(out))
+PY
+)"
+if [[ $? -ne 0 ]]; then
+    echo "reasoner loop: FAILED — $host_output/summary.json does not describe this run" >&2
+    exit 1
+fi
+flat="$(sed -n 's/^FLAT=//p' <<<"$metrics")"
+subgoal="$(sed -n 's/^SUBGOAL=//p' <<<"$metrics")"
+vram="$(sed -n 's/^VRAM=//p' <<<"$metrics")"
+mapfile -t metric_args < <(grep -E '^--(metric|param)=' <<<"$metrics")
+
+echo
+echo "loop: libero_success_rate_flat=$flat libero_success_rate_subgoal=$subgoal vram_peak_gib=$vram"
+echo "summary.json: $host_output/summary.json  episodes: $host_output/episodes/"
+scripts/track.sh log --run-name "$RUN_NAME" --phase 5 --status pass "${metric_args[@]}" \
+    || echo "warn: tracking log failed — the loop result above still stands." >&2
+
+echo
+echo "REASONER_LOOP_OK: flat $flat vs subgoal $subgoal on $SUITE ($EPISODES episodes per task)"
+exit 0
