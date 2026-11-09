@@ -77,6 +77,10 @@ def run_check(client: pc.PolicyClient, observation: dict, gt_actions: np.ndarray
         if "server_latency_ms" in meta:
             server_ms.append(float(meta["server_latency_ms"]))
         chunk = validate_action(action, modality, horizon)
+    # Re-ask after inference: the first info() predates every get_action, so its
+    # vram peak is the load-time peak only; this one also proves the server is
+    # still up and counts what it served.
+    info_after = client.info()
     result = {
         "chunk_shape": list(chunk.shape),
         "action_horizon": horizon,
@@ -91,6 +95,8 @@ def run_check(client: pc.PolicyClient, observation: dict, gt_actions: np.ndarray
         "server_latency_ms": round(statistics.median(server_ms), 2) if server_ms else None,
         "gripper_last_step": float(chunk[0, -1, -1]),
         "info": info,
+        "info_after": info_after,
+        "requests_served": info_after.get("requests_served"),
     }
     if gt_actions is not None and len(gt_actions):
         n = min(horizon, len(gt_actions))
@@ -169,7 +175,8 @@ def main(argv=None) -> int:
         "embodiment_value": info.get("embodiment_value"),
         "embodiment_tag": info.get("embodiment_tag"),
         "load_seconds": info.get("load_seconds"),
-        "vram": info.get("vram") or {"measured": False},
+        "vram": result["info_after"].get("vram") or info.get("vram") or {"measured": False},
+        "vram_load": info.get("vram") or {"measured": False},
         "gr00t_commit": info.get("gr00t_commit", gc.GR00T_COMMIT),
         "transport": info.get("transport"),
         "ready_wait_s": round(waited, 1),
@@ -187,7 +194,9 @@ def main(argv=None) -> int:
     print(f"latency: client median {result['latency_ms']} ms (min {result['latency_ms_min']}, "
           f"max {result['latency_ms_max']}) over {result['requests']} requests; server "
           f"{result['server_latency_ms']} ms; load {result['load_seconds']} s; "
-          f"peak VRAM {vram.get('peak_allocated_gib')} GiB allocated")
+          f"peak VRAM {vram.get('peak_allocated_gib')} GiB allocated after the requests "
+          f"(load-time {result['vram_load'].get('peak_allocated_gib')}); server counted "
+          f"{result['requests_served']} requests")
     if result.get("gt_action_mae") is not None:
         print(f"vs demonstrator: MAE {result['gt_action_mae']:.4f} over {result['gt_steps_compared']} steps "
               f"(gripper demo {result['gt_gripper_first']:.0f})")

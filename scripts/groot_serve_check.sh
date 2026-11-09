@@ -156,6 +156,8 @@ out = [f"--metric=latency_ms={r['latency_ms']}",
        f"--param=gr00t_commit={r.get('gr00t_commit')}",
        f"--param=observation=libero/episode{r['observation']['episode']}/frame{r['observation']['frame']}",
        "--param=finetuned=true"]
+if r.get("requests_served") is not None:
+    out.append(f"--metric=requests_served={r['requests_served']}")
 if r.get("gt_action_mae") is not None:
     out.append(f"--metric=gt_action_mae={r['gt_action_mae']:.4f}")
 print(f"SHAPE={'x'.join(map(str, shape))}")
