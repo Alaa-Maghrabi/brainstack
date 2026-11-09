@@ -275,6 +275,70 @@ class TrainTest(_Base):
         r = self.run_script("groot_train.sh", "--steps", "0")
         self.assertEqual(r.returncode, 2)
 
+    LONG = "/checkpoints/groot/finetune/long"
+
+    def _long_run_dir(self, *ckpts):
+        d = self.ck / "groot/finetune/long"
+        d.mkdir(parents=True, exist_ok=True)
+        for n in ckpts:
+            (d / f"checkpoint-{n}").mkdir()
+        return d
+
+    def test_resume_lifts_the_refusal_picks_the_latest_and_implies_save_optimizer(self):
+        self._long_run_dir(5000, 10000)
+        r = self.run_script("groot_train.sh", "--steps", "20000", "--save-steps", "5000",
+                            "--output", self.LONG, "--resume")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.argv()
+        self.assertIn("--resume", argv)
+        self.assertEqual(argv.count("--save-optimizer"), 1)
+        self.assertEqual(self.flag(argv, "--output"), self.LONG)
+        self.assertEqual(self.flag(argv, "--steps"), "20000")
+        self.assertIn(f"resume:   {self.LONG}/checkpoint-10000 (latest)", r.stdout)
+        t = self.track()
+        self.assertIn("--metric=train_steps=20000", t)
+        self.assertIn("--metric=resume_segments=1", t)
+        self.assertTrue(any(m.startswith("--metric=wall_clock_all_segments_s=") for m in t), t)
+
+    def test_resume_from_explicit_checkpoint(self):
+        self._long_run_dir(5000)
+        r = self.run_script("groot_train.sh", "--steps", "20000", "--output", self.LONG,
+                            "--save-optimizer", "--resume-from", f"{self.LONG}/checkpoint-5000")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.argv()
+        self.assertEqual(self.flag(argv, "--resume"), f"{self.LONG}/checkpoint-5000")
+        self.assertEqual(argv.count("--save-optimizer"), 1)
+
+    def test_resume_needs_a_checkpoint(self):
+        self._long_run_dir()
+        r = self.run_script("groot_train.sh", "--steps", "20000", "--output", self.LONG, "--resume")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("no checkpoint-N", r.stderr)
+        self.assertFalse(self.argv_file.exists())
+        r = self.run_script("groot_train.sh", "--output", self.LONG, "--resume-from", f"{self.LONG}/checkpoint-9")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("not a directory", r.stderr)
+
+    def test_segments_accumulate_across_a_crash_and_its_resume(self):
+        d = self._long_run_dir()  # empty run dir: the fresh start is allowed
+        r = self.run_script("groot_train.sh", "--steps", "20000", "--output", self.LONG, "--save-optimizer",
+                            FAKE_RC="1")
+        self.assertEqual(r.returncode, 1)
+        segs = (d / "train_segments.jsonl").read_text().splitlines()
+        self.assertEqual(len(segs), 1)
+        self.assertEqual(json.loads(segs[0])["rc"], 1)
+        (d / "checkpoint-5000").mkdir()
+        r = self.run_script("groot_train.sh", "--steps", "20000", "--output", self.LONG, "--resume")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        segs = [json.loads(s) for s in (d / "train_segments.jsonl").read_text().splitlines()]
+        self.assertEqual([s["rc"] for s in segs], [1, 0])
+        self.assertEqual(segs[1]["resume"], "latest")
+        t = self.track()
+        self.assertIn("--metric=resume_segments=2", t)
+        total = sum(s["wall_s"] for s in segs)
+        self.assertIn(f"--metric=wall_clock_all_segments_s={total}", t)
+        self.assertIn("--param=resumed_from=none", t)  # the fake summary carries no resumed_from
+
 
 class EvalTest(_Base):
     POLICY = "/checkpoints/groot/finetune/x/checkpoint-200"

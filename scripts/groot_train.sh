@@ -7,9 +7,16 @@
 #                          [--save-steps N] [--log-every N] [--num-workers N]
 #                          [--save-optimizer] [--check-data] [--timeout SEC]
 #                          [--run-name NAME] [--view DIR] [--rebuild-view]
+#                          [--resume | --resume-from DIR]
 #
 # Default is the 200-step wiring proof, like `make lerobot.train`. The real run
-# is the human's call: groot/README.md has the nohup command.
+# is the human's call: groot/README.md has the robolab-job command.
+#
+# Resume: a run started with --save-optimizer that died can be continued with the
+# SAME --steps/--output plus --resume (latest <output>/checkpoint-N) or
+# --resume-from DIR. The existing-output refusal is lifted only then; the log is
+# appended, and every segment's wall clock lands in <output>/train_segments.jsonl
+# so wall_clock_all_segments_s (tracked) covers the whole run.
 #
 # What runs in the container is groot/finetune_libero.py: upstream Isaac-GR00T's
 # single-node fine-tune (pinned commit) over a LeRobot-v3.0-aware episode loader
@@ -45,6 +52,7 @@ TIMEOUT="${GROOT_TRAIN_TIMEOUT:-86400}"
 RUN_NAME="${GROOT_TRAIN_RUN_NAME:-groot-n1.7-libero-finetune}"
 extra=()
 check_data=0
+resume=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -55,11 +63,13 @@ while [[ $# -gt 0 ]]; do
         --timeout)        TIMEOUT="${2:-}"; shift 2 ;;
         --run-name)       RUN_NAME="${2:-}"; shift 2 ;;
         --check-data)     check_data=1; shift ;;
+        --resume)         resume="latest"; shift ;;
+        --resume-from)    resume="${2:-}"; [[ -n "$resume" ]] || { echo "--resume-from needs a dir" >&2; exit 2; }; shift 2 ;;
         --lr|--save-steps|--log-every|--num-workers|--grad-accum|--seed|--shard-size|--save-total-limit|--optim)
                           extra+=("$1" "${2:-}"); shift 2 ;;
         --save-optimizer|--rebuild-view|--tune-llm|--tune-visual|--grad-checkpointing|--no-tune-diffusion)
                           extra+=("$1"); shift ;;
-        -h|--help)        sed -n '2,31p' "$0"; exit 0 ;;
+        -h|--help)        sed -n '2,35p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -107,9 +117,24 @@ host_base="${BASE_MODEL/#\/models/$NAS_CHECKPOINTS/models}"
 host_dataset="${DATASET/#\/models/$NAS_CHECKPOINTS/models}"
 [[ -f "$host_dataset/meta/info.json" ]] || { echo "dataset $DATASET has no meta/info.json ($host_dataset) — run 'make models.pull NAME=libero'." >&2; exit 2; }
 host_output="${OUTPUT/#\/checkpoints/$NAS_CHECKPOINTS}"
-if [[ $check_data -eq 0 && -e "$host_output" && -n "$(ls -A "$host_output" 2>/dev/null)" ]]; then
+if [[ -n "$resume" ]]; then
+    # Resuming: the run dir MUST exist and hold a checkpoint; the container checks
+    # it carries optimizer state (save_only_model checkpoints cannot resume).
+    if [[ "$resume" == "latest" ]]; then
+        latest="$(ls -d "$host_output"/checkpoint-[0-9]* 2>/dev/null | sort -t- -k2,2n | tail -1)"
+        [[ -n "$latest" ]] || { echo "--resume: no checkpoint-N under $OUTPUT ($host_output) to resume from." >&2; exit 2; }
+        extra+=(--resume)
+        resume_label="$OUTPUT/$(basename "$latest") (latest)"
+    else
+        host_resume="${resume/#\/checkpoints/$NAS_CHECKPOINTS}"
+        [[ -d "$host_resume" ]] || { echo "--resume-from: $resume is not a directory ($host_resume)." >&2; exit 2; }
+        extra+=(--resume "$resume")
+        resume_label="$resume"
+    fi
+    [[ " ${extra[*]} " == *" --save-optimizer "* ]] || extra+=(--save-optimizer)
+elif [[ $check_data -eq 0 && -e "$host_output" && -n "$(ls -A "$host_output" 2>/dev/null)" ]]; then
     echo "output $OUTPUT already exists and is not empty ($host_output) — a rerun would overwrite it." >&2
-    echo "Pass --output <new dir>, or move the old run aside." >&2
+    echo "Pass --output <new dir>, move the old run aside, or --resume to continue an interrupted run." >&2
     exit 2
 fi
 mkdir -p "$(dirname "$host_output")" "$NAS_CHECKPOINTS/groot/datasets"
@@ -128,7 +153,10 @@ echo "base:     $BASE_MODEL  (backbone $BACKBONE, hub offline)"
 echo "dataset:  lerobot/libero @ $DATASET (v3.0, read-only) via view $VIEW"
 echo "train:    $STEPS steps, batch $BATCH, embodiment libero_sim ${extra[*]:-}"
 echo "output:   $OUTPUT  (host: $host_output)"
+[[ -n "$resume" ]] && echo "resume:   $resume_label"
 echo "log:      $log"
+tee_flags=()
+[[ -n "$resume" ]] && tee_flags=(-a)
 
 args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
       -v "$NAS_CHECKPOINTS:/checkpoints"
@@ -149,12 +177,18 @@ train_args=(--steps "$STEPS" --batch-size "$BATCH" --output "$OUTPUT"
 
 started="$(date +%s)"
 timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" \
-    python /opt/brainstack/finetune_libero.py "${train_args[@]}" 2>&1 | tee "$log"
+    python /opt/brainstack/finetune_libero.py "${train_args[@]}" 2>&1 | tee "${tee_flags[@]}" "$log"
 rc=${PIPESTATUS[0]}
 wall=$(( $(date +%s) - started ))
 
 if [[ $check_data -eq 1 ]]; then
     exit "$rc"
+fi
+# One line per invocation (fresh start or resume), so the whole run's wall clock
+# survives a crash: the summary only knows the segment that wrote it.
+if [[ -d "$host_output" ]]; then
+    printf '{"started": %d, "wall_s": %d, "rc": %d, "resume": "%s", "steps": %d}\n' \
+        "$started" "$wall" "$rc" "${resume:-}" "$STEPS" >> "$host_output/train_segments.jsonl"
 fi
 summary="$host_output/train_summary.json"
 if [[ $rc -ne 0 || ! -f "$summary" ]]; then
@@ -173,6 +207,11 @@ fi
 metrics="$(python3 - "$summary" "$started" "$NAS_CHECKPOINTS" <<'PY'
 import json, os, sys
 path, started, nas = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+segments = os.path.join(os.path.dirname(path), "train_segments.jsonl")
+wall_all = 0
+if os.path.isfile(segments):
+    with open(segments) as fh:
+        wall_all = sum(json.loads(l)["wall_s"] for l in fh if l.strip())
 if os.path.getmtime(path) < started:
     print(f"MISMATCH {path} was not written by this run", file=sys.stderr); sys.exit(3)
 s = json.load(open(path))
@@ -189,6 +228,8 @@ out = [f"--metric=train_steps={s['train_steps']}",
        f"--metric=train_loss={s['train_loss']}",
        f"--metric=train_loss_first={s['train_loss_first']}",
        f"--metric=wall_clock_s={s['wall_clock_s']}",
+       f"--metric=wall_clock_all_segments_s={wall_all}",
+       f"--metric=resume_segments={len(open(segments).read().splitlines()) if os.path.isfile(segments) else 1}",
        f"--metric=vram_peak_gib={vram['peak_allocated_gib']}",
        f"--metric=vram_reserved_gib={vram['peak_reserved_gib']}",
        f"--param=policy={s['base_model']}",
@@ -200,6 +241,8 @@ out = [f"--metric=train_steps={s['train_steps']}",
        f"--param=learning_rate={s['learning_rate']}",
        f"--param=optim={s.get('optim', 'adamw_torch')}",
        f"--param=checkpoint={ckpt}",
+       f"--param=resumed_from={s.get('resumed_from') or 'none'}",
+       f"--param=save_steps={s.get('save_steps', s['train_steps'])}",
        f"--param=gr00t_commit={s['gr00t_commit']}",
        f"--param=gripper_action_remap=(1-raw)/2",
        "--param=finetuned=true"]
@@ -219,7 +262,7 @@ vram="$(sed -n 's/^VRAM=//p' <<<"$metrics")"
 mapfile -t metric_args < <(grep -E '^--(metric|param)=' <<<"$metrics")
 
 echo
-echo "train result: train_steps=$STEPS train_loss $loss vram_peak_gib=$vram wall=${wall}s"
+echo "train result: train_steps=$STEPS train_loss $loss vram_peak_gib=$vram wall=${wall}s (this segment)"
 echo "checkpoint:   $ckpt"
 echo "eval it:      make groot.eval ARGS=\"--policy $ckpt --episodes 5\""
 scripts/track.sh log --run-name "$RUN_NAME" --phase 4 --status pass "${metric_args[@]}" \

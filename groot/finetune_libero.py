@@ -16,6 +16,7 @@ the pinned commit) with three changes, each explained where it happens:
 Usage (inside brainstack-groot, NFS mounted):
     python finetune_libero.py [--steps 200] [--batch-size 8] [--output DIR]
                               [--dataset /models/libero] [--view DIR] [--check-data]
+                              [--save-steps N --save-optimizer] [--resume [CHECKPOINT]]
 """
 
 from __future__ import annotations
@@ -56,6 +57,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--save-total-limit", type=int, default=5)
     ap.add_argument("--save-optimizer", action="store_true",
                     help="keep optimizer/scheduler state (resumable, ~2x disk). Default saves the model only.")
+    ap.add_argument("--resume", nargs="?", const="latest", default=None, metavar="CHECKPOINT",
+                    help="continue an interrupted run from <output>/checkpoint-N (the latest, or the given "
+                         "dir). Needs a checkpoint written with --save-optimizer; implies --save-optimizer.")
     ap.add_argument("--log-every", type=int, default=None, help="loss log period; default every ~5%% of the run, max 10")
     ap.add_argument("--optim", default="adafactor",
                     help="HF Trainer optimizer. Default adafactor: upstream's adamw_torch keeps two fp32 "
@@ -117,6 +121,38 @@ def check_data(view: str, episode: int = 0) -> int:
     return 0
 
 
+def checkpoint_step(path: str) -> int | None:
+    name = os.path.basename(os.path.normpath(path))
+    return int(name.split("-", 1)[1]) if name.startswith("checkpoint-") and name[11:].isdigit() else None
+
+
+def resolve_resume(output: str, which: str) -> str | None:
+    """The checkpoint dir to resume from, or None (message printed) if there is no usable one.
+
+    `which` is "latest" (highest checkpoint-N under <output>) or an explicit dir. Resuming
+    needs the optimizer/scheduler/RNG state, i.e. a checkpoint written with --save-optimizer:
+    HF Trainer would otherwise restore global_step and silently re-init the optimizer.
+    """
+    if which == "latest":
+        cands = [os.path.join(output, d) for d in os.listdir(output)] if os.path.isdir(output) else []
+        cands = [c for c in cands if os.path.isdir(c) and checkpoint_step(c) is not None]
+        if not cands:
+            print(f"resume: no checkpoint-N under {output} — nothing to resume from", file=sys.stderr)
+            return None
+        path = max(cands, key=checkpoint_step)
+    else:
+        path = which
+        if not os.path.isdir(path):
+            print(f"resume: {path} is not a directory", file=sys.stderr)
+            return None
+    missing = [f for f in ("trainer_state.json", "scheduler.pt") if not os.path.exists(os.path.join(path, f))]
+    if missing or not any(f.startswith("optimizer") for f in os.listdir(path)):
+        print(f"resume: {path} lacks optimizer/scheduler state ({missing or 'optimizer.*'}) — it was saved "
+              "with save_only_model; resuming would re-init the optimizer, refusing", file=sys.stderr)
+        return None
+    return path
+
+
 def main() -> int:
     args = parse_args()
     t_start = time.time()
@@ -142,9 +178,17 @@ def main() -> int:
     if args.require_device == "cuda" and not torch.cuda.is_available():
         print("FAIL: --require-device cuda but no CUDA device is visible", file=sys.stderr)
         return 1
-    if os.path.exists(args.output) and os.listdir(args.output):
+    resume_from = None
+    if args.resume:
+        resume_from = resolve_resume(args.output, args.resume)
+        if resume_from is None:
+            return gc.EXIT_PRECONDITION
+        if not args.save_optimizer:
+            print("resume: --save-optimizer implied (upstream refuses save_only_model + resume)")
+            args.save_optimizer = True
+    elif os.path.exists(args.output) and os.listdir(args.output):
         print(f"output {args.output} exists and is not empty — pass a new --output "
-              "(a rerun into an existing run dir would overwrite it)", file=sys.stderr)
+              "(a rerun into an existing run dir would overwrite it), or --resume to continue it", file=sys.stderr)
         return gc.EXIT_PRECONDITION
 
     # The three deviations from launch_finetune.py, in order.
@@ -164,6 +208,13 @@ def main() -> int:
         def on_log(self, _args, state, _control, logs=None, **_kw):
             if logs and "loss" in logs:
                 losses.append((int(state.global_step), float(logs["loss"])))
+
+        def on_train_end(self, _args, state, _control, **_kw):
+            # On a resume the Trainer restores log_history from trainer_state.json, so
+            # this is the whole run's curve, not just this segment's; prefer it.
+            full = [(int(e["step"]), float(e["loss"])) for e in state.log_history if "loss" in e]
+            if len(full) > len(losses):
+                losses[:] = full
 
     class RecordingTrainer(experiment.Gr00tTrainer):
         def __init__(self, *a, **kw):
@@ -220,7 +271,8 @@ def main() -> int:
     t.warmup_ratio = args.warmup_ratio
     t.logging_steps = log_every
     t.save_only_model = not args.save_optimizer
-    t.resume_from_checkpoint = False
+    # HF Trainer: a path resumes from it; upstream sets ignore_data_skip so no replay of seen batches.
+    t.resume_from_checkpoint = resume_from if resume_from else False
     t.skip_weight_loading = False
     t.transformers_local_files_only = True
 
@@ -235,6 +287,8 @@ def main() -> int:
     print(f"       tune llm={m.tune_llm} visual={m.tune_visual} projector={m.tune_projector} "
           f"diffusion={m.tune_diffusion_model}; save_only_model={t.save_only_model}")
     print(f"output: {args.output}")
+    if resume_from:
+        print(f"resume: {resume_from} (step {checkpoint_step(resume_from)}) -> {args.steps}")
 
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
@@ -285,8 +339,10 @@ def main() -> int:
         "train_loss": losses[-1][1],
         "train_loss_last_step": losses[-1][0],
         "losses": losses,
-        "wall_clock_s": round(wall_train, 1),
+        "wall_clock_s": round(wall_train, 1),  # this process's training time only (a segment, if resumed)
         "wall_clock_total_s": round(time.time() - t_start, 1),
+        "resumed_from": resume_from,
+        "resumed_from_step": checkpoint_step(resume_from) if resume_from else None,
         "vram": vram,
         "checkpoint": ckpt,
         "gripper_action_remap": marker.get("gripper_action_remap"),
