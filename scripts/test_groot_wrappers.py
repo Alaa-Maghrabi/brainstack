@@ -32,7 +32,13 @@ REQUEST_URL = "https://huggingface.co/nvidia/Cosmos-Reason2-2B?fake=manifest"
 # the host path the `-v <host>:/checkpoints` mount maps --output to.
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 case " $* " in
-    *"/opt/brainstack/finetune_libero.py"*|*"/opt/brainstack/eval_libero.py"*) ;;
+    *" container inspect "*) exit "${FAKE_CONTAINER_EXISTS:-1}" ;;   # 1 = no such container
+    *"/opt/brainstack/serve_policy.py"*)
+        printf '%s\n' "$@" > "$FAKE_SERVE_ARGV"
+        [[ "${FAKE_SERVE_RC:-0}" == 0 ]] || exit "$FAKE_SERVE_RC"
+        case " $* " in *" -d "*) echo deadbeefcafe1234 ;; esac
+        exit 0 ;;
+    *"/opt/brainstack/finetune_libero.py"*|*"/opt/brainstack/eval_libero.py"*|*"/opt/brainstack/serve_check.py"*) ;;
     *) exit 0 ;;
 esac
 printf '%s\n' "$@" > "$FAKE_ARGV"
@@ -71,6 +77,19 @@ EOF
  "max_episode_steps": 300, "mujoco_gl": "${MUJOCO_GL_SEEN:-egl}", "gr00t_commit": "9fbe86ad"}
 EOF
         ;;
+    *"serve_check.py"*)
+        mkdir -p "$(dirname "$host_out")"
+        cat > "$host_out" <<EOF
+{"chunk_shape": [1, 16, 7], "action_horizon": ${FAKE_HORIZON:-16}, "action_keys": ["x","y","z","roll","pitch","yaw","gripper"],
+ "latency_ms": 143.2, "latency_ms_min": 120.0, "latency_ms_max": 180.5, "server_latency_ms": 121.0,
+ "load_seconds": 68.4, "requests": 5, "warmup": 1, "ready_wait_s": 71.2,
+ "vram": {"measured": ${FAKE_VRAM:-true}, "peak_allocated_gib": 6.1, "peak_reserved_gib": 6.3},
+ "policy": "/checkpoints/groot/finetune/x/checkpoint-200", "embodiment_value": "libero_sim",
+ "embodiment_tag": "LIBERO_PANDA", "transport": "zmq-req-rep/msgpack-numpy", "gr00t_commit": "9fbe86ad",
+ "gt_action_mae": 0.1234, "gt_steps_compared": 16, "observation": {"episode": 0, "frame": 0, "task": "t"}}
+EOF
+        if [[ -n "${FAKE_STALE:-}" ]]; then touch -d '2020-01-01' "$host_out"; fi
+        echo SERVE_CHECK_OK ;;
 esac
 exit 0
 """
@@ -100,7 +119,7 @@ class _Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         scripts = self.tmp / "scripts"
         scripts.mkdir()
-        for s in ("groot_train.sh", "groot_eval.sh"):
+        for s in ("groot_train.sh", "groot_eval.sh", "groot_serve.sh", "groot_serve_check.sh"):
             shutil.copy(HERE / s, scripts / s)
         _exe(scripts / "track.sh", FAKE_TRACK)
         (self.tmp / "models").mkdir()
@@ -116,15 +135,17 @@ class _Base(unittest.TestCase):
         (self.ck / "models/groot-n1.7-3b/config.json").write_text("{}")
         (self.ck / "models/cosmos-reason2-2b/config.json").write_text("{}")
         self.argv_file = self.tmp / "argv.txt"
+        self.serve_argv_file = self.tmp / "serve_argv.txt"
         self.track_file = self.tmp / "track.txt"
         self.env = {
             **os.environ,
             "PATH": f"{shim}:{os.environ['PATH']}",
             "NAS_CHECKPOINTS": str(self.ck),
             "FAKE_ARGV": str(self.argv_file),
+            "FAKE_SERVE_ARGV": str(self.serve_argv_file),
             "FAKE_TRACK": str(self.track_file),
         }
-        for k in ("FAKE_RC", "FAKE_STALE", "FAKE_VRAM"):
+        for k in ("FAKE_RC", "FAKE_STALE", "FAKE_VRAM", "FAKE_SERVE_RC", "FAKE_CONTAINER_EXISTS", "FAKE_HORIZON"):
             self.env.pop(k, None)
 
     def run_script(self, name, *args, **env):
@@ -135,6 +156,9 @@ class _Base(unittest.TestCase):
 
     def argv(self):
         return self.argv_file.read_text().splitlines()
+
+    def serve_argv(self):
+        return self.serve_argv_file.read_text().splitlines()
 
     def track(self):
         return self.track_file.read_text().splitlines() if self.track_file.exists() else []
@@ -455,6 +479,226 @@ class EvalTest(_Base):
         r = self.run_script("groot_eval.sh", "--policy", self.POLICY, FAKE_RC="1")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(self.track(), [])
+
+
+def _port_free(port: int) -> bool:
+    import socket
+
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+# A port no real server uses, so the wrapper's free-port check passes on any host.
+TEST_PORT = "18604"
+
+
+class ServeTest(_Base):
+    """scripts/groot_serve.sh — the 8604 policy server wrapper (make groot.serve)."""
+
+    POLICY = "/checkpoints/groot/finetune/x/checkpoint-200"
+
+    def setUp(self):
+        super().setUp()
+        (self.ck / "groot/finetune/x/checkpoint-200").mkdir(parents=True)
+        (self.ck / "groot/finetune/x/checkpoint-200/config.json").write_text("{}")
+
+    def test_requires_policy(self):
+        r = self.run_script("groot_serve.sh")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--policy", r.stderr)
+
+    def test_foreground_publishes_loopback_only_and_binds_all_inside(self):
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.serve_argv()
+        self.assertIn("/opt/brainstack/serve_policy.py", argv)
+        self.assertIn(f"127.0.0.1:{TEST_PORT}:8604", argv)       # host side: loopback only
+        self.assertEqual(self.flag(argv, "--host"), "0.0.0.0")  # container side: its own namespace
+        self.assertEqual(self.flag(argv, "--port"), "8604")
+        self.assertEqual(self.flag(argv, "--policy"), self.POLICY)
+        self.assertEqual(self.flag(argv, "--embodiment"), "LIBERO_PANDA")
+        self.assertEqual(self.flag(argv, "--name"), "brainstack-groot-serve")
+        self.assertIn("--gpus", argv)
+        self.assertIn("--rm", argv)
+        self.assertNotIn("-d", argv)
+        self.assertIn("--require-device", argv)
+        self.assertIn("HF_HUB_OFFLINE=1", argv)
+        self.assertIn(f"GROOT_BACKBONE_REQUEST_URL={REQUEST_URL}", argv)
+        self.assertIn(f"{self.ck}/models:/models:ro", argv)
+        self.assertEqual(self.track(), [])  # serving logs no run; the check does
+
+    def test_default_port_is_8604(self):
+        if not _port_free(8604):
+            self.skipTest("127.0.0.1:8604 is in use on this host (a real server?)")
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--detach")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("127.0.0.1:8604:8604", self.serve_argv())
+
+    def test_detach_and_embodiment(self):
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT, "--detach",
+                            "--embodiment", "OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT", "--name", "my-serve")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.serve_argv()
+        self.assertIn("-d", argv)
+        self.assertNotIn("--rm", argv)
+        self.assertEqual(self.flag(argv, "--name"), "my-serve")
+        self.assertEqual(self.flag(argv, "--embodiment"), "OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT")
+        self.assertIn(f"SERVE_STARTED my-serve 127.0.0.1:{TEST_PORT}", r.stdout)
+
+    def test_port_in_use_is_a_precondition(self):
+        import socket
+
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        self.addCleanup(s.close)
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", str(s.getsockname()[1]))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("already in use", r.stderr)
+        self.assertFalse(self.serve_argv_file.exists())
+
+    def test_stale_container_is_a_precondition(self):
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT, FAKE_CONTAINER_EXISTS="0")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("already exists", r.stderr)
+        self.assertFalse(self.serve_argv_file.exists())
+
+    def test_missing_backbone_is_blocked(self):
+        shutil.rmtree(self.ck / "models/cosmos-reason2-2b")
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("BLOCKED", r.stderr)
+        self.assertIn(f"request_url: {REQUEST_URL}", r.stderr)
+        self.assertFalse(self.serve_argv_file.exists())
+
+    def test_missing_policy_config(self):
+        r = self.run_script("groot_serve.sh", "--policy", "/checkpoints/groot/finetune/nope", "--port", TEST_PORT)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no config.json", r.stderr)
+
+    def test_rejects_bad_port(self):
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", "70000")
+        self.assertEqual(r.returncode, 2)
+
+    def test_container_exit_codes_propagate(self):
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT, FAKE_SERVE_RC="2")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("BLOCKED/precondition", r.stderr)
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT, FAKE_SERVE_RC="1")
+        self.assertEqual(r.returncode, 1)
+
+
+class ServeCheckTest(_Base):
+    """scripts/groot_serve_check.sh — start, one real observation, assert, stop, track."""
+
+    POLICY = "/checkpoints/groot/finetune/x/checkpoint-200"
+    OUT = "/checkpoints/groot/serve_check/x/checkpoint-200/serve_check.json"
+
+    def setUp(self):
+        super().setUp()
+        (self.ck / "groot/finetune/x/checkpoint-200").mkdir(parents=True)
+        (self.ck / "groot/finetune/x/checkpoint-200/config.json").write_text("{}")
+
+    def run_check(self, *args, **env):
+        return self.run_script("groot_serve_check.sh", "--policy", self.POLICY, "--port", TEST_PORT, *args, **env)
+
+    def test_requires_policy(self):
+        r = self.run_script("groot_serve_check.sh")
+        self.assertEqual(r.returncode, 2)
+
+    def test_default_starts_detached_server_runs_host_network_client_and_tracks(self):
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        sv = self.serve_argv()
+        self.assertIn("-d", sv)
+        self.assertEqual(self.flag(sv, "--name"), "brainstack-groot-serve-check")
+        self.assertIn(f"127.0.0.1:{TEST_PORT}:8604", sv)
+        self.assertIn("--gpus", sv)
+        cl = self.argv()
+        self.assertIn("/opt/brainstack/serve_check.py", cl)
+        self.assertIn("--network", cl)
+        self.assertEqual(self.flag(cl, "--network"), "host")
+        self.assertNotIn("--gpus", cl)  # the client needs no GPU
+        self.assertEqual(self.flag(cl, "--host"), "127.0.0.1")
+        self.assertEqual(self.flag(cl, "--port"), TEST_PORT)
+        self.assertEqual(self.flag(cl, "--output"), self.OUT)
+        self.assertEqual(self.flag(cl, "--view"), "/checkpoints/groot/datasets/libero-groot-view")
+        self.assertEqual(self.flag(cl, "--dataset"), "/models/libero")
+        self.assertEqual(self.flag(cl, "--ready-timeout"), "900")
+        self.assertTrue((self.ck / "groot/serve_check/x/checkpoint-200/serve_check.json").exists())
+        t = self.track()
+        self.assertEqual(self.flag(t, "--run-name"), "groot-n1.7-serve-check")
+        self.assertEqual(self.flag(t, "--phase"), "4")
+        for m in ("--metric=latency_ms=143.2", "--metric=server_latency_ms=121.0", "--metric=load_seconds=68.4",
+                  "--metric=vram_peak_gib=6.1", "--metric=action_horizon=16", "--metric=requests=5",
+                  "--metric=gt_action_mae=0.1234", "--param=chunk_shape=1x16x7", f"--param=port={TEST_PORT}",
+                  "--param=embodiment=libero_sim", "--param=transport=zmq-req-rep/msgpack-numpy",
+                  f"--param=policy={self.POLICY}", "--param=finetuned=true"):
+            self.assertIn(m, t, t)
+        self.assertIn("SERVE_CHECK_OK", r.stdout)
+        self.assertIn("1x16x7", r.stdout)
+
+    def test_passthrough_and_output(self):
+        r = self.run_check("--episode", "3", "--frame", "10", "--iters", "2", "--warmup", "0",
+                           "--output", "/checkpoints/groot/serve_check/elsewhere.json", "--ready-timeout", "120",
+                           "--embodiment", "LIBERO_PANDA")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        cl = self.argv()
+        self.assertEqual(self.flag(cl, "--episode"), "3")
+        self.assertEqual(self.flag(cl, "--frame"), "10")
+        self.assertEqual(self.flag(cl, "--iters"), "2")
+        self.assertEqual(self.flag(cl, "--warmup"), "0")
+        self.assertEqual(self.flag(cl, "--output"), "/checkpoints/groot/serve_check/elsewhere.json")
+        self.assertEqual(self.flag(cl, "--ready-timeout"), "120")
+        self.assertTrue((self.ck / "groot/serve_check/elsewhere.json").exists())
+
+    def test_server_start_failure_runs_no_client(self):
+        shutil.rmtree(self.ck / "models/cosmos-reason2-2b")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("BLOCKED", r.stdout + r.stderr)
+        self.assertFalse(self.argv_file.exists())
+        self.assertEqual(self.track(), [])
+
+    def test_client_failure_logs_nothing(self):
+        r = self.run_check(FAKE_RC="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAILED", r.stderr)
+        self.assertEqual(self.track(), [])
+
+    def test_client_precondition_propagates_as_2(self):
+        r = self.run_check(FAKE_RC="2")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.track(), [])
+
+    def test_stale_json_is_not_logged(self):
+        r = self.run_check(FAKE_STALE="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("does not describe this run", r.stderr)
+        self.assertEqual(self.track(), [])
+
+    def test_unmeasured_vram_is_not_logged(self):
+        r = self.run_check(FAKE_VRAM="false")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.track(), [])
+
+    def test_horizon_mismatch_is_not_logged(self):
+        r = self.run_check(FAKE_HORIZON="40")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.track(), [])
+
+    def test_needs_view_or_dataset(self):
+        shutil.rmtree(self.ck / "models/libero")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("models.pull NAME=libero", r.stderr)
+        self.assertFalse(self.serve_argv_file.exists())
 
 
 if __name__ == "__main__":

@@ -175,10 +175,17 @@ print(f"ok: {n} libero_sim envs registered; libero_spatial has {spatial.get_num_
 PY
 
 COPY smoke_groot.py groot_common.py libero_v3.py finetune_libero.py eval_libero.py \
-     test_libero_v3_offline.py /opt/brainstack/
+     serve_policy.py policy_client.py serve_check.py libero_observation.py \
+     test_libero_v3_offline.py test_policy_client_offline.py /opt/brainstack/
 
 # The v3 bridge, end to end, on a synthetic dataset — fails the build, not a GPU run.
 RUN python /opt/brainstack/test_libero_v3_offline.py
+# The policy-server protocol: client framing byte-identical to upstream's
+# MsgSerializer, the server loop over a stub policy, the real-observation loader.
+RUN python /opt/brainstack/test_policy_client_offline.py
+
+# The policy server (serve_policy.py). Published on the host as 127.0.0.1:8604 only.
+EXPOSE 8604
 
 WORKDIR /workspace
 CMD ["python", "/opt/brainstack/smoke_groot.py"]

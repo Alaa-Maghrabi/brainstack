@@ -9,9 +9,17 @@
 # log the tracked runs; they are not compose services. Its own image — never
 # merged with lerobot / openvla / worldmodels (see README.md). gpu-worker only.
 #
-# Port 8604 is reserved for the policy server (ENVIRONMENT.md). Nothing listens on
-# it yet; when the server lands it binds 127.0.0.1 and is published to the tailnet
-# with `tailscale serve`. Never expose to the internet, never use Funnel.
+# `serve` is the policy server (groot/serve_policy.py): one checkpoint loaded
+# once, {images, state, instruction} -> action chunk over ZeroMQ REQ/REP on
+# port 8604 (ENVIRONMENT.md), published on the HOST as 127.0.0.1:8604 only. It
+# binds 0.0.0.0 inside its own network namespace so the publish works; nothing
+# listens on a LAN address. Publish to the tailnet with `tailscale serve` if
+# ever needed; never expose to the internet, never use Funnel. `make groot.serve`
+# is the same container with the preflight (backbone, config.json, free port)
+# and `make groot.serve.check` the tracked round trip. The checkpoint is a
+# parameter: GROOT_POLICY (default: the 20k LIBERO fine-tune's checkpoint-20000).
+# restart stays "no": the 5090 is shared with llama-server and the board's GPU
+# jobs, so the server is started on purpose, as a GPU job, never auto-restarted.
 #
 # The smoke needs BOTH manifest entries: groot-n1.7-3b and cosmos-reason2-2b (the
 # gated VLM backbone GR00T builds itself from). `make groot.smoke` also logs the
@@ -42,6 +50,53 @@ services:
       GROOT_CHECKPOINT: /models/groot-n1.7-3b
       GROOT_BACKBONE: /models/cosmos-reason2-2b
       GROOT_OUTPUT_DIR: /checkpoints/groot
+      NVIDIA_VISIBLE_DEVICES: all
+    shm_size: "16gb"
+    restart: "no"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  serve:
+    image: ${GROOT_IMAGE:-brainstack-groot:latest}
+    platform: linux/amd64
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-brainstack-base:latest}
+    container_name: brainstack-groot-serve
+    command:
+      - python
+      - /opt/brainstack/serve_policy.py
+      - --policy
+      - ${GROOT_POLICY:-/checkpoints/groot/finetune/groot-n1.7-libero-20k/checkpoint-20000}
+      - --embodiment
+      - ${GROOT_SERVE_EMBODIMENT:-LIBERO_PANDA}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8604"
+      - --require-device
+      - cuda
+    ports:
+      # host loopback only — ENVIRONMENT.md exposure policy
+      - "127.0.0.1:8604:8604"
+    volumes:
+      - /mnt/nas/checkpoints/brainstack:/checkpoints
+      - /mnt/nas/checkpoints/brainstack/models:/models:ro
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      HF_HOME: /checkpoints/hf
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      HF_HUB_OFFLINE: "1"
+      WANDB_MODE: disabled
+      GROOT_BACKBONE: /models/cosmos-reason2-2b
       NVIDIA_VISIBLE_DEVICES: all
     shm_size: "16gb"
     restart: "no"

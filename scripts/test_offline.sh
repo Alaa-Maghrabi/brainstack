@@ -9,9 +9,12 @@
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
 #               the Cosmos-Reason2 smoke judges its reply by)
-#   groot       scripts/test_groot_wrappers.py (host, shimmed docker) and
+#   groot       scripts/test_groot_wrappers.py (host, shimmed docker),
 #               groot/test_libero_v3_offline.py inside brainstack-groot (the
-#               LeRobot-v3 bridge the fine-tune reads the NFS dataset through)
+#               LeRobot-v3 bridge the fine-tune reads the NFS dataset through) and
+#               groot/test_policy_client_offline.py inside brainstack-groot on the
+#               TREE copy (the 8604 policy-server protocol: client framing, server
+#               loop over a stub policy, real-observation loader)
 #
 # Each check prints exactly one PASS/FAIL line, or SKIP when its container
 # image has not been built yet — a skip is not a failure. The script exits
@@ -131,6 +134,25 @@ elif gv_out="$(timeout 600 docker run --rm --platform linux/amd64 \
 else
     fail "groot: test_libero_v3_offline.py failed in $GROOT_IMAGE"
     printf '%s\n' "$gv_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 8. groot (in-image, TREE copy) — the policy-server protocol: policy_client's
+#    framing byte-identical to upstream's MsgSerializer, serve_policy's loop
+#    over a stub policy on an ephemeral port, serve_check's assertions, the
+#    real-observation loader on a synthetic v3 dataset. Needs pyzmq + msgpack +
+#    gr00t + av, so it runs in the image — mounted from the tree so an edit is
+#    tested before `make groot.build`. SKIPs until the image is built.
+# --------------------------------------------------------------------------- #
+if ! timeout 60 docker image inspect "$GROOT_IMAGE" >/dev/null 2>&1; then
+    skip "groot: $GROOT_IMAGE not built yet (make groot.build) — policy-server protocol test"
+elif gp_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/groot:/opt/brainstack-tree:ro" \
+        "$GROOT_IMAGE" python /opt/brainstack-tree/test_policy_client_offline.py 2>&1)"; then
+    pass "groot: test_policy_client_offline.py ok — $(printf '%s\n' "$gp_out" | grep -oE 'Ran [0-9]+ tests')"
+else
+    fail "groot: test_policy_client_offline.py failed in $GROOT_IMAGE"
+    printf '%s\n' "$gp_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #

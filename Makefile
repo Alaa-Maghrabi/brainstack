@@ -46,6 +46,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell wm.rollout.sim \
         openvla.build openvla.smoke openvla.shell \
         groot.build groot.smoke groot.shell groot.train groot.eval groot.test \
+        groot.serve groot.serve.check \
         reasoner.build reasoner.smoke reasoner.test reasoner.shell \
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.test \
@@ -156,9 +157,17 @@ groot.train: ## Fine-tune GR00T N1.7 on lerobot/libero (GPU) -> checkpoint on NF
 groot.eval: ## Closed-loop LIBERO eval of a GR00T checkpoint (GPU) -> success rate + tracking
 	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_eval.sh $(ARGS)
 
-groot.test: ## Offline: the LeRobot-v3 bridge on a synthetic dataset (in-image) + wrapper logic (host)
+groot.serve: ## GR00T policy server on 127.0.0.1:8604 (GPU, ZMQ REQ/REP) — ARGS="--policy <ckpt> [--port N] [--detach]"
+	@GROOT_IMAGE=$(GROOT_IMAGE) bash scripts/groot_serve.sh $(ARGS)
+
+groot.serve.check: ## Start the server, send one real LIBERO obs, assert the chunk shape, stop it -> tracking (GPU)
+	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_serve_check.sh $(ARGS)
+
+groot.test: ## Offline: v3 bridge + policy-server protocol (in-image, on the TREE copies) + wrapper logic (host)
 	docker run --rm --platform linux/amd64 $(GROOT_IMAGE) \
 		python /opt/brainstack/test_libero_v3_offline.py
+	docker run --rm --platform linux/amd64 -v $(CURDIR)/groot:/opt/brainstack-tree:ro $(GROOT_IMAGE) \
+		python /opt/brainstack-tree/test_policy_client_offline.py
 	@python3 scripts/test_groot_wrappers.py
 
 groot.shell: ## Interactive shell in the GR00T image, NFS mounted
