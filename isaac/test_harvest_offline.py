@@ -244,7 +244,7 @@ def test_suite_stays_isaac_free():
     banned = ("isaacsim", "omni", "carb", "pxr", "z1_harvest")
     for name in ("test_harvest_offline.py", "frames.py", "sim_arrays.py",
                  "domain_randomization.py", "z1_urdf.py", "lerobot_writer.py",
-                 "push_task.py"):
+                 "push_task.py", "z1_scene.py"):
         tree = ast.parse((Path(__file__).parent / name).read_text())
         for node in ast.walk(tree):
             mods = ([a.name for a in node.names] if isinstance(node, ast.Import)

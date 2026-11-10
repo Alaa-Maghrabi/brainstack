@@ -66,7 +66,7 @@ RUN mkdir -p /opt/brainstack
 COPY --chown=isaac-sim:isaac-sim \
      trivial_scene.py z1_harvest.py z1_urdf.py lerobot_writer.py \
      domain_randomization.py frames.py sim_arrays.py push_task.py test_harvest_offline.py \
-     test_z1_cache_offline.py /opt/brainstack/
+     test_z1_cache_offline.py z1_scene.py /opt/brainstack/
 COPY --chown=isaac-sim:isaac-sim assets /opt/brainstack/assets
 
 # The harvest writes LeRobot v3.0 datasets, which are parquet. pandas and
