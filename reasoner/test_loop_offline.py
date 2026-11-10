@@ -14,19 +14,27 @@ What is pinned:
     get_action carried and at which step it changed, success/termination
     accounting, the observation/action shapes the server contract needs, the
     start-frame hash that proves flat and subgoal share a reset;
-  * summarize(): both rates, the paired comparison, subgoal statistics;
+  * the start-state restore: on an env whose seeded reset is NOT reproducible
+    (the task-4 behaviour) both modes start on the planned frame once the saved
+    state is restored, a seed-only reset is reported as a mismatch, a restore
+    that still renders another frame is reported (not hidden), the sidecar
+    .npz round-trips and a tampered or missing one raises;
+  * summarize(): both rates, the paired comparison, subgoal statistics, the
+    start-frame mismatch count and the matched-pairs rates;
   * the CLI dry run; the host wrapper (fake docker / track.sh): container argv
     for plan/serve/run, tracked run `reasoner-libero-loop` (phase 5) with both
     rates, the fresh-artifact guard, BLOCKED on missing reasoner weights, the
     port check, --dry-run running nothing;
   * in-image only (skipped elsewhere): a real libero_spatial env on osmesa
-    stepped by run_episode through the real ZMQ protocol to a stub policy.
+    stepped by run_episode through the real ZMQ protocol to a stub policy, and
+    the real task-4 env restored to its planned frame for both modes.
 
 Prints "  ok <test>" per case (skips as "  skip <test>") and
 "loop: N failed, M passed"; exit 1 on any failure.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -129,18 +137,67 @@ class PlanHelpersTest(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-class FakeEnv:
-    """LiberoEnv-shaped: flat obs, info['success'] once `success_at` steps were taken, frame from the seed."""
+class _Model:
+    def __init__(self):
+        self.body_pos = np.zeros((3, 3))
+        self.body_quat = np.zeros((3, 4))
 
-    def __init__(self, success_at=None, h=8, w=8):
+
+class _Sim:
+    def __init__(self):
+        self.model = _Model()
+
+
+class FakeEnv:
+    """LiberoEnv-shaped: flat obs, info['success'] once `success_at` steps were taken.
+
+    Like the real one it has a simulator behind `.unwrapped._env` (here: itself):
+    a flat sim state (object poses) plus model body poses (fixtures), both drawn
+    by the seeded reset, and the frame is a function of exactly those. `drift`
+    makes the seeded reset non-reproducible the way libero_spatial task 4 is —
+    every reset lands the fixture and an object somewhere else. `salt` changes
+    what is rendered for the same state (a different renderer / asset build).
+    """
+
+    def __init__(self, success_at=None, h=8, w=8, drift=False):
         self.success_at = success_at
         self.h, self.w = h, w
         self.steps = 0
         self.actions = []
         self.seed = None
+        self.drift = drift
+        self.resets = 0
+        self.restores = 0
+        self.salt = 0
+        self.sim = _Sim()
+        self.qpos = np.zeros(6)
+        self.unwrapped = self
+        self._env = self
 
+    # --- the OffScreenRenderEnv side
+    def get_sim_state(self):
+        return self.qpos.copy()
+
+    def set_init_state(self, state):
+        self.qpos = np.array(state, dtype=np.float64)
+        self.steps = 0
+        self.restores += 1
+        return {"raw": True}
+
+    def check_success(self):
+        return self.success_at is not None and self.steps >= self.success_at
+
+    def _process_observation(self, raw):
+        assert raw == {"raw": True}
+        return self._obs()
+
+    # --- the gym side
     def _obs(self):
-        rng = np.random.default_rng(self.seed)
+        h = hashlib.sha256()
+        for a in (self.qpos, self.sim.model.body_pos, self.sim.model.body_quat):
+            h.update(np.ascontiguousarray(a, dtype=np.float64).tobytes())
+        h.update(bytes([self.salt]))
+        rng = np.random.default_rng(int.from_bytes(h.digest()[:8], "little"))
         frame = rng.integers(0, 255, (self.h, self.w, 3), dtype=np.uint8)
         return {"video.image": frame, "video.wrist_image": frame[::-1].copy(),
                 "state.x": [0.1], "state.y": [0.2], "state.z": [0.3], "state.roll": [0.0], "state.pitch": [0.0],
@@ -150,13 +207,20 @@ class FakeEnv:
     def reset(self, seed=None, options=None):
         self.seed = seed
         self.steps = 0
+        self.resets += 1
+        rng = np.random.default_rng(seed)
+        self.qpos = rng.random(6)
+        self.sim.model.body_pos[:] = rng.random((3, 3))
+        self.sim.model.body_quat[:] = rng.random((3, 4))
+        if self.drift:
+            self.qpos[2] += 0.01 * self.resets
+            self.sim.model.body_pos[1] += 0.01 * self.resets
         return self._obs(), {"success": False}
 
     def step(self, action):
         self.actions.append(action)
         self.steps += 1
-        done = self.success_at is not None and self.steps >= self.success_at
-        return self._obs(), 0.0, False, False, {"success": done}
+        return self._obs(), 0.0, False, False, {"success": self.check_success()}
 
     def close(self):
         pass
@@ -304,13 +368,136 @@ class EpisodeTest(unittest.TestCase):
             ll.env_action({k: np.zeros((16, 1), np.float32) for k in ACTION_KEYS}, 0, ACTION_KEYS)
 
 
+@unittest.skipUnless(np is not None, "numpy not available on this host")
+class StartStateTest(unittest.TestCase):
+    """The restore rule: reset(seed) -> saved body poses + sim state -> re-render -> compare with the planned sha."""
+
+    def plan(self, env, seed=4007):
+        """What the plan phase keeps for one (task, seed): the frame's sha256 and the simulator state."""
+        obs, _ = env.reset(seed=seed)
+        return ll.frame_sha256(obs["video.image"]), ll.capture_start_state(env)
+
+    def test_restore_gives_both_modes_the_planned_frame_on_a_non_reproducible_reset(self):
+        env = FakeEnv(drift=True)
+        planned, state = self.plan(env)
+        again, _ = env.reset(seed=4007)  # the task-4 behaviour: same seed, another scene
+        self.assertNotEqual(ll.frame_sha256(again["video.image"]), planned)
+        kw = dict(seed=4007, start_state=state, planned_frame_sha256=planned)
+        flat = run(env, FakeClient(), mode="flat", subgoals=None, **kw)
+        sub = run(env, FakeClient(), mode="subgoal", subgoals=SUBGOALS[:3], **kw)
+        for r in (flat, sub):
+            self.assertTrue(r["start_state_restored"])
+            self.assertEqual(r["start_frame_sha256"], planned)
+            self.assertEqual(r["planned_frame_sha256"], planned)
+            self.assertTrue(r["start_frame_match"])
+            self.assertEqual(r["steps"], 48)
+        self.assertEqual(env.restores, 2)
+        s = ll.summarize([dict(flat, task_id=4), dict(sub, task_id=4)])
+        self.assertEqual(s["start_frame_mismatches"], 0)
+        self.assertEqual(s["start_state_restored"], 2)
+        self.assertEqual(s["paired"]["same_start_frame"], 1)
+
+    def test_restore_needs_the_body_poses_not_only_the_sim_state(self):
+        env = FakeEnv(drift=True)
+        planned, state = self.plan(env)
+        env.reset(seed=4007)
+        env.set_init_state(state["sim_state"])  # qpos only: the fixture is still where this reset put it
+        self.assertNotEqual(ll.frame_sha256(env._obs()["video.image"]), planned)
+        obs, info = ll.restore_start_state(env, state)
+        self.assertEqual(ll.frame_sha256(obs["video.image"]), planned)
+        self.assertEqual(info, {"success": False})
+        self.assertEqual(sorted(state), sorted(ll.START_STATE_FIELDS))
+
+    def test_seed_only_reset_that_drifts_is_reported_as_a_mismatch(self):
+        env = FakeEnv(drift=True)
+        planned, _state = self.plan(env)
+        flat = run(env, FakeClient(), mode="flat", subgoals=None, seed=4007, planned_frame_sha256=planned)
+        sub = run(env, FakeClient(), mode="subgoal", subgoals=SUBGOALS[:3], seed=4007, planned_frame_sha256=planned)
+        for r in (flat, sub):
+            self.assertFalse(r["start_state_restored"])
+            self.assertFalse(r["start_frame_match"])
+            self.assertNotEqual(r["start_frame_sha256"], planned)
+            self.assertEqual(r["steps"], 48)  # still run and recorded, not dropped
+        self.assertNotEqual(flat["start_frame_sha256"], sub["start_frame_sha256"])
+
+    def test_restored_state_that_renders_another_frame_is_a_mismatch_not_a_silent_score(self):
+        env = FakeEnv(success_at=8)
+        planned, state = self.plan(env)
+        env.salt = 1  # same state, different pixels (another renderer or asset build)
+        r = run(env, FakeClient(), mode="flat", subgoals=None, seed=4007, start_state=state,
+                planned_frame_sha256=planned)
+        self.assertTrue(r["start_state_restored"])
+        self.assertFalse(r["start_frame_match"])
+        self.assertEqual(r["planned_frame_sha256"], planned)
+        self.assertNotEqual(r["start_frame_sha256"], planned)
+        self.assertTrue(r["success"])
+        s = ll.summarize([dict(r, task_id=4, plan_key="task04_seed4007")])
+        self.assertEqual(s["start_frame_mismatches"], 1)
+        self.assertEqual(s["start_frame_mismatch_episodes"], ["task04_seed4007_flat"])
+
+    def test_no_planned_frame_is_never_a_match(self):
+        r = run(FakeEnv(success_at=1), FakeClient(), mode="flat", subgoals=None)
+        self.assertFalse(r["start_frame_match"])
+        self.assertIsNone(r["planned_frame_sha256"])
+        self.assertFalse(r["start_state_restored"])
+
+    def test_success_and_step_count_come_from_the_restored_state(self):
+        env = FakeEnv(success_at=0)  # the restored scene already satisfies the goal
+        planned, state = self.plan(env)
+        client = FakeClient()
+        r = run(env, client, mode="flat", subgoals=None, seed=4007, start_state=state, planned_frame_sha256=planned)
+        self.assertTrue(r["success"])
+        self.assertEqual((r["steps"], r["success_step"]), (0, 0))
+        self.assertEqual(client.instructions, [])
+
+    def test_state_of_another_env_is_refused(self):
+        env = FakeEnv()
+        _planned, state = self.plan(env)
+        with self.assertRaises(RuntimeError):
+            ll.restore_start_state(env, dict(state, sim_state=np.zeros(9)))
+        with self.assertRaises(RuntimeError):
+            ll.restore_start_state(env, dict(state, body_pos=np.zeros((5, 3))))
+        with self.assertRaises(RuntimeError):
+            ll.capture_start_state(object())  # no simulator behind it
+
+    def test_sidecar_round_trip_moved_run_dir_and_tamper(self):
+        tmp = Path(tempfile.mkdtemp(prefix="reasoner_state_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "frames").mkdir()
+        env = FakeEnv(drift=True)
+        planned, state = self.plan(env)
+        path = tmp / "frames" / "task04_seed4007.state.npz"
+        sha = ll.save_start_state(str(path), state)
+        self.assertEqual(len(sha), 64)
+        plan = {"start_state": str(path), "start_state_sha256": sha, "start_frame_sha256": planned}
+        back = ll.load_start_state(plan)
+        for k in ll.START_STATE_FIELDS:
+            self.assertTrue(np.array_equal(back[k], state[k]), k)
+        self.assertEqual(back["sim_state"].dtype, np.float64)
+        env.reset(seed=4007)
+        obs, _ = ll.restore_start_state(env, back)
+        self.assertEqual(ll.frame_sha256(obs["video.image"]), planned)
+        # the path the plan container wrote is gone on this host: found next to plans.json
+        moved = dict(plan, start_state="/checkpoints/elsewhere/frames/task04_seed4007.state.npz")
+        self.assertTrue(np.array_equal(ll.load_start_state(moved, str(tmp))["sim_state"], state["sim_state"]))
+        with self.assertRaises(FileNotFoundError):
+            ll.load_start_state(moved)
+        # a plan without a saved state has nothing to load; a tampered one must not be used
+        self.assertIsNone(ll.load_start_state({"start_frame_sha256": planned}))
+        self.assertIsNone(ll.load_start_state(None))
+        ll.save_start_state(str(path), dict(state, body_pos=state["body_pos"] + 1e-9))
+        with self.assertRaises(ValueError):
+            ll.load_start_state(plan)
+
+
 # --------------------------------------------------------------------------- #
-def rec(task_id, seed, mode, success, *, n_subgoals=4, issued=3, fallback=False, sha="s", steps=100, lat=150.0):
+def rec(task_id, seed, mode, success, *, n_subgoals=4, issued=3, fallback=False, sha="s", steps=100, lat=150.0,
+        match=True, restored=True):
     return {"task_id": task_id, "task_name": f"t{task_id}", "instruction": "i", "seed": seed, "mode": mode,
             "success": success, "n_subgoals": n_subgoals if mode == "subgoal" and not fallback else 0,
             "subgoals_issued": issued if mode == "subgoal" and not fallback else 0, "fallback_flat": fallback,
             "start_frame_sha256": sha, "steps": steps, "policy_latency_ms": lat,
-            "start_frame_match": mode == "subgoal" and not fallback}
+            "plan_key": ll.plan_key(task_id, seed), "start_frame_match": match, "start_state_restored": restored}
 
 
 class SummaryTest(unittest.TestCase):
@@ -332,15 +519,45 @@ class SummaryTest(unittest.TestCase):
         self.assertAlmostEqual(s["mean_subgoals_issued"], (6 + 2 + 3) / 3, places=2)
         self.assertAlmostEqual(s["reasoner_latency_ms"], 1200.0)
         self.assertAlmostEqual(s["policy_latency_ms"], 150.0)
-        self.assertEqual(s["start_frame_matches_plan"], 3)
+        self.assertEqual(s["start_frame_matches_plan"], 4)
+        self.assertEqual(s["start_frame_mismatches"], 0)
+        self.assertEqual(s["start_frame_mismatch_episodes"], [])
+        self.assertEqual(s["start_state_restored"], 8)
+        self.assertEqual(s["matched_start"]["pairs"], 4)
+        self.assertAlmostEqual(s["matched_start"]["libero_success_rate_flat"], 0.5)
         self.assertEqual([r["task_id"] for r in s["per_task"]], [0, 1])
         self.assertEqual(s["per_task"][0]["success_subgoal"], 2)
         self.assertEqual(s["per_task"][1]["success_flat"], 1)
+
+    def test_start_frame_mismatches_are_counted_named_and_excluded_from_the_matched_rates(self):
+        eps = [rec(0, 7, "flat", True), rec(0, 7, "subgoal", True),
+               # task 4: one arm off the planned frame, then both, then a record with no verdict at all
+               rec(4, 4007, "flat", True, match=False, sha="x"), rec(4, 4007, "subgoal", False),
+               rec(4, 4008, "flat", True, match=False, restored=False), rec(4, 4008, "subgoal", True, match=False),
+               rec(4, 4009, "flat", False), rec(4, 4009, "subgoal", False)]
+        del eps[7]["start_frame_match"]
+        s = ll.summarize(eps)
+        self.assertEqual(s["start_frame_mismatches"], 4)
+        self.assertEqual((s["start_frame_mismatches_flat"], s["start_frame_mismatches_subgoal"]), (2, 2))
+        self.assertEqual(s["start_frame_mismatch_episodes"],
+                         ["task04_seed4007_flat", "task04_seed4008_flat", "task04_seed4008_subgoal",
+                          "task04_seed4009_subgoal"])
+        self.assertEqual(s["start_state_restored"], 7)
+        # the headline rates still count every episode ...
+        self.assertAlmostEqual(s["libero_success_rate_flat"], 0.75)
+        self.assertAlmostEqual(s["libero_success_rate_subgoal"], 0.5)
+        # ... and the matched block only the one pair that started where it was planned
+        self.assertEqual(s["matched_start"]["pairs"], 1)
+        self.assertEqual((s["matched_start"]["n_success_flat"], s["matched_start"]["n_success_subgoal"]), (1, 1))
+        self.assertEqual(s["matched_start"]["libero_success_rate_subgoal"], 1.0)
+        self.assertEqual(s["paired"]["same_start_frame"], 3)
 
     def test_empty_and_single_mode(self):
         s = ll.summarize([], None)
         self.assertIsNone(s["libero_success_rate_flat"])
         self.assertEqual(s["paired"]["complete_pairs"], 0)
+        self.assertEqual(s["start_frame_mismatches"], 0)
+        self.assertIsNone(s["matched_start"]["libero_success_rate_flat"])
         s = ll.summarize([rec(0, 7, "flat", True)], None)
         self.assertEqual(s["libero_success_rate_flat"], 1.0)
         self.assertIsNone(s["libero_success_rate_subgoal"])
@@ -363,6 +580,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(cfg["max_episode_steps"], 300)
         self.assertEqual(cfg["switching"]["example_8_subgoals"]["budget_steps"], 32)
         self.assertEqual(cfg["policy_server"], "tcp://127.0.0.1:8604")
+        self.assertIn("restores it for both modes", cfg["start_state"])
 
     def test_help_and_bad_values(self):
         self.assertEqual(self.run_cli("--help").returncode, 0)
@@ -408,6 +626,7 @@ case "$phase" in
  "mean_subgoal_count": 6.2, "mean_subgoals_issued": 4.1, "plan_failures": 0,
  "reasoner_latency_ms": 1390.5, "policy_latency_ms": 151.2,
  "paired": {"complete_pairs": 50, "subgoal_wins": 2, "flat_wins": 6, "same_start_frame": 50},
+ "start_frame_mismatches": ${FAKE_MISMATCHES:-0}, "start_state_restored": 100,
  "task_suite": "libero_spatial", "task_ids": [0,1,2,3,4,5,6,7,8,9], "episodes_per_task": 5, "seed": 7,
  "max_episode_steps": 300, "n_action_steps": 8, "steps_per_subgoal_override": null, "mujoco_gl": "egl",
  "policy": "/checkpoints/groot/finetune/groot-n1.7-libero-20k/checkpoint-20000",
@@ -465,7 +684,7 @@ class WrapperTest(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}", "NAS_CHECKPOINTS": str(self.ck),
                     "FAKE_PLAN_ARGV": str(self.files["plan"]), "FAKE_RUN_ARGV": str(self.files["run"]),
                     "FAKE_SERVE_ARGV": str(self.files["serve"]), "FAKE_TRACK": str(self.files["track"])}
-        for k in ("FAKE_PLAN_RC", "FAKE_RUN_RC", "FAKE_SERVE_RC", "FAKE_STALE", "FAKE_VRAM"):
+        for k in ("FAKE_PLAN_RC", "FAKE_RUN_RC", "FAKE_SERVE_RC", "FAKE_STALE", "FAKE_VRAM", "FAKE_MISMATCHES"):
             self.env.pop(k, None)
 
     def run_script(self, *args, **env):
@@ -524,12 +743,20 @@ class WrapperTest(unittest.TestCase):
                   "--metric=vram_peak_gib=5.951", "--metric=mean_subgoal_count=6.2", "--metric=reasoner_latency_ms=1390.5",
                   "--metric=policy_latency_ms=151.2", "--metric=plan_failures=0", "--metric=paired_subgoal_wins=2",
                   "--metric=vram_peak_gib_reasoner=4.06", "--metric=vram_peak_gib_policy=5.951",
+                  "--metric=start_frame_mismatches=0", "--metric=start_state_restored=100",
                   f"--param=policy={POLICY}", "--param=env=libero/libero_spatial", "--param=switching=fixed-budget",
                   "--param=finetuned=true"):
             self.assertIn(m, t, t)
         self.assertIn("REASONER_LOOP_OK", r.stdout)
         self.assertIn("flat 0.9200 vs subgoal 0.8400", r.stdout)
+        self.assertNotIn("start_frame_mismatches", r.stderr)
         self.assertTrue((self.tmp / "logs").is_dir())
+
+    def test_start_frame_mismatches_are_logged_and_warned_about(self):
+        r = self.run_script(FAKE_MISMATCHES="3")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--metric=start_frame_mismatches=3", self.argv("track"))
+        self.assertIn("WARNING: start_frame_mismatches=3", r.stderr)
 
     def test_passthrough_and_osmesa_and_override(self):
         r = self.run_script("--episodes", "2", "--tasks", "0,3", "--steps-per-subgoal", "40", "--seed", "11",
@@ -734,6 +961,48 @@ class LiberoStubServerIntegrationTest(unittest.TestCase):
         self.assertEqual([s["step"] for s in sub["switches"]], [0, 8])
         self.assertEqual(sub["schedule"]["budget_steps"], 8)
         self.assertEqual(self.stub.resets, 2)
+
+    def test_saved_start_state_restores_the_planned_frame_for_both_modes_on_task_4(self):
+        """libero_spatial task 4 (top drawer) is the scene whose seeded reset does not come back.
+
+        Plan-phase side: reset(seed), keep the frame sha and the state, through the
+        sidecar file. Run-phase side: another seed's reset in between, then both
+        modes restored — each must start on the planned frame.
+        """
+        task = self.suite.get_task(4)
+        env = ll.make_env(task)
+        tmp = Path(tempfile.mkdtemp(prefix="reasoner_state_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(env.close)
+        seed = ll.episode_seed(7, 4, 0)
+        obs, _ = env.reset(seed=seed)
+        planned = ll.frame_sha256(obs["video.image"])
+        state = ll.capture_start_state(env)
+        self.assertEqual(state["body_pos"].shape[1], 3)
+        self.assertEqual(state["body_quat"].shape, (state["body_pos"].shape[0], 4))
+        path = tmp / "task04.state.npz"
+        plan = {"start_state": str(path), "start_state_sha256": ll.save_start_state(str(path), state)}
+        state = ll.load_start_state(plan)
+        env.reset(seed=seed + 1)  # leave the planned scene
+        with self.server.client(timeout_ms=20000) as client:
+            info = client.info()
+            kw = dict(instruction=task.language, seed=seed, max_steps=8, n_action_steps=8,
+                      action_keys=info["modality"]["action"], state_keys=info["modality"]["state"],
+                      video_keys=info["modality"]["video"], action_horizon=int(info["action_horizon"]),
+                      start_state=state, planned_frame_sha256=planned)
+            flat = ll.run_episode(env, client, mode="flat", subgoals=None, **kw)
+            sub = ll.run_episode(env, client, mode="subgoal", subgoals=SUBGOALS[:2], **kw)
+        for r in (flat, sub):
+            self.assertTrue(r["start_state_restored"])
+            self.assertEqual(r["start_frame_sha256"], planned)
+            self.assertTrue(r["start_frame_match"])
+            self.assertEqual(r["steps"], 8)
+        # and the sim itself is back where it was planned, fixtures included
+        obs, _ = ll.restore_start_state(env, state)
+        now = ll.capture_start_state(env)
+        for k in ll.START_STATE_FIELDS:
+            self.assertTrue(np.array_equal(now[k], state[k]), k)
+        self.assertEqual(ll.frame_sha256(obs["video.image"]), planned)
 
     def test_start_frame_hash_is_reproducible_and_seed_sensitive(self):
         a, _ = self.env.reset(seed=1007)

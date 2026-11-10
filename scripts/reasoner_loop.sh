@@ -286,6 +286,8 @@ out = [f"--metric=libero_success_rate_flat={s['libero_success_rate_flat']:.4f}",
        f"--metric=paired_flat_wins={s['paired']['flat_wins']}",
        f"--metric=loop_seconds={s['loop_seconds']}",
        f"--metric=max_episode_steps={s['max_episode_steps']}"]
+out += opt("start_frame_mismatches", s.get("start_frame_mismatches"))
+out += opt("start_state_restored", s.get("start_state_restored"))
 out += opt("mean_subgoal_count", s.get("mean_subgoal_count"))
 out += opt("mean_subgoals_issued", s.get("mean_subgoals_issued"))
 out += opt("reasoner_latency_ms", s.get("reasoner_latency_ms"))
@@ -306,6 +308,7 @@ out += [f"--param=policy={s['policy']}",
 print(f"FLAT={s['libero_success_rate_flat']:.4f}")
 print(f"SUBGOAL={s['libero_success_rate_subgoal']:.4f}")
 print(f"VRAM={vram['peak_allocated_gib']}")
+print(f"MISMATCHES={s.get('start_frame_mismatches', 'unknown')}")
 print("\n".join(out))
 PY
 )"
@@ -316,10 +319,15 @@ fi
 flat="$(sed -n 's/^FLAT=//p' <<<"$metrics")"
 subgoal="$(sed -n 's/^SUBGOAL=//p' <<<"$metrics")"
 vram="$(sed -n 's/^VRAM=//p' <<<"$metrics")"
+mismatches="$(sed -n 's/^MISMATCHES=//p' <<<"$metrics")"
 mapfile -t metric_args < <(grep -E '^--(metric|param)=' <<<"$metrics")
 
 echo
 echo "loop: libero_success_rate_flat=$flat libero_success_rate_subgoal=$subgoal vram_peak_gib=$vram"
+if [[ "$mismatches" != 0 ]]; then
+    echo "WARNING: start_frame_mismatches=$mismatches — that many episodes did not start on the planned frame;" \
+         "the rates include them (see matched_start in summary.json)" >&2
+fi
 echo "summary.json: $host_output/summary.json  episodes: $host_output/episodes/"
 scripts/track.sh log --run-name "$RUN_NAME" --phase 5 --status pass "${metric_args[@]}" \
     || echo "warn: tracking log failed — the loop result above still stands." >&2

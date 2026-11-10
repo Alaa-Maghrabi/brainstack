@@ -13,11 +13,12 @@ is driven (the two fit on the 5090 together — ~4 + ~6 GiB — but the GPU is s
 and sequencing costs nothing):
 
   plan  for every (task, episode seed): build the LIBERO env, reset with the
-        seed, save the start frame, ask the reasoner for subgoals through the
-        reasoner/subgoals.py prompt contract, judge the reply with its checks,
-        write <output>/plans.json (+ frames/*.png). Reasoner VRAM peak measured.
+        seed, save the start frame AND the simulator start state, ask the
+        reasoner for subgoals through the reasoner/subgoals.py prompt contract,
+        judge the reply with its checks, write <output>/plans.json
+        (+ frames/*.png, frames/*.state.npz). Reasoner VRAM peak measured.
   run   connect to the policy server (groot/policy_client.py, no torch), then for
-        every (task, seed) run BOTH modes from the same seeded reset:
+        every (task, seed) run BOTH modes from the same RESTORED start state:
           flat     the task instruction for the whole episode (the control)
           subgoal  the planned subgoals, one at a time, switched on a FIXED
                    step budget (below; no learned success detector)
@@ -30,10 +31,22 @@ remainder of the episode. `--steps-per-subgoal` overrides the budget. A switch
 therefore always lands on a chunk boundary (the instruction is read once per
 get_action). An episode ends at success or at max_episode_steps, as the eval.
 
-Seeds: episode e of task t resets with seed + 1000*t + e, reproducible (a seeded
-OffScreenRenderEnv reset returns the identical frame — probed). Both modes of a
-pair start from the same frame; each episode JSON carries the frame's sha256 and
-whether it matched the frame the reasoner planned from.
+Seeds and the start state: episode e of task t resets with seed + 1000*t + e, but
+the seed alone is NOT a reproducible start. LIBERO's reset re-samples object and
+fixture placements, and for libero_spatial task 4 (top drawer) two resets with
+the same seed give different scenes (measured: 5 of 10 episodes of the first GPU
+run started off the planned frame). So the plan phase saves, per (task, seed),
+the flattened MuJoCo state (time, qpos, qvel) AND model.body_pos/body_quat —
+LIBERO places fixtures (cabinet, stove) by writing the model's body poses, which
+the MuJoCo state does not contain; restoring qpos alone does not reproduce the
+frame. Restore rule (run_episode, BOTH modes): env.reset(seed) -> write the saved
+body poses -> set_init_state(saved state) -> re-render the observation -> hash
+the frame and compare it with the planned frame's sha256. Every episode JSON
+carries start_state_restored, start_frame_sha256, planned_frame_sha256 and
+start_frame_match; summary.json counts the episodes that did not start on the
+planned frame (start_frame_mismatches, with their keys) and repeats both rates
+over the pairs that did (matched_start). A mismatch is never scored silently. A
+plans.json whose plans carry no saved state (written before this rule) is refused.
 
 Which image: this runs in brainstack-groot (it has LIBERO, the ZMQ client deps
 and transformers 4.57.3, which imports the Qwen3-VL classes the planner needs),
@@ -153,6 +166,108 @@ def frame_sha256(frame) -> str:
     return hashlib.sha256(a.tobytes()).hexdigest()
 
 
+START_STATE_FIELDS = ("sim_state", "body_pos", "body_quat")
+
+
+def _sim_env(env):
+    """(LiberoEnv, its OffScreenRenderEnv) behind whatever gym wrappers gym.make added."""
+    lib = getattr(env, "unwrapped", env)
+    inner = getattr(lib, "_env", None)
+    if inner is None or not hasattr(inner, "set_init_state") or not hasattr(lib, "_process_observation"):
+        raise RuntimeError(f"{type(lib).__name__} exposes no simulator to save/restore a start state "
+                           "(needs ._env.set_init_state and ._process_observation, as upstream LiberoEnv)")
+    return lib, inner
+
+
+def capture_start_state(env) -> dict:
+    """What a restore needs to rebuild the scene the env is in right now.
+
+    sim_state = flattened MuJoCo state (time, qpos, qvel); body_pos/body_quat =
+    the model's body poses, because LIBERO positions fixtures by editing the
+    model, not qpos — without them a restored task-4 scene has its cabinet
+    somewhere else.
+    """
+    import numpy as np
+
+    _lib, inner = _sim_env(env)
+    model = inner.sim.model
+    return {"sim_state": np.array(inner.get_sim_state(), dtype=np.float64),
+            "body_pos": np.array(model.body_pos, dtype=np.float64),
+            "body_quat": np.array(model.body_quat, dtype=np.float64)}
+
+
+def restore_start_state(env, state: dict):
+    """Put the (already reset) env into a captured start state; returns the re-rendered (obs, info)."""
+    import numpy as np
+
+    lib, inner = _sim_env(env)
+    model = inner.sim.model
+    sim_state = np.asarray(state["sim_state"], dtype=np.float64)
+    current = np.asarray(inner.get_sim_state())
+    if sim_state.shape != current.shape:
+        raise RuntimeError(f"saved sim_state has shape {sim_state.shape}, this env's is {current.shape} — "
+                           "the plan was made for another task or LIBERO build")
+    for name in ("body_pos", "body_quat"):
+        saved, target = np.asarray(state[name], dtype=np.float64), getattr(model, name)
+        if saved.shape != np.asarray(target).shape:
+            raise RuntimeError(f"saved {name} has shape {saved.shape}, this env's is {np.asarray(target).shape} — "
+                               "the plan was made for another task or LIBERO build")
+        target[:] = saved
+    raw = inner.set_init_state(sim_state)  # set_state + forward + observables, LIBERO's own benchmark path
+    return lib._process_observation(raw), {"success": bool(inner.check_success())}
+
+
+def start_state_sha256(state: dict) -> str:
+    import numpy as np
+
+    h = hashlib.sha256()
+    for name in START_STATE_FIELDS:
+        a = np.ascontiguousarray(np.asarray(state[name], dtype=np.float64))
+        h.update(f"{name}{a.shape}".encode())
+        h.update(a.tobytes())
+    return h.hexdigest()
+
+
+def save_start_state(path: str, state: dict) -> str:
+    """Write the sidecar .npz next to the start-frame PNG; returns the state's sha256."""
+    import numpy as np
+
+    with open(path, "wb") as fh:
+        np.savez(fh, **{k: np.asarray(state[k], dtype=np.float64) for k in START_STATE_FIELDS})
+    return start_state_sha256(state)
+
+
+def load_start_state(plan: dict | None, plans_dir: str | None = None) -> dict | None:
+    """The saved start state of a plan entry, or None when the plan records none.
+
+    Looks at the recorded path, then at <plans_dir>/frames/<name> (a run dir that
+    was moved or is mounted elsewhere). A recorded state that is missing, or
+    whose sha256 is not the recorded one, raises: a start that cannot be
+    restored must not be replaced by a seed-only reset behind the caller's back.
+    """
+    import numpy as np
+
+    if not plan or not plan.get("start_state"):
+        return None
+    recorded = plan["start_state"]
+    candidates = [recorded]
+    if plans_dir:
+        candidates.append(os.path.join(plans_dir, "frames", os.path.basename(recorded)))
+    path = next((c for c in candidates if os.path.isfile(c)), None)
+    if path is None:
+        raise FileNotFoundError(f"saved start state not found (tried {candidates})")
+    with np.load(path) as z:
+        missing = [k for k in START_STATE_FIELDS if k not in z.files]
+        if missing:
+            raise ValueError(f"{path}: missing arrays {missing}")
+        state = {k: np.array(z[k], dtype=np.float64) for k in START_STATE_FIELDS}
+    want = plan.get("start_state_sha256")
+    got = start_state_sha256(state)
+    if want and want != got:
+        raise ValueError(f"{path}: sha256 {got[:12]} is not the planned {want[:12]}")
+    return state
+
+
 def build_observation(flat_obs: dict, instruction: str, *, video_keys: list[str], state_keys: list[str],
                       language_key: str = LANGUAGE_KEY) -> dict:
     """LiberoEnv's flat obs ('video.image', 'state.x', ...) -> the server's batched (B=1, T=1) observation.
@@ -195,9 +310,18 @@ def env_action(action: dict, step_in_chunk: int, action_keys: list[str]) -> dict
 def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str] | None, seed: int,
                 max_steps: int, n_action_steps: int, action_keys: list[str], state_keys: list[str],
                 video_keys: list[str], language_key: str = LANGUAGE_KEY, action_horizon: int | None = None,
-                steps_per_subgoal: int | None = None) -> dict:
+                steps_per_subgoal: int | None = None, start_state: dict | None = None,
+                planned_frame_sha256: str | None = None) -> dict:
     """One closed-loop episode. `env` is a LiberoEnv-like gym env (flat obs, info['success']);
-    `client` has get_action(observation) -> (action, info) and reset(). Duck-typed for the test."""
+    `client` has get_action(observation) -> (action, info) and reset(). Duck-typed for the test.
+
+    `start_state` (capture_start_state, saved by the plan phase) is restored after
+    the seeded reset and the observation re-rendered, so the episode starts from
+    the planned scene whatever the reset sampled. `planned_frame_sha256` is what
+    the start frame must hash to; the record's `start_frame_match` says whether it
+    did (False too when there was nothing to compare against). A mismatched
+    episode is still run and recorded — the caller counts it, it is not dropped.
+    """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
     if n_action_steps < 1:
@@ -212,6 +336,8 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
 
     t_start = time.perf_counter()
     obs, info = env.reset(seed=seed)
+    if start_state is not None:
+        obs, info = restore_start_state(env, start_state)
     try:
         client.reset()
     except Exception as exc:  # noqa: BLE001 — a reset failure is not an episode failure
@@ -274,7 +400,10 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
         "chunk_requests": len(latencies),
         "policy_latency_ms": round(statistics.median(latencies), 2) if latencies else None,
         "terminated_early": terminated_early,
+        "start_state_restored": start_state is not None,
         "start_frame_sha256": start_sha,
+        "planned_frame_sha256": planned_frame_sha256,
+        "start_frame_match": planned_frame_sha256 is not None and planned_frame_sha256 == start_sha,
         "wall_s": round(time.perf_counter() - t_start, 2),
     }
 
@@ -298,6 +427,11 @@ def summarize(episodes: list[dict], plans: dict | None = None) -> dict:
     losses = sum(1 for p in complete if p["flat"]["success"] and not p["subgoal"]["success"])
     same_start = sum(1 for p in complete
                      if p["flat"]["start_frame_sha256"] == p["subgoal"]["start_frame_sha256"])
+    # An episode whose start frame is not known to equal the planned one (restore
+    # failed to reproduce it, no saved state, no plan) is a mismatch: counted and
+    # named here, and left out of the `matched_start` rates below.
+    mismatched = [e for e in episodes if not e.get("start_frame_match")]
+    matched_pairs = [p for p in complete if all(p[m].get("start_frame_match") for m in MODES)]
     sub = by_mode["subgoal"]
     planned = [e for e in sub if not e.get("fallback_flat")]
     per_task: dict[int, dict] = {}
@@ -327,6 +461,20 @@ def summarize(episodes: list[dict], plans: dict | None = None) -> dict:
         "paired": {"complete_pairs": len(complete), "subgoal_wins": wins, "flat_wins": losses,
                    "same_start_frame": same_start},
         "start_frame_matches_plan": sum(1 for e in sub if e.get("start_frame_match")),
+        "start_state_restored": sum(1 for e in episodes if e.get("start_state_restored")),
+        "start_frame_mismatches": len(mismatched),
+        "start_frame_mismatches_flat": sum(1 for e in mismatched if e["mode"] == "flat"),
+        "start_frame_mismatches_subgoal": sum(1 for e in mismatched if e["mode"] == "subgoal"),
+        "start_frame_mismatch_episodes": [
+            f"{e.get('plan_key') or plan_key(e.get('task_id') or 0, e['seed'])}_{e['mode']}" for e in mismatched],
+        "matched_start": {
+            "note": "pairs whose flat AND subgoal episodes both started on the planned frame",
+            "pairs": len(matched_pairs),
+            "n_success_flat": sum(1 for p in matched_pairs if p["flat"]["success"]),
+            "n_success_subgoal": sum(1 for p in matched_pairs if p["subgoal"]["success"]),
+            "libero_success_rate_flat": rate([p["flat"] for p in matched_pairs]),
+            "libero_success_rate_subgoal": rate([p["subgoal"] for p in matched_pairs]),
+        },
         "per_task": [per_task[k] for k in sorted(per_task, key=lambda x: (x is None, x))],
     }
     return out
@@ -458,7 +606,7 @@ def plan_phase(args, suite, task_ids: list[int], out_dir: str) -> dict:
     frames_dir = os.path.join(out_dir, "frames")
     os.makedirs(frames_dir, exist_ok=True)
 
-    # 1. start frames, one seeded reset per episode, env built once per task
+    # 1. start frames + simulator start states, one seeded reset per episode, env built once per task
     entries = []
     t0 = time.perf_counter()
     for task_id in task_ids:
@@ -472,10 +620,17 @@ def plan_phase(args, suite, task_ids: list[int], out_dir: str) -> dict:
                 key = plan_key(task_id, seed)
                 path = os.path.join(frames_dir, f"{key}.png")
                 Image.fromarray(frame).save(path)
+                # The seed alone does not bring this scene back (task 4): save what does.
+                state = capture_start_state(env)
+                state_path = os.path.join(frames_dir, f"{key}.state.npz")
+                state_sha = save_start_state(state_path, state)
                 entries.append({"key": key, "task_id": task_id, "task_name": task.name, "instruction": task.language,
                                 "episode": ep, "seed": seed, "start_frame": path,
                                 "start_frame_sha256": frame_sha256(frame), "frame_size": list(frame.shape[:2]),
-                                "frame_std": round(float(frame.std()), 2)})
+                                "frame_std": round(float(frame.std()), 2),
+                                "start_state": state_path, "start_state_sha256": state_sha,
+                                "start_state_size": int(state["sim_state"].size),
+                                "start_state_bodies": int(state["body_pos"].shape[0])})
         finally:
             env.close()
         print(f"  frames: task {task_id:2d} x{args.episodes}  {task.language}", flush=True)
@@ -506,6 +661,8 @@ def plan_phase(args, suite, task_ids: list[int], out_dir: str) -> dict:
     doc = {
         "task_suite": args.task_suite, "task_ids": task_ids, "episodes_per_task": args.episodes, "seed": args.seed,
         "seed_rule": "seed + 1000*task_id + episode",
+        "start_state_rule": "frames/<key>.state.npz = MuJoCo sim state + model body_pos/body_quat after the seeded "
+                            "reset; the run phase restores it for both modes and checks the frame sha256",
         "reasoner": {"model": "Cosmos-Reason2-2B", "model_dir": args.reasoner_model, "revision": planner.revision,
                      "device": device, "dtype": "bfloat16" if device == "cuda" else "float32", "attn": "sdpa",
                      "max_new_tokens": args.max_new_tokens, "parameters_b": planner.parameters_b,
@@ -528,7 +685,8 @@ def plan_phase(args, suite, task_ids: list[int], out_dir: str) -> dict:
     return doc
 
 
-def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str) -> dict:
+def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str,
+              plans_dir: str | None = None) -> dict:
     sys.path.insert(0, GROOT_DIR)
     try:
         import policy_client as pc
@@ -546,6 +704,13 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str) -
     episodes_dir = os.path.join(out_dir, "episodes")
     os.makedirs(episodes_dir, exist_ok=True)
     plans = plans_doc.get("plans", {})
+    plans_dir = plans_dir or out_dir
+    stateless = sorted(k for k, p in plans.items() if not p.get("start_state"))
+    if stateless:
+        print(f"REFUSED: {len(stateless)}/{len(plans)} plans carry no saved start state (e.g. {stateless[0]}) — "
+              "this plans.json predates the restore rule and a seed-only reset is not reproducible; "
+              "re-run --phase plan (with --overwrite)", file=sys.stderr)
+        raise SystemExit(EXIT_PRECONDITION)
     t_start = time.time()
 
     with pc.PolicyClient(args.host, args.port, args.timeout_ms) as client:
@@ -578,6 +743,12 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str) -
                     seed = episode_seed(args.seed, task_id, ep)
                     plan = plans.get(plan_key(task_id, seed))
                     subs = plan_subgoals(plan)
+                    try:
+                        start_state = load_start_state(plan, plans_dir)
+                    except (OSError, ValueError) as exc:
+                        print(f"LOOP_FAILED: task {task_id} seed {seed}: start state: {exc}", file=sys.stderr)
+                        raise SystemExit(1)
+                    planned_sha = (plan or {}).get("start_frame_sha256")
                     for mode in modes:
                         try:
                             rec = run_episode(env, client, mode=mode, instruction=task.language,
@@ -585,7 +756,8 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str) -
                                               max_steps=max_steps, n_action_steps=args.n_action_steps,
                                               action_keys=action_keys, state_keys=state_keys, video_keys=video_keys,
                                               language_key=language_key, action_horizon=horizon,
-                                              steps_per_subgoal=args.steps_per_subgoal)
+                                              steps_per_subgoal=args.steps_per_subgoal,
+                                              start_state=start_state, planned_frame_sha256=planned_sha)
                         except (pc.PolicyClientError, pc.PolicyServerError) as exc:
                             print(f"LOOP_FAILED: task {task_id} seed {seed} {mode}: {exc}", file=sys.stderr)
                             raise SystemExit(1)
@@ -594,8 +766,6 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str) -
                                     "plan_valid": bool(plan and plan.get("valid")),
                                     "plan_checks": (plan or {}).get("checks"),
                                     "reasoner_latency_ms": (plan or {}).get("latency_ms"),
-                                    "start_frame_match": (bool(plan) and
-                                                          plan.get("start_frame_sha256") == rec["start_frame_sha256"]),
                                     "policy": info.get("policy"), "written_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
                         with open(os.path.join(episodes_dir, f"{rec['plan_key']}_{mode}.json"), "w") as fh:
                             json.dump(rec, fh, indent=2)
@@ -606,7 +776,7 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str) -
                         if rec.get("fallback_flat"):
                             extra = ", NO VALID PLAN -> flat"
                         print(f"  {tag} task {task_id:2d} seed {seed} {mode:7s} {rec['steps']:3d} steps{extra}"
-                              + ("" if rec["start_frame_match"] or mode == "flat" else "  [frame != planned]"),
+                              + ("" if rec["start_frame_match"] else "  [START FRAME != PLANNED]"),
                               flush=True)
             finally:
                 env.close()
@@ -652,6 +822,16 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str) -
           f"flat wins {summary['paired']['flat_wins']})")
     print(f"reasoner latency {summary['reasoner_latency_ms']} ms, policy {summary['policy_latency_ms']} ms, "
           f"peak VRAM {summary['vram']['peak_allocated_gib']} GiB, {summary['loop_seconds']} s")
+    n_bad = summary["start_frame_mismatches"]
+    if n_bad:
+        ms = summary["matched_start"]
+        print(f"WARNING: {n_bad}/{summary['episodes']} episodes did NOT start on the planned frame "
+              f"({', '.join(summary['start_frame_mismatch_episodes'][:6])}{' ...' if n_bad > 6 else ''}); "
+              f"the rates above include them. Matched pairs only: flat {ms['n_success_flat']}/{ms['pairs']}, "
+              f"subgoal {ms['n_success_subgoal']}/{ms['pairs']}", file=sys.stderr)
+    else:
+        print(f"start frames: all {summary['episodes']} episodes started on the planned frame "
+              f"({summary['start_state_restored']} from a restored state)")
     print(f"summary.json: {path}")
     print("LOOP_OK")
     return summary
@@ -698,6 +878,8 @@ def resolved_config(args) -> dict:
         "episodes_per_task": args.episodes, "modes": args.modes.split(","),
         "episodes_total": n_tasks * args.episodes * len(args.modes.split(",")),
         "seed": args.seed, "seed_rule": "seed + 1000*task_id + episode",
+        "start_state": "plan saves frames/<key>.state.npz (MuJoCo state + body poses); run restores it for both "
+                       "modes after the seeded reset and checks the start frame sha256",
         "max_episode_steps": max_steps, "n_action_steps": args.n_action_steps,
         "switching": {"rule": "fixed budget: largest multiple of n_action_steps <= max_steps/n_subgoals (min one "
                               "chunk); last subgoal keeps the remainder", "example_8_subgoals": example},
@@ -752,7 +934,7 @@ def main(argv=None) -> int:
             with open(plans_path) as fh:
                 plans_doc = json.load(fh)
         if args.phase in ("run", "all"):
-            run_phase(args, suite, task_ids, plans_doc, out_dir)
+            run_phase(args, suite, task_ids, plans_doc, out_dir, plans_dir=os.path.dirname(plans_path) or ".")
     except SystemExit as exc:
         return int(exc.code or 0)
     except Exception as exc:  # noqa: BLE001

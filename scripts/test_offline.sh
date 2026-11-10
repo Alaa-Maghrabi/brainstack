@@ -175,7 +175,8 @@ fi
 # 9. reasoner loop (in-image, TREE copy) — the real LiberoEnv (libero_spatial
 #    task 0, CPU osmesa) stepped by run_episode through the real ZMQ protocol to
 #    the stub policy of groot/test_policy_client_offline.py: the instruction
-#    switches at the budget, both modes start from the same seeded frame. Needs
+#    switches at the budget, both modes start from the same seeded frame; and
+#    task 4's saved start state restores the planned frame for both modes. Needs
 #    gr00t + LIBERO + the NFS model store (LIBERO assets), so it SKIPs without
 #    the groot image or the NFS mount.
 # --------------------------------------------------------------------------- #
@@ -188,7 +189,8 @@ elif rli_out="$(timeout 900 docker run --rm --platform linux/amd64 \
         -v "$repo_root/reasoner:/opt/brainstack-reasoner:ro" -v "$NAS_MODELS:/models:ro" \
         -e MUJOCO_GL=osmesa -e PYOPENGL_PLATFORM=osmesa \
         "$GROOT_IMAGE" python /opt/brainstack-reasoner/test_loop_offline.py 2>&1)" \
-     && printf '%s\n' "$rli_out" | grep -q '^  ok test_flat_and_subgoal_episodes_share_the_seeded_start_and_switch_once$'; then
+     && printf '%s\n' "$rli_out" | grep -q '^  ok test_flat_and_subgoal_episodes_share_the_seeded_start_and_switch_once$' \
+     && printf '%s\n' "$rli_out" | grep -q '^  ok test_saved_start_state_restores_the_planned_frame_for_both_modes_on_task_4$'; then
     pass "reasoner: test_loop_offline.py in-image (real LiberoEnv + stub server) ok — $(suite_summary "$rli_out")"
 else
     fail "reasoner: test_loop_offline.py in-image failed or the LiberoEnv case did not run in $GROOT_IMAGE"
