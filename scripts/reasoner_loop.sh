@@ -18,7 +18,19 @@
 #                            [--n-action-steps 8] [--max-new-tokens 512] [--mujoco-gl egl|osmesa]
 #                            [--port 8604] [--output DIR] [--run-name NAME] [--phase plan|run|all]
 #                            [--overwrite] [--video-dir DIR | --no-video] [--timeout SEC] [--dry-run]
+#   scripts/reasoner_loop.sh --recover [the options above]            (make reasoner.recover)
+#                            [--arms flat_failure,subgoal_failure,judge_replan,judge_control]
+#                            [--inject teleport|gripper_open] [--inject-trigger move|step] [--inject-step N]
+#                            [--inject-move-threshold M] [--inject-open-steps N] [--inject-settle-steps N]
+#                            [--judge-every K] [--judge-max-new-tokens N] [--max-replans N]
 #
+# --recover runs M5 criterion 3 instead (reasoner/recover_libero.py): the same three
+#   containers, but the run phase induces a failure mid-episode and keeps the reasoner
+#   loaded as success judge + re-planner. Output /checkpoints/reasoner/recover/<run dir>/
+#   <checkpoint name>, tracked run `reasoner-libero-recover`. The in-loop judge runs on the
+#   CPU (REASONER_JUDGE_DEVICE=cpu, the default): llama-server + GR00T + the reasoner do
+#   not fit the 5090 together. REASONER_JUDGE_DEVICE=cuda puts it beside the policy
+#   server; the summary's vram peak is then the measured sum.
 # --policy defaults to the 20k fine-tune's checkpoint-20000 (libero_spatial 0.92).
 # --output defaults to /checkpoints/reasoner/loop/<run dir>/<checkpoint name>.
 # --video-dir (container path) defaults to <output>/videos: one mp4 per episode and arm,
@@ -28,6 +40,7 @@
 #
 # GPU: llama-server holds ~26 GB of the 5090, so run the whole loop as ONE GPU job:
 #   robolab-job start reasoner-loop --gpu --dir <repo> -- make reasoner.loop
+#   robolab-job start reasoner-recover --gpu --dir <repo> -- make reasoner.recover
 # One GPU job at a time on this board. The reasoner tree is bind-mounted into the
 # container, so an edit to reasoner/loop_libero.py is live without an image build.
 #
@@ -49,9 +62,12 @@ SUITE="${REASONER_LOOP_SUITE:-libero_spatial}"
 SEED="${REASONER_LOOP_SEED:-7}"
 MUJOCO_GL="${REASONER_LOOP_MUJOCO_GL:-egl}"
 OUTPUT="${REASONER_LOOP_OUTPUT:-}"
-RUN_NAME="${REASONER_LOOP_RUN_NAME:-reasoner-libero-loop}"
+RUN_NAME="${REASONER_LOOP_RUN_NAME:-}"
 PHASE="all"
-TIMEOUT="${REASONER_LOOP_TIMEOUT:-10800}"
+TIMEOUT="${REASONER_LOOP_TIMEOUT:-}"
+JUDGE_DEVICE="${REASONER_JUDGE_DEVICE:-cpu}"
+RECOVER=0
+recover_extra=()
 READY_TIMEOUT="${GROOT_SERVE_READY_TIMEOUT:-900}"
 NAME="brainstack-groot-serve-loop"
 DRY_RUN=0
@@ -76,13 +92,32 @@ while [[ $# -gt 0 ]]; do
         --video-dir)  VIDEO_DIR="${2:-}"; shift 2 ;;
         --no-video)   NO_VIDEO=1; shift ;;
         --dry-run)    DRY_RUN=1; shift ;;
+        --recover)    RECOVER=1; shift ;;
+        --arms|--inject|--inject-trigger|--inject-step|--inject-move-threshold|--inject-open-steps|--inject-settle-steps|--judge-every|--judge-max-new-tokens|--max-replans)
+                      recover_extra+=("$1" "${2:-}"); shift 2 ;;
         --tasks|--max-episode-steps|--steps-per-subgoal|--n-action-steps|--max-new-tokens|--modes|--timeout-ms)
                       extra+=("$1" "${2:-}"); shift 2 ;;
-        -h|--help)    sed -n '2,36p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,48p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 [[ "$PORT" =~ ^[1-9][0-9]*$ && "$PORT" -le 65535 ]] || { echo "--port must be a TCP port (got '$PORT')" >&2; exit 2; }
+# The two loops this wrapper drives: the M5 loop (flat vs subgoal) and, with
+# --recover, M5 criterion 3 (induced failure + judge + re-plan).
+if [[ "$RECOVER" -eq 1 ]]; then
+    SCRIPT="recover_libero.py"; KIND="recover"; OK_WORD="REASONER_RECOVER_OK"
+    RUN_NAME="${RUN_NAME:-reasoner-libero-recover}"
+    TIMEOUT="${TIMEOUT:-28800}"   # a CPU judge call is seconds, and there are several per episode
+    case "$JUDGE_DEVICE" in cpu|cuda|auto) ;; *) echo "REASONER_JUDGE_DEVICE must be cpu, cuda or auto (got '$JUDGE_DEVICE')" >&2; exit 2 ;; esac
+    extra+=("${recover_extra[@]}")
+else
+    SCRIPT="loop_libero.py"; KIND="loop"; OK_WORD="REASONER_LOOP_OK"
+    RUN_NAME="${RUN_NAME:-reasoner-libero-loop}"
+    TIMEOUT="${TIMEOUT:-10800}"
+    if [[ ${#recover_extra[@]} -gt 0 ]]; then
+        echo "${recover_extra[0]} belongs to the recovery loop — add --recover (make reasoner.recover)" >&2; exit 2
+    fi
+fi
 for v in EPISODES TIMEOUT; do
     [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || { echo "$v must be a positive integer (got '${!v}')" >&2; exit 2; }
 done
@@ -97,8 +132,8 @@ if [[ -z "$OUTPUT" ]]; then
     ck="$(basename "$p")"
     run="$(basename "$(dirname "$p")")"
     case "$run" in
-        .|"") OUTPUT="/checkpoints/reasoner/loop/${ck:-policy}" ;;
-        *)    OUTPUT="/checkpoints/reasoner/loop/$run/$ck" ;;
+        .|"") OUTPUT="/checkpoints/reasoner/$KIND/${ck:-policy}" ;;
+        *)    OUTPUT="/checkpoints/reasoner/$KIND/$run/$ck" ;;
     esac
 fi
 host_output="${OUTPUT/#\/checkpoints/$NAS_CHECKPOINTS}"
@@ -136,6 +171,9 @@ docker image inspect "$IMAGE" >/dev/null 2>&1; check $? "image $IMAGE" "make gro
 [[ -f "$host_policy/config.json" ]]; check $? "policy $POLICY (config.json)" "a checkpoint-N dir written by make groot.train"
 [[ -f "$repo_root/reasoner/loop_libero.py" && -f "$repo_root/reasoner/subgoal_plan.py" && -f "$repo_root/reasoner/subgoals.py" ]]
 check $? "reasoner/loop_libero.py + subgoal_plan.py + subgoals.py" "git checkout"
+if [[ "$RECOVER" -eq 1 ]]; then
+    [[ -f "$repo_root/reasoner/recover_libero.py" ]]; check $? "reasoner/recover_libero.py" "git checkout"
+fi
 if [[ "$OVERWRITE" -eq 0 && -f "$host_output/summary.json" ]]; then
     check 1 "output $OUTPUT has no summary.json yet" "pass --overwrite or --output <dir>"
 else
@@ -156,7 +194,7 @@ fi
 gpu_ok=1
 if [[ "$DRY_RUN" -eq 1 ]]; then
     docker run --rm --gpus all "$IMAGE" true >/dev/null 2>&1 && gpu_ok=0
-    check $gpu_ok "GPU attachable (--gpus all)" "run as a GPU job: robolab-job start reasoner-loop --gpu --dir $repo_root -- make reasoner.loop"
+    check $gpu_ok "GPU attachable (--gpus all)" "run as a GPU job: robolab-job start reasoner-$KIND --gpu --dir $repo_root -- make reasoner.$KIND"
 fi
 
 common=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
@@ -176,18 +214,26 @@ loop_args=(--output "$OUTPUT" --task-suite "$SUITE" --episodes "$EPISODES" --see
 # Per-episode mp4s: default <output>/videos (decided in loop_libero.py), --no-video turns them off.
 if [[ "$NO_VIDEO" -eq 1 ]]; then loop_args+=(--no-video)
 elif [[ -n "$VIDEO_DIR" ]]; then loop_args+=(--video-dir "$VIDEO_DIR"); fi
-plan_cmd=(docker "${common[@]}" "$IMAGE" python /opt/brainstack-reasoner/loop_libero.py
+plan_cmd=(docker "${common[@]}" "$IMAGE" python "/opt/brainstack-reasoner/$SCRIPT"
           --phase plan --require-device cuda "${loop_args[@]}")
+# The recovery run keeps the reasoner loaded as the in-loop judge; its device goes in
+# as an env var (the lab's docker shim refuses a literal --device token).
+run_env=()
+[[ "$RECOVER" -eq 1 ]] && run_env=(-e REASONER_JUDGE_DEVICE="$JUDGE_DEVICE")
 serve_cmd=(bash scripts/groot_serve.sh --policy "$POLICY" --port "$PORT" --name "$NAME" --detach)
-run_cmd=(docker "${common[@]}" --network host "$IMAGE" python /opt/brainstack-reasoner/loop_libero.py
+run_cmd=(docker "${common[@]}" "${run_env[@]}" --network host "$IMAGE" python "/opt/brainstack-reasoner/$SCRIPT"
          --phase run --host 127.0.0.1 --port "$PORT" --ready-timeout "$READY_TIMEOUT" "${loop_args[@]}")
 
 echo
 echo "run:      $RUN_NAME (phase 5) -> $OUTPUT"
 echo "policy:   $POLICY  (server $NAME on 127.0.0.1:$PORT)"
-echo "env:      $SUITE · $EPISODES episodes PER TASK · modes flat + subgoal · seed $SEED · MUJOCO_GL=$MUJOCO_GL ${extra[*]:-}"
+if [[ "$RECOVER" -eq 1 ]]; then
+    echo "env:      $SUITE · $EPISODES episodes PER TASK · induced failure, judge on $JUDGE_DEVICE, re-plan · seed $SEED · MUJOCO_GL=$MUJOCO_GL ${extra[*]:-}"
+else
+    echo "env:      $SUITE · $EPISODES episodes PER TASK · modes flat + subgoal · seed $SEED · MUJOCO_GL=$MUJOCO_GL ${extra[*]:-}"
+fi
 echo "phase:    $PHASE"
-if [[ "$NO_VIDEO" -eq 1 ]]; then echo "videos:   off (--no-video)"; else echo "videos:   ${VIDEO_DIR:-$OUTPUT/videos}  (taskNN_seedS_{flat,subgoal}.mp4)"; fi
+if [[ "$NO_VIDEO" -eq 1 ]]; then echo "videos:   off (--no-video)"; else echo "videos:   ${VIDEO_DIR:-$OUTPUT/videos}  (taskNN_seedS_<arm>.mp4)"; fi
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo
     echo "dry run — nothing executed. The commands, in order:"
@@ -201,7 +247,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     else
         echo "all preconditions met"
     fi
-    echo "GPU job: robolab-job start reasoner-loop --gpu --dir $repo_root -- make reasoner.loop ARGS=\"--policy $POLICY\""
+    echo "GPU job: robolab-job start reasoner-$KIND --gpu --dir $repo_root -- make reasoner.$KIND ARGS=\"--policy $POLICY\""
     echo "DRY_RUN_OK"
     exit 0
 fi
@@ -221,8 +267,8 @@ echo "GPU: attaching (--gpus all)"
 
 mkdir -p logs
 slug="$(basename "$(dirname "$OUTPUT")")_$(basename "$OUTPUT")"
-log="logs/reasoner_loop_${slug}.log"
-server_log="logs/reasoner_loop_${slug}_server.log"
+log="logs/reasoner_${KIND}_${slug}.log"
+server_log="logs/reasoner_${KIND}_${slug}_server.log"
 echo "log:      $log  (server: $server_log)"
 started="$(date +%s)"
 
@@ -258,7 +304,11 @@ fi
 
 # ---------------------------------------------------------------------- run
 echo
-echo "== 3/3 run: flat + subgoal episodes against 127.0.0.1:$PORT -> $OUTPUT/summary.json"
+if [[ "$RECOVER" -eq 1 ]]; then
+    echo "== 3/3 run: failure + judge + re-plan arms against 127.0.0.1:$PORT -> $OUTPUT/summary.json"
+else
+    echo "== 3/3 run: flat + subgoal episodes against 127.0.0.1:$PORT -> $OUTPUT/summary.json"
+fi
 timeout "$TIMEOUT" "${run_cmd[@]}" 2>&1 | tee -a "$log"
 rc=${PIPESTATUS[0]}
 if [[ $rc -ne 0 || ! -f "$host_output/summary.json" ]]; then
@@ -281,6 +331,20 @@ if os.path.getmtime(path) < started:
     print(f"MISMATCH {path} was not written by this run", file=sys.stderr); sys.exit(3)
 s = json.load(open(path))
 vram = s.get("vram") or {}
+if s.get("recovery"):
+    # M5 criterion 3 (reasoner/recover_libero.py): the summary carries its own flat metric table.
+    t = s.get("tracking") or {}
+    metrics, params = t.get("metrics") or {}, t.get("params") or {}
+    missing = [f"success_rate_{a}" for a in s.get("arms") or ["?"] if f"success_rate_{a}" not in metrics]
+    if missing:
+        print(f"MISMATCH summary lacks {missing} — every arm must have run", file=sys.stderr); sys.exit(3)
+    if not vram.get("measured"):
+        print("MISMATCH vram was not measured — refusing to log a loop without it", file=sys.stderr); sys.exit(3)
+    print("HEADLINE=" + " ".join(f"{a}={metrics[f'success_rate_{a}']:.4f}" for a in s["arms"]))
+    print(f"VRAM={vram['peak_allocated_gib']}")
+    print(f"MISMATCHES={s.get('start_frame_mismatches', 'unknown')}")
+    print("\n".join([f"--metric={k}={v}" for k, v in metrics.items()] + [f"--param={k}={v}" for k, v in params.items()]))
+    sys.exit(0)
 if s.get("libero_success_rate_flat") is None or s.get("libero_success_rate_subgoal") is None:
     print("MISMATCH summary lacks one of the two success rates — both modes must have run", file=sys.stderr); sys.exit(3)
 if not vram.get("measured"):
@@ -316,6 +380,8 @@ out += [f"--param=policy={s['policy']}",
         f"--param=mujoco_gl={s['mujoco_gl']}",
         f"--param=harness={s['harness']}",
         "--param=finetuned=true"]
+print(f"HEADLINE=libero_success_rate_flat={s['libero_success_rate_flat']:.4f} "
+      f"libero_success_rate_subgoal={s['libero_success_rate_subgoal']:.4f}")
 print(f"FLAT={s['libero_success_rate_flat']:.4f}")
 print(f"SUBGOAL={s['libero_success_rate_subgoal']:.4f}")
 print(f"VRAM={vram['peak_allocated_gib']}")
@@ -334,7 +400,8 @@ mismatches="$(sed -n 's/^MISMATCHES=//p' <<<"$metrics")"
 mapfile -t metric_args < <(grep -E '^--(metric|param)=' <<<"$metrics")
 
 echo
-echo "loop: libero_success_rate_flat=$flat libero_success_rate_subgoal=$subgoal vram_peak_gib=$vram"
+headline="$(sed -n 's/^HEADLINE=//p' <<<"$metrics")"
+echo "$KIND: $headline vram_peak_gib=$vram"
 if [[ "$mismatches" != 0 ]]; then
     echo "WARNING: start_frame_mismatches=$mismatches — that many episodes did not start on the planned frame;" \
          "the rates include them (see matched_start in summary.json)" >&2
@@ -344,5 +411,9 @@ scripts/track.sh log --run-name "$RUN_NAME" --phase 5 --status pass "${metric_ar
     || echo "warn: tracking log failed — the loop result above still stands." >&2
 
 echo
-echo "REASONER_LOOP_OK: flat $flat vs subgoal $subgoal on $SUITE ($EPISODES episodes per task)"
+if [[ "$RECOVER" -eq 1 ]]; then
+    echo "$OK_WORD: $headline on $SUITE ($EPISODES episodes per task)"
+else
+    echo "$OK_WORD: flat $flat vs subgoal $subgoal on $SUITE ($EPISODES episodes per task)"
+fi
 exit 0

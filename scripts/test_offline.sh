@@ -13,7 +13,10 @@
 #               reasoner/test_loop_offline.py (host: the M5 loop's switching rule,
 #               episode runner on fakes, summary, wrapper; in brainstack-groot with
 #               the NFS model store mounted: the real LiberoEnv on osmesa stepped
-#               through the real ZMQ protocol to a stub policy)
+#               through the real ZMQ protocol to a stub policy) and
+#               reasoner/test_recover_offline.py (M5 criterion 3 — host: failure
+#               injector, judge + re-plan flow, summary, wrapper --recover; in
+#               brainstack-groot: the injector and the arms on the real LiberoEnv)
 #   groot       scripts/test_groot_wrappers.py (host, shimmed docker),
 #               groot/test_libero_v3_offline.py inside brainstack-groot (the
 #               LeRobot-v3 bridge the fine-tune reads the NFS dataset through) and
@@ -128,6 +131,19 @@ else
 fi
 
 # --------------------------------------------------------------------------- #
+# 5c. reasoner recovery (host) — M5 criterion 3: the failure injector on a fake
+#     simulator, the re-plannable feed, the judge + re-plan flow through
+#     run_episode, summarize(), the CLI and scripts/reasoner_loop.sh --recover
+#     with docker/track.sh shimmed. Never SKIPs (the in-image cases skip here).
+# --------------------------------------------------------------------------- #
+if rr_out="$(timeout 300 python3 reasoner/test_recover_offline.py 2>&1)"; then
+    pass "reasoner: test_recover_offline.py ok — $(suite_summary "$rr_out")"
+else
+    fail "reasoner: test_recover_offline.py failed"
+    printf '%s\n' "$rr_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
 # 6. groot (host) — train/eval wrapper logic: run names, metrics, the blocked
 #    path for the gated backbone, the fresh-artifact guard. Never SKIPs.
 # --------------------------------------------------------------------------- #
@@ -214,6 +230,31 @@ elif rli_out="$(timeout 900 docker run --rm --platform linux/amd64 \
 else
     fail "reasoner: test_loop_offline.py in-image failed or the LiberoEnv case did not run in $GROOT_IMAGE"
     printf '%s\n' "$rli_out" | grep -v 'robosuite WARNING\|task orders' | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 9b. reasoner recovery (in-image, TREE copy) — M5 criterion 3 on the real
+#     LiberoEnv (libero_spatial task 0, CPU osmesa): the failure injector puts
+#     the real bowl back through its free joint and the frame follows; the drop
+#     after a reset does not fire the move trigger; the four arms run from the
+#     same restored start through the real ZMQ protocol to the stub policy, with
+#     a scripted judge. Same needs and SKIPs as check 9.
+# --------------------------------------------------------------------------- #
+if ! timeout 60 docker image inspect "$GROOT_IMAGE" >/dev/null 2>&1; then
+    skip "reasoner: $GROOT_IMAGE not built yet (make groot.build) — recovery integration test"
+elif [ ! -d "$NAS_MODELS/libero-assets" ]; then
+    skip "reasoner: $NAS_MODELS/libero-assets not on NFS (make models.pull NAME=libero-assets) — recovery integration test"
+elif rri_out="$(timeout 900 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/reasoner:/opt/brainstack-reasoner:ro" -v "$NAS_MODELS:/models:ro" \
+        -e MUJOCO_GL=osmesa -e PYOPENGL_PLATFORM=osmesa \
+        "$GROOT_IMAGE" python /opt/brainstack-reasoner/test_recover_offline.py 2>&1)" \
+     && printf '%s\n' "$rri_out" | grep -q '^  ok test_teleport_puts_the_real_target_object_back_and_the_frame_follows$' \
+     && printf '%s\n' "$rri_out" | grep -q '^  ok test_real_drop_after_the_reset_does_not_fire_the_move_trigger$' \
+     && printf '%s\n' "$rri_out" | grep -q '^  ok test_recovery_arms_on_a_real_env_through_the_stub_server$'; then
+    pass "reasoner: test_recover_offline.py in-image (real LiberoEnv + stub server) ok — $(suite_summary "$rri_out")"
+else
+    fail "reasoner: test_recover_offline.py in-image failed or the LiberoEnv cases did not run in $GROOT_IMAGE"
+    printf '%s\n' "$rri_out" | grep -v 'robosuite WARNING\|task orders' | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #
