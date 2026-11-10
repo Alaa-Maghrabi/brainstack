@@ -1,0 +1,109 @@
+{
+  "generated_by": "scripts/z1_gripper_collision.py",
+  "commit": "f10d1c6add85785542fed20fc5e3b4e66a13f64b",
+  "method": "mesh cut along link X at x_cuts, triangles clipped to each slab, one axis-aligned bounding box per slab, rounded to 0.1 mm; xyz = box centre, size = full extents, metres, link frame",
+  "meshes": {
+    "z1_GripperStator.STL": {
+      "url": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/f10d1c6add85785542fed20fc5e3b4e66a13f64b/robots/z1_description/meshes/collision/z1_GripperStator.STL",
+      "sha256": "21ca5e0f19bfed466eb6a2239707edeeab463b8c2e4790c1c56bd51c4564ad18",
+      "triangles": 43404
+    },
+    "z1_GripperMover.STL": {
+      "url": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/f10d1c6add85785542fed20fc5e3b4e66a13f64b/robots/z1_description/meshes/collision/z1_GripperMover.STL",
+      "sha256": "f7be5778c0c82a04ebc3fe7403d6f8b5ec70d2620b356914a19dc1859a6879e1",
+      "triangles": 23052
+    }
+  },
+  "links": {
+    "gripperStator": {
+      "mesh": "z1_GripperStator.STL",
+      "x_cuts": [
+        0.083,
+        0.119
+      ],
+      "boxes": [
+        {
+          "xyz": [
+            0.038,
+            0.0,
+            -0.002
+          ],
+          "size": [
+            0.09,
+            0.082,
+            0.0689
+          ]
+        },
+        {
+          "xyz": [
+            0.101,
+            0.0,
+            -0.0236
+          ],
+          "size": [
+            0.036,
+            0.082,
+            0.0257
+          ]
+        },
+        {
+          "xyz": [
+            0.134,
+            0.0,
+            -0.0215
+          ],
+          "size": [
+            0.03,
+            0.0732,
+            0.0249
+          ]
+        }
+      ]
+    },
+    "gripperMover": {
+      "mesh": "z1_GripperMover.STL",
+      "x_cuts": [
+        0.02,
+        0.07
+      ],
+      "boxes": [
+        {
+          "xyz": [
+            -0.0005,
+            0.0,
+            0.0026
+          ],
+          "size": [
+            0.041,
+            0.082,
+            0.0472
+          ]
+        },
+        {
+          "xyz": [
+            0.045,
+            0.0,
+            0.0083
+          ],
+          "size": [
+            0.05,
+            0.082,
+            0.0359
+          ]
+        },
+        {
+          "xyz": [
+            0.085,
+            0.0,
+            0.0058
+          ],
+          "size": [
+            0.03,
+            0.0732,
+            0.0295
+          ]
+        }
+      ]
+    }
+  }
+}
