@@ -48,6 +48,15 @@ planned frame (start_frame_mismatches, with their keys) and repeats both rates
 over the pairs that did (matched_start). A mismatch is never scored silently. A
 plans.json whose plans carry no saved state (written before this rule) is refused.
 
+Induced failure, success judge and re-plan (M5 criterion 3) are NOT in this
+file: reasoner/recover_libero.py (`make reasoner.recover`) runs its arms through
+this file's run_episode — `feed=` replaces the instruction feed with one whose
+plan can be replaced mid-episode, `hooks=` is called at the start, before each
+policy request, on each action, after each env step and at the end (the failure
+injector, the judge, the re-plan) — and through run_cli/build_parser, plan_phase
+and the start-state restore unchanged. With neither argument run_episode is the
+loop described above, step for step.
+
 Which image: this runs in brainstack-groot (it has LIBERO, the ZMQ client deps
 and transformers 4.57.3, which imports the Qwen3-VL classes the planner needs),
 with the reasoner/ tree mounted at /opt/brainstack-reasoner. See reasoner/README.md.
@@ -302,7 +311,7 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
                 max_steps: int, n_action_steps: int, action_keys: list[str], state_keys: list[str],
                 video_keys: list[str], language_key: str = LANGUAGE_KEY, action_horizon: int | None = None,
                 steps_per_subgoal: int | None = None, start_state: dict | None = None,
-                planned_frame_sha256: str | None = None, recorder=None) -> dict:
+                planned_frame_sha256: str | None = None, recorder=None, feed=None, hooks=None) -> dict:
     """One closed-loop episode. `env` is a LiberoEnv-like gym env (flat obs, info['success']);
     `client` has get_action(observation) -> (action, info) and reset(). Duck-typed for the test.
 
@@ -316,8 +325,20 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
     `recorder` (EpisodeVideo-like: add(obs, caption_lines)) gets one frame per env
     step, taken just before the step — so its frame count equals `steps`. In the
     subgoal arm the caption carries the active subgoal and the step counter.
+
+    `feed` replaces the arm's InstructionFeed (same at/caption/record interface) —
+    the recovery loop passes one whose plan can be replaced mid-episode. `hooks`
+    is how that loop gets into this one stepping loop instead of copying it
+    (reasoner/recover_libero.py, all methods required):
+      start(env, obs)               after the reset/restore
+      before_chunk(env, step, obs)  before each policy request (the judge, the re-plan)
+      action(step, env_action)      -> the action to execute (a forced-open gripper)
+      after_step(env, step, obs)    after each non-final env step -> a re-rendered obs
+                                    or None (the failure injector)
+      finish(env, step, obs, success) -> dict merged into the record
     """
-    feed = sp.InstructionFeed(mode, instruction, subgoals, max_steps, n_action_steps, steps_per_subgoal)
+    if feed is None:
+        feed = sp.InstructionFeed(mode, instruction, subgoals, max_steps, n_action_steps, steps_per_subgoal)
 
     t_start = time.perf_counter()
     obs, info = env.reset(seed=seed)
@@ -328,12 +349,16 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
     except Exception as exc:  # noqa: BLE001 — a reset failure is not an episode failure
         print(f"  warn: policy reset failed: {exc}", file=sys.stderr)
     start_sha = frame_sha256(obs["video.image"])
+    if hooks is not None:
+        hooks.start(env, obs)
     success = bool(info.get("success", False)) if isinstance(info, dict) else False
     success_step = 0 if success else None
     step = 0
     latencies: list[float] = []
     terminated_early = False
     while step < max_steps and not success:
+        if hooks is not None:
+            hooks.before_chunk(env, step, obs)
         idx, text = feed.at(step)
         observation = build_observation(obs, text, video_keys=video_keys, state_keys=state_keys,
                                         language_key=language_key)
@@ -351,7 +376,10 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
                 break
             if recorder is not None:
                 recorder.add(obs, feed.caption(idx, text, step + 1))
-            obs, _reward, done, truncated, info = env.step(env_action(action, t, action_keys))
+            act = env_action(action, t, action_keys)
+            if hooks is not None:
+                act = hooks.action(step, act)
+            obs, _reward, done, truncated, info = env.step(act)
             step += 1
             if info.get("success", False):
                 success, success_step = True, step
@@ -359,10 +387,16 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
             if done or truncated:
                 terminated_early = True
                 break
+            if hooks is not None:
+                changed = hooks.after_step(env, step, obs)
+                if changed is not None:
+                    obs = changed
         if terminated_early:
             break
+    extra = hooks.finish(env, step, obs, bool(success)) if hooks is not None else {}
     return {
         **feed.record(),
+        **extra,
         "seed": int(seed),
         "success": bool(success),
         "success_step": success_step,
@@ -691,8 +725,10 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str,
 
 
 # --------------------------------------------------------------------------- #
-def parse_args(argv=None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def build_parser(description: str | None = None) -> argparse.ArgumentParser:
+    """The loop's options; reasoner/recover_libero.py adds its own to the same parser."""
+    ap = argparse.ArgumentParser(description=description or __doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--output", required=True, help="run dir (NFS): plans.json, frames/, episodes/, summary.json")
     ap.add_argument("--phase", choices=["plan", "run", "all"], default="all")
     ap.add_argument("--task-suite", default="libero_spatial", choices=SUITES)
@@ -720,7 +756,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--timeout-ms", type=int, default=60000)
     ap.add_argument("--ready-timeout", type=float, default=900.0)
     ap.add_argument("--dry-run", action="store_true", help="print the resolved configuration and exit (no GPU)")
-    return ap.parse_args(argv)
+    return ap
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    return build_parser().parse_args(argv)
 
 
 def resolve_video_dir(args, out_dir: str) -> str | None:
@@ -750,12 +790,17 @@ def resolved_config(args) -> dict:
 
 
 def main(argv=None) -> int:
-    args = parse_args(argv)
+    return run_cli(parse_args(argv), run_phase, resolved_config)
+
+
+def run_cli(args, run_phase_fn, config_fn) -> int:
+    """Preconditions, the plan phase, then `run_phase_fn` — the CLI body this loop and the
+    recovery loop (reasoner/recover_libero.py, its own run phase and dry-run config) share."""
     if args.episodes < 1 or args.n_action_steps < 1:
         print("--episodes and --n-action-steps must be >= 1", file=sys.stderr)
         return EXIT_PRECONDITION
     if args.dry_run:
-        print(json.dumps(resolved_config(args), indent=2))
+        print(json.dumps(config_fn(args), indent=2))
         print("DRY_RUN_OK")
         return 0
 
@@ -795,7 +840,7 @@ def main(argv=None) -> int:
             with open(plans_path) as fh:
                 plans_doc = json.load(fh)
         if args.phase in ("run", "all"):
-            run_phase(args, suite, task_ids, plans_doc, out_dir, plans_dir=os.path.dirname(plans_path) or ".")
+            run_phase_fn(args, suite, task_ids, plans_doc, out_dir, plans_dir=os.path.dirname(plans_path) or ".")
     except SystemExit as exc:
         return int(exc.code or 0)
     except Exception as exc:  # noqa: BLE001
