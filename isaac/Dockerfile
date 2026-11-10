@@ -66,7 +66,9 @@ RUN mkdir -p /opt/brainstack
 COPY --chown=isaac-sim:isaac-sim \
      trivial_scene.py z1_harvest.py z1_urdf.py lerobot_writer.py \
      domain_randomization.py frames.py sim_arrays.py push_task.py test_harvest_offline.py \
-     test_z1_cache_offline.py z1_scene.py /opt/brainstack/
+     test_z1_cache_offline.py \
+     z1_scene.py z1_eval.py eval_loop.py policy_wire.py smolvla_server.py \
+     test_eval_offline.py /opt/brainstack/
 COPY --chown=isaac-sim:isaac-sim assets /opt/brainstack/assets
 
 # The harvest writes LeRobot v3.0 datasets, which are parquet. pandas and
@@ -81,6 +83,10 @@ COPY --chown=isaac-sim:isaac-sim assets /opt/brainstack/assets
 # from here. Nothing below is a compiled dependency of numpy.
 # pillow is here for the same reason: the harvest saves one RGB frame per episode
 # as a PNG, which is what the world-model smokes condition on.
+# imageio-ffmpeg is the eval's mp4 encoder (`make isaac.eval` writes one video
+# per episode): a pure-python wheel around a bundled static ffmpeg, so H.264 /
+# yuv420p files that play in a browser. Kit's own OpenCV only has `mp4v`, which
+# eval_loop.Mp4Writer falls back to when this package is absent.
 RUN /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps \
         pyarrow==21.0.0 \
         pandas==2.2.3 \
@@ -88,7 +94,8 @@ RUN /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps \
         pytz==2024.2 \
         tzdata==2024.2 \
         six==1.16.0 \
-        pillow==11.0.0
+        pillow==11.0.0 \
+        imageio-ffmpeg==0.6.0
 
 # The six cache paths scripts/isaac_scene.sh and scripts/isaac_harvest.sh mount as
 # named volumes. Named volumes are the right choice there — they inherit the image
