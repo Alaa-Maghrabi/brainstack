@@ -5,8 +5,8 @@
 # harvest or the Isaac image runs it, and it is the only thing here that
 # touches the network.
 #
-#   scripts/z1_gripper_vendor.sh            # --check: diff against the vendored files
-#   scripts/z1_gripper_vendor.sh --write    # rewrite the vendored files
+#   bash scripts/z1_gripper_vendor.sh            # --check: diff against the vendored files
+#   bash scripts/z1_gripper_vendor.sh --write    # rewrite the vendored files
 #
 # What it produces (see isaac/assets/z1/PROVENANCE.md):
 #   isaac/assets/z1/z1_gripper.urdf.fragment   the lines ROS `xacro` adds to its
