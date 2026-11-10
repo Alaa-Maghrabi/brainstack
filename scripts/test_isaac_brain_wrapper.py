@@ -264,7 +264,8 @@ class WrapperTest(unittest.TestCase):
         (out / "summary.json").write_text("{}")
         p = self.run_wrapper("--output", "/checkpoints/isaac/brain/mine", "--overwrite")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn(f"--artifact={out}/summary.json", self.read("track.args").splitlines())
+        # the path track.py sees: track.sh mounts the NFS store at /checkpoints in its container
+        self.assertIn("--artifact=/checkpoints/isaac/brain/mine/summary.json", self.read("track.args").splitlines())
 
     # -------------------------------------------------------- checkpoint
     def test_checkpoint_is_planned_before_it_is_served_and_served_before_it_is_run(self):

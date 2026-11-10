@@ -529,7 +529,9 @@ if [[ "$mismatches" != 0 ]]; then
 fi
 grep -E "^  (summary|videos): " "$log" | tail -2
 # summary.json rides along as the run's artifact wherever this shell can read NFS.
-[[ -r "$host_output/summary.json" ]] && metric_args+=("--artifact=$host_output/summary.json")
+# track.sh runs track.py in a container with the NFS store at /checkpoints, so the
+# path it is handed is the CONTAINER one (the host path does not exist in there).
+[[ -r "$host_output/summary.json" ]] && metric_args+=("--artifact=$OUTPUT/summary.json")
 scripts/track.sh log --run-name "$run_name" --phase 5 --status pass "${metric_args[@]}" \
     || echo "warn: tracking log failed — the result above still stands." >&2
 
