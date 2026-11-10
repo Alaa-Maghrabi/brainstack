@@ -14,7 +14,8 @@ networking only for the run against a real server); the expert stub needing no
 server; --arms flat skipping the plan; the retry on Kit's exit 139 only; a
 failed step stopping the ones after it; the tracked run (phase 5, both rates);
 the refusal to log a run that lacks a rate; bad arguments; --dry-run running
-nothing but the fakes.
+nothing but the fakes; the default of >= 5 episodes per instruction (and the
+refusal of a run whose image ignored it); summary.json attached to the tracked run.
 """
 import json
 import os
@@ -74,7 +75,7 @@ exit "${FAKE_SERVE_RC:-0}"
 
 
 def payload(flat=0.8, subgoal=0.6, arms=("flat", "subgoal"), harness=0, mismatches=0, policy="expert",
-            split="id", vram=5.951):
+            split="id", vram=5.951, per_instruction=5, episodes=11):
     metrics = {"sim_pick_place_episodes": 10, "start_frame_mismatches": mismatches}
     for arm, rate in (("flat", flat), ("subgoal", subgoal)):
         if arm not in arms:
@@ -89,7 +90,8 @@ def payload(flat=0.8, subgoal=0.6, arms=("flat", "subgoal"), harness=0, mismatch
         "run_name": f"isaac-brain-{policy}-{split}", "metrics": metrics,
         "tags": {"split": split, "policy": policy, "policy_kind": "expert", "task": "pick_place",
                  "sim": "isaac-z1", "arms": "+".join(arms)},
-        "params": {"policy_path": "expert", "episodes": 5, "output": "/checkpoints/isaac/brain/x"}})
+        "params": {"policy_path": "expert", "episodes": episodes, "per_instruction_min": per_instruction,
+                   "output": "/checkpoints/isaac/brain/x"}})
 
 
 def _exe(path, text):
@@ -159,8 +161,10 @@ class WrapperTest(unittest.TestCase):
             self.assertEqual(envs["Z1_BRAIN_POLICY"], "expert")
             self.assertEqual(envs["Z1_BRAIN_POLICY_LABEL"], "expert")
             self.assertEqual(envs["Z1_BRAIN_ARMS"], "flat,subgoal")
-            self.assertEqual((envs["Z1_BRAIN_EPISODES"], envs["Z1_BRAIN_SPLIT"], envs["Z1_BRAIN_SEED"]),
+            # the default asks for >= 5 episodes of EVERY instruction, not for a fixed total
+            self.assertEqual((envs["Z1_BRAIN_PER_INSTRUCTION"], envs["Z1_BRAIN_SPLIT"], envs["Z1_BRAIN_SEED"]),
                              ("5", "id", "0"))
+            self.assertNotIn("Z1_BRAIN_EPISODES", envs)
             self.assertEqual(envs["Z1_BRAIN_OUTPUT"], "/checkpoints/isaac/brain/expert_id_seed0")
             # Unset knobs are not forwarded: brain_loop.py owns the defaults.
             for unset in ("Z1_BRAIN_FRAMES", "Z1_BRAIN_OVERWRITE", "Z1_BRAIN_VIDEO", "Z1_BRAIN_POLICY_HOST",
@@ -192,6 +196,9 @@ class WrapperTest(unittest.TestCase):
         self.assertIn("--tag=policy=expert", track)
         self.assertIn("flat=0.8000 subgoal=0.6000", p.stdout)
         self.assertIn("BRAIN_OK: flat 0.8000 vs subgoal 0.6000", p.stdout)
+        self.assertIn("(11 episodes, run isaac-brain-expert-id", p.stdout, "the count the RUN reported")
+        self.assertIn("episodes=>=5 per instruction", p.stdout)
+        self.assertFalse([a for a in track if a.startswith("--artifact")], "no summary.json readable here")
         self.assertIn("summary: /checkpoints/isaac/brain/x/summary.json", p.stdout)
         self.assertTrue((self.tmp / "logs" / "isaac_brain_expert_id_seed0.log").exists())
 
@@ -215,11 +222,49 @@ class WrapperTest(unittest.TestCase):
             envs = self.envs(phase)
             for k, v in want.items():
                 self.assertEqual(envs.get(k), v, (phase, k))
+            self.assertNotIn("Z1_BRAIN_PER_INSTRUCTION", envs, "--episodes is the exact count")
         plan = self.read("plan.args")
         self.assertIn("--frames /checkpoints/isaac/brain/mine/frames.json", plan)
         self.assertIn("--max-new-tokens 256", plan)
         self.assertEqual(self.read("track.args").splitlines()[2], "my-run")
         self.assertIn("videos:  off", p.stdout)
+
+    # ---------------------------------------------------- episode count
+    def test_per_instruction_reaches_every_isaac_container_and_excludes_episodes(self):
+        p = self.run_wrapper("--per-instruction", "2", FAKE_TRACKING=payload(per_instruction=2, episodes=4))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for phase in ("frames", "run"):
+            self.assertEqual(self.envs(phase)["Z1_BRAIN_PER_INSTRUCTION"], "2")
+            self.assertNotIn("Z1_BRAIN_EPISODES", self.envs(phase))
+        self.assertIn("(4 episodes, run", p.stdout)
+        shutil.rmtree(self.fake); self.fake.mkdir()
+        for args in (["--per-instruction", "2", "--episodes", "4"], ["--per-instruction", "0"],
+                     ["--per-instruction", ""], ["--episodes", ""]):
+            p = self.run_wrapper(*args)
+            self.assertEqual(p.returncode, 2, args)
+            self.assertEqual(self.order(), [], args)
+        # the environment spelling works too, and an exact count from the environment wins the default
+        p = self.run_wrapper(Z1_BRAIN_EPISODES="3", FAKE_TRACKING=payload(per_instruction="none", episodes=3))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.envs("run")["Z1_BRAIN_EPISODES"], "3")
+        self.assertNotIn("Z1_BRAIN_PER_INSTRUCTION", self.envs("run"))
+
+    def test_a_run_that_ignored_per_instruction_is_not_logged(self):
+        # what an image built before the knob existed does: runs its own 5 episodes, reports no minimum
+        stale = json.loads(payload())
+        del stale["params"]["per_instruction_min"]
+        p = self.run_wrapper(FAKE_TRACKING=json.dumps(stale))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("make isaac.build", p.stderr)
+        self.assertIsNone(self.read("track.args"))
+
+    def test_summary_json_is_the_tracked_runs_artifact_when_it_can_be_read(self):
+        out = self.ck / "isaac/brain/mine"
+        out.mkdir(parents=True)
+        (out / "summary.json").write_text("{}")
+        p = self.run_wrapper("--output", "/checkpoints/isaac/brain/mine", "--overwrite")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn(f"--artifact={out}/summary.json", self.read("track.args").splitlines())
 
     # -------------------------------------------------------- checkpoint
     def test_checkpoint_is_planned_before_it_is_served_and_served_before_it_is_run(self):
@@ -409,6 +454,7 @@ class WrapperTest(unittest.TestCase):
         self.assertIn(f"scripts/groot_serve.sh --policy {CKPT} --port {port}", p.stdout)
         self.assertIn("preconditions not met (2)", p.stdout)
         self.assertIn("robolab-job start isaac-brain --gpu", p.stdout)
+        self.assertIn(f'ARGS="--policy {CKPT} --episodes 1 --split id"', p.stdout)
         self.assertIn("DRY_RUN_OK", p.stdout)
 
     def test_dry_run_prefers_the_image_copy_and_rejects_a_bad_config(self):
@@ -419,6 +465,8 @@ class WrapperTest(unittest.TestCase):
         self.assertIn("/opt/brainstack-reasoner:ro", dry)
         self.assertNotIn("--gpus", dry)
         self.assertIn("all preconditions met", p.stdout)
+        self.assertIn("-e Z1_BRAIN_PER_INSTRUCTION=5", dry, "the dry run draws the default's episodes")
+        self.assertIn('ARGS="--policy expert --per-instruction 5 --split id"', p.stdout)
         self.assertNotIn("serve:", p.stdout, "the expert stub has no serve step")
         p = self.run_wrapper("--frames", "0", "--dry-run", FAKE_MISSING="brainstack-isaac:latest")
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)

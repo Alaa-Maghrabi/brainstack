@@ -133,6 +133,7 @@ class BrainConfig:
     label: str = EXPERT
     arms: tuple = ARMS
     episodes: int = 5
+    per_instruction: int | None = None   # when set, `episodes` was derived from it (episodes_for)
     split: str = "id"
     run_seed: int = dr.EVAL_SEED_BASE
     seed_source: str = "default"
@@ -189,6 +190,20 @@ def parse_layout(text: str | None) -> tuple:
     return tuple(out)
 
 
+def episodes_for(split: str, run_seed: int, per_instruction: int, limit: int = 400) -> int:
+    """The smallest N for which the first N seeded episodes hold at least
+    `per_instruction` episodes of EVERY instruction. The variant is part of each
+    episode's seeded draw, so a fixed count cannot promise that; this one is a
+    pure function of (split, run seed), so every phase's container agrees on it."""
+    counts = {text: 0 for text in ppt.INSTRUCTIONS}
+    for episode in range(limit):
+        counts[dr.sample_eval(split, run_seed, episode, n_cubes=2, task=TASK)["instruction"]] += 1
+        if min(counts.values()) >= per_instruction:
+            return episode + 1
+    raise ValueError(f"Z1_BRAIN_PER_INSTRUCTION={per_instruction}: {limit} seeded episodes do not hold that "
+                     f"many of every instruction ({counts})")
+
+
 def resolve_config(environ=None) -> BrainConfig:
     """`Z1_BRAIN_*` -> a validated `BrainConfig`. Raises ValueError on a bad
     value rather than running something other than what was asked for."""
@@ -231,12 +246,18 @@ def resolve_config(environ=None) -> BrainConfig:
         raise ValueError(str(exc).replace(dr.EVAL_SEED_ENV, "Z1_BRAIN_SEED")) from exc
     policy = get("Z1_BRAIN_POLICY", EXPERT)
     steps_per_subgoal = get("Z1_BRAIN_STEPS_PER_SUBGOAL")
+    per_instruction = integer("Z1_BRAIN_PER_INSTRUCTION", 1, 1) if get("Z1_BRAIN_PER_INSTRUCTION") else None
+    if per_instruction is not None and get("Z1_BRAIN_EPISODES"):
+        raise ValueError("Z1_BRAIN_PER_INSTRUCTION and Z1_BRAIN_EPISODES are both set: give the exact episode "
+                         "count or the per-instruction minimum, not both")
     cfg = BrainConfig(
         phase=phase,
         policy=policy,
         label=re.sub(r"[^A-Za-z0-9._-]+", "-", get("Z1_BRAIN_POLICY_LABEL")) or policy_label(policy),
         arms=arms,
-        episodes=integer("Z1_BRAIN_EPISODES", 5, 1),
+        episodes=(episodes_for(split, run_seed, per_instruction) if per_instruction is not None
+                  else integer("Z1_BRAIN_EPISODES", 5, 1)),
+        per_instruction=per_instruction,
         split=split,
         run_seed=run_seed,
         seed_source=seed_source,
@@ -765,6 +786,7 @@ def summarize(cfg: BrainConfig, records: list, plans_doc: dict | None = None, wa
         "split": cfg.split,
         "seed": {"run_seed": cfg.run_seed, "index": cfg.seed_index, "source": cfg.seed_source},
         "episodes_requested": cfg.episodes,
+        "per_instruction_min": cfg.per_instruction,
         "episodes": len(records),
         "frames": cfg.frames, "fps": cfg.fps, "n_action_steps": cfg.n_action_steps,
         "steps_per_subgoal_override": cfg.steps_per_subgoal,
@@ -852,7 +874,9 @@ def tracking_payload(cfg: BrainConfig, summary: dict) -> dict:
         "metrics": metrics,
         "tags": {"split": cfg.split, "policy": cfg.label, "policy_kind": cfg.policy_kind,
                  "task": TASK, "sim": "isaac-z1", "arms": "+".join(cfg.arms)},
-        "params": {"policy_path": cfg.policy, "episodes": cfg.episodes, "frames": cfg.frames,
+        "params": {"policy_path": cfg.policy, "episodes": cfg.episodes,
+                   "per_instruction_min": "none" if cfg.per_instruction is None else cfg.per_instruction,
+                   "frames": cfg.frames,
                    "fps": cfg.fps, "n_action_steps": cfg.n_action_steps,
                    "switching": "fixed-budget" + ("" if cfg.steps_per_subgoal is None
                                                   else f"={cfg.steps_per_subgoal}"),
@@ -1126,7 +1150,9 @@ def plan_scenes(cfg: BrainConfig) -> dict:
 def describe(cfg: BrainConfig, log=print) -> None:
     """The plan for `cfg`: what would run, on which scenes, where it would be written."""
     log(f"config: policy={cfg.policy} (label {cfg.label}, {cfg.policy_kind}) arms={','.join(cfg.arms)} "
-        f"split={cfg.split} episodes={cfg.episodes} frames={cfg.frames} fps={cfg.fps} "
+        f"split={cfg.split} episodes={cfg.episodes}"
+        + (f" (the first that hold >= {cfg.per_instruction} of every instruction)" if cfg.per_instruction else "")
+        + f" frames={cfg.frames} fps={cfg.fps} "
         f"execute {cfg.n_action_steps} actions per chunk")
     log(f"eval seed: index {cfg.seed_index} -> run seed {cfg.run_seed} ({cfg.seed_source}; "
         f"Z1_BRAIN_SEED, the eval namespace >= {dr.EVAL_SEED_BASE}, never a harvest seed)")

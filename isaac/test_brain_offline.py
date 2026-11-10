@@ -201,6 +201,31 @@ def test_config_reads_every_knob_and_rejects_bad_values():
         assert "Z1_BRAIN_SEED" in str(exc) and "Z1_EVAL_SEED" not in str(exc)
 
 
+def test_per_instruction_minimum_picks_the_episode_count_from_the_seeded_draws():
+    for split, index, n in (("id", 0, 5), ("shift", 0, 5), ("id", 3, 2), ("id", 0, 1)):
+        env = {"Z1_BRAIN_SPLIT": split, "Z1_BRAIN_SEED": str(index), "Z1_BRAIN_PER_INSTRUCTION": str(n)}
+        cfg = loop.resolve_config(env)
+        assert cfg.per_instruction == n and cfg.episodes >= n * len(ppt.INSTRUCTIONS)
+
+        def counts(episodes):
+            seen = [loop.sample(cfg, e)["instruction"] for e in range(episodes)]
+            return [seen.count(text) for text in ppt.INSTRUCTIONS]
+        # enough of every instruction, and not one episode more than that takes
+        assert min(counts(cfg.episodes)) >= n, (split, index, counts(cfg.episodes))
+        assert min(counts(cfg.episodes - 1)) < n
+        # every phase's container resolves the same count from the same environment
+        assert loop.resolve_config(dict(env, Z1_BRAIN_PHASE="frames")).episodes == cfg.episodes
+        assert loop.plan_scenes(cfg)["episodes"] == cfg.episodes
+    # the exact count stays what it was, and the two cannot be mixed
+    assert loop.resolve_config({"Z1_BRAIN_EPISODES": "7"}).per_instruction is None
+    assert _raises(ValueError, loop.resolve_config, {"Z1_BRAIN_EPISODES": "7", "Z1_BRAIN_PER_INSTRUCTION": "5"})
+    assert _raises(ValueError, loop.resolve_config, {"Z1_BRAIN_PER_INSTRUCTION": "0"})
+    pair = [_record(0, "flat", loop.SUCCESS), _record(0, "subgoal", loop.SUCCESS)]
+    summary = loop.summarize(cfg, pair)
+    assert summary["per_instruction_min"] == 1 and summary["tracking"]["params"]["per_instruction_min"] == 1
+    assert loop.summarize(_cfg(), pair)["tracking"]["params"]["per_instruction_min"] == "none"
+
+
 def test_scenes_are_the_evals_seeded_pick_place_draws():
     cfg = _cfg(split="shift", run_seed=dr.eval_run_seed(2))
     a, b = loop.sample(cfg, 1), loop.sample(cfg, 1)

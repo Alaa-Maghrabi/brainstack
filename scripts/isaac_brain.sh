@@ -18,7 +18,7 @@
 #   then the server is stopped and the summary's metrics are logged (phase 5).
 #
 #   scripts/isaac_brain.sh [--policy expert|/checkpoints/...] [--embodiment TAG]
-#                          [--episodes 5] [--split id|shift] [--seed INDEX]
+#                          [--per-instruction 5 | --episodes N] [--split id|shift] [--seed INDEX]
 #                          [--arms flat,subgoal] [--frames N] [--fps N]
 #                          [--n-action-steps 8] [--steps-per-subgoal N]
 #                          [--state-layout key:dim,...] [--max-new-tokens 512]
@@ -31,6 +31,9 @@
 #
 # --policy expert (default) runs the scripted pick-and-place expert as the policy:
 #   no GR00T server, the harness check. A checkpoint path is served by step 3.
+# --per-instruction N (default 5) runs the first seeded episodes that hold at least
+#   N of EVERY instruction (the instruction is part of each episode's seeded draw,
+#   so the total is a little over 2N); --episodes N runs exactly N instead.
 # --arms flat skips steps 1 and 2 (nothing to plan).
 # --output (container path) defaults to /checkpoints/isaac/brain/<label>_<split>_seed<index>.
 # --dry-run runs the WHOLE pipeline on fakes (isaac/brain_loop.py --dry-run: a
@@ -58,7 +61,9 @@ NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
 REASONER_MODEL="${REASONER_MODEL:-/models/cosmos-reason2-2b}"
 POLICY="${Z1_BRAIN_POLICY:-expert}"
 EMBODIMENT="${Z1_BRAIN_EMBODIMENT:-NEW_EMBODIMENT}"
-EPISODES="${Z1_BRAIN_EPISODES:-5}"
+# Exactly N episodes, or (the default) as many as hold PER_INSTRUCTION of each instruction.
+EPISODES="${Z1_BRAIN_EPISODES:-}"
+PER_INSTRUCTION="${Z1_BRAIN_PER_INSTRUCTION:-}"
 SPLIT="${Z1_BRAIN_SPLIT:-id}"
 SEED="${Z1_BRAIN_SEED:-0}"
 ARMS="${Z1_BRAIN_ARMS:-flat,subgoal}"
@@ -94,7 +99,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --policy)     POLICY="${2:-}"; shift 2 ;;
         --embodiment) EMBODIMENT="${2:-}"; shift 2 ;;
-        --episodes)   EPISODES="${2:-}"; shift 2 ;;
+        --episodes)   EPISODES="${2:-}"; [[ -n "$EPISODES" ]] || EPISODES=invalid; shift 2 ;;
+        --per-instruction) PER_INSTRUCTION="${2:-}"; [[ -n "$PER_INSTRUCTION" ]] || PER_INSTRUCTION=invalid; shift 2 ;;
         --split)      SPLIT="${2:-}"; shift 2 ;;
         --seed)       SEED="${2:-}"; shift 2 ;;
         --arms)       ARMS="${2:-}"; shift 2 ;;
@@ -120,7 +126,7 @@ while [[ $# -gt 0 ]]; do
         --timeout)    TIMEOUT="${2:-}"; shift 2 ;;
         --attempts)   ATTEMPTS="${2:-}"; shift 2 ;;
         --dry-run)    DRY_RUN=1; shift ;;
-        -h|--help)    sed -n '2,46p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,49p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -130,7 +136,19 @@ case "$PHASE" in frames|plan|run|all) ;; *) echo "--phase must be frames, plan, 
 case "$ARMS" in flat,subgoal|subgoal,flat|flat|subgoal) ;;
     *) echo "--arms must be flat,subgoal or one of them, got '$ARMS'" >&2; exit 2 ;; esac
 [[ -n "$POLICY" ]] || { echo "--policy needs 'expert' or a checkpoint path" >&2; exit 2; }
-for v in EPISODES TIMEOUT ATTEMPTS MAX_NEW_TOKENS; do
+if [[ -n "$EPISODES" && -n "$PER_INSTRUCTION" ]]; then
+    echo "--episodes (exactly N) and --per-instruction (at least N of each instruction) exclude each other" >&2
+    exit 2
+fi
+[[ -z "$EPISODES" && -z "$PER_INSTRUCTION" ]] && PER_INSTRUCTION=5
+if [[ -n "$EPISODES" ]]; then
+    count_var=EPISODES; count_env="Z1_BRAIN_EPISODES=$EPISODES"
+    count_flag="--episodes $EPISODES"; count_say="episodes=$EPISODES"
+else
+    count_var=PER_INSTRUCTION; count_env="Z1_BRAIN_PER_INSTRUCTION=$PER_INSTRUCTION"
+    count_flag="--per-instruction $PER_INSTRUCTION"; count_say="episodes=>=$PER_INSTRUCTION per instruction"
+fi
+for v in "$count_var" TIMEOUT ATTEMPTS MAX_NEW_TOKENS; do
     [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || { echo "$v must be a positive integer (got '${!v}')" >&2; exit 2; }
 done
 [[ "$SEED" =~ ^[0-9]+$ ]] || { echo "--seed must be a non-negative integer (the eval seed index), got '$SEED'" >&2; exit 2; }
@@ -176,7 +194,7 @@ host_reasoner="${REASONER_MODEL/#\/models/$NAS_CHECKPOINTS/models}"
 
 # The run's configuration, as the Isaac containers (and the dry run) read it.
 envs=("Z1_BRAIN_POLICY=$POLICY" "Z1_BRAIN_POLICY_LABEL=$LABEL" "Z1_BRAIN_ARMS=$ARMS"
-      "Z1_BRAIN_EPISODES=$EPISODES" "Z1_BRAIN_SPLIT=$SPLIT" "Z1_BRAIN_SEED=$SEED"
+      "$count_env" "Z1_BRAIN_SPLIT=$SPLIT" "Z1_BRAIN_SEED=$SEED"
       "Z1_BRAIN_OUTPUT=$OUTPUT")
 [[ -n "$FRAMES" ]] && envs+=("Z1_BRAIN_FRAMES=$FRAMES")
 [[ -n "$FPS" ]] && envs+=("Z1_BRAIN_FPS=$FPS")
@@ -249,7 +267,7 @@ slug="$(printf '%s' "${LABEL}_${SPLIT}_seed${SEED}" | tr -c 'A-Za-z0-9._-' '-' |
 log="logs/isaac_brain_${slug#-}.log"
 server_log="${log%.log}_server.log"
 
-echo "brain:   policy=$POLICY ($kind) arms=$ARMS split=$SPLIT episodes=$EPISODES frames=${FRAMES:-<300>} seed index=$SEED"
+echo "brain:   policy=$POLICY ($kind) arms=$ARMS split=$SPLIT $count_say frames=${FRAMES:-<300>} seed index=$SEED"
 echo "output:  $OUTPUT  (frames.json, plans.json, episodes/, videos/, summary.json)"
 echo "phase:   $PHASE"
 case "$VIDEO" in 0|false|no|off) echo "videos:  off (--no-video)" ;; *) echo "videos:  one mp4 per episode and arm, ${CAMERA_RES:-512x512} + caption strip" ;; esac
@@ -339,7 +357,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     else
         echo "all preconditions met"
     fi
-    echo "GPU job: robolab-job start isaac-brain --gpu --dir $repo_root -- make isaac.brain ARGS=\"--policy $POLICY --episodes $EPISODES --split $SPLIT\""
+    echo "GPU job: robolab-job start isaac-brain --gpu --dir $repo_root -- make isaac.brain ARGS=\"--policy $POLICY $count_flag --split $SPLIT\""
     echo "DRY_RUN_OK"
     exit 0
 fi
@@ -460,9 +478,9 @@ fi
 # from the log, not from NFS, so this also works where the shell cannot see NFS.
 payload="$(grep "^BRAIN_TRACKING: " "$log.attempt" | tail -1)"
 rm -f "$log.attempt"
-track_args="$(python3 - "$payload" "$RUN_NAME" "$ARMS" <<'PY'
+track_args="$(python3 - "$payload" "$RUN_NAME" "$ARMS" "$PER_INSTRUCTION" <<'PY'
 import json, sys
-line, run_name, arms = sys.argv[1], sys.argv[2], sys.argv[3].split(",")
+line, run_name, arms, per_instruction = sys.argv[1], sys.argv[2], sys.argv[3].split(","), sys.argv[4]
 if not line.startswith("BRAIN_TRACKING: "):
     print("no BRAIN_TRACKING line in the run's output", file=sys.stderr); sys.exit(3)
 p = json.loads(line[len("BRAIN_TRACKING: "):])
@@ -472,7 +490,13 @@ for arm in arms:
 for required in ("split", "policy"):
     if not p["tags"].get(required):
         print(f"BRAIN_TRACKING carries no {required} tag", file=sys.stderr); sys.exit(3)
+# An image built before --per-instruction existed ignores it and runs its own 5 episodes.
+if per_instruction and str(p["params"].get("per_instruction_min")) != per_instruction:
+    print(f"the run did not apply --per-instruction {per_instruction} (it reports "
+          f"{p['params'].get('per_instruction_min')!r}) — stale image? run 'make isaac.build'", file=sys.stderr)
+    sys.exit(3)
 print(f"RUN_NAME={run_name or p['run_name']}")
+print(f"EPISODES={p['params'].get('episodes', '?')}")
 for arm in ("flat", "subgoal"):
     rate = p["metrics"].get(f"sim_pick_place_success_rate_{arm}")
     print(f"{arm.upper()}={'not-run' if rate is None else format(rate, '.4f')}")
@@ -489,6 +513,7 @@ if [[ $? -ne 0 ]]; then
     exit 1
 fi
 run_name="$(sed -n 's/^RUN_NAME=//p' <<<"$track_args")"
+episodes_run="$(sed -n 's/^EPISODES=//p' <<<"$track_args")"
 flat="$(sed -n 's/^FLAT=//p' <<<"$track_args")"
 subgoal="$(sed -n 's/^SUBGOAL=//p' <<<"$track_args")"
 harness="$(sed -n 's/^HARNESS=//p' <<<"$track_args")"
@@ -503,9 +528,11 @@ if [[ "$mismatches" != 0 ]]; then
     echo "WARNING: start_frame_mismatches=$mismatches — that many episodes did not start on the planned frame; the rates include them" >&2
 fi
 grep -E "^  (summary|videos): " "$log" | tail -2
+# summary.json rides along as the run's artifact wherever this shell can read NFS.
+[[ -r "$host_output/summary.json" ]] && metric_args+=("--artifact=$host_output/summary.json")
 scripts/track.sh log --run-name "$run_name" --phase 5 --status pass "${metric_args[@]}" \
     || echo "warn: tracking log failed — the result above still stands." >&2
 
 echo
-echo "BRAIN_OK: flat $flat vs subgoal $subgoal on the Z1 pick-and-place task ($EPISODES episodes, run $run_name, $(( $(date +%s) - started )) s)"
+echo "BRAIN_OK: flat $flat vs subgoal $subgoal on the Z1 pick-and-place task ($episodes_run episodes, run $run_name, $(( $(date +%s) - started )) s)"
 exit 0
