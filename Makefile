@@ -45,7 +45,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         lerobot.build lerobot.smoke lerobot.shell lerobot.eval lerobot.train \
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell wm.rollout.sim \
         openvla.build openvla.smoke openvla.shell \
-        groot.build groot.smoke groot.shell groot.train groot.eval groot.test \
+        groot.build groot.smoke groot.shell groot.train groot.finetune_z1 groot.eval groot.test \
         groot.serve groot.serve.check \
         reasoner.build reasoner.smoke reasoner.test reasoner.shell reasoner.loop \
         isaac.check isaac.build isaac.check.own isaac.shell \
@@ -154,6 +154,9 @@ groot.smoke: ## GR00T N1.7-3B: one synthetic obs -> one action chunk -> NFS + tr
 groot.train: ## Fine-tune GR00T N1.7 on lerobot/libero (GPU) -> checkpoint on NFS + tracking
 	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_train.sh $(ARGS)
 
+groot.finetune_z1: ## Fine-tune GR00T N1.7 on the Z1 pick-and-place harvest as a NEW embodiment (GPU) -> checkpoint on NFS + tracking
+	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_train.sh --recipe z1 $(ARGS)
+
 groot.eval: ## Closed-loop LIBERO eval of a GR00T checkpoint (GPU) -> success rate + tracking
 	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_eval.sh $(ARGS)
 
@@ -163,11 +166,13 @@ groot.serve: ## GR00T policy server on 127.0.0.1:8604 (GPU, ZMQ REQ/REP) — ARG
 groot.serve.check: ## Start the server, send one real LIBERO obs, assert the chunk shape, stop it -> tracking (GPU)
 	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_serve_check.sh $(ARGS)
 
-groot.test: ## Offline: v3 bridge + policy-server protocol (in-image, on the TREE copies) + wrapper logic (host)
+groot.test: ## Offline: v3 bridge + policy-server protocol + Z1 embodiment (in-image, the last two on the TREE copies) + wrapper logic (host)
 	docker run --rm --platform linux/amd64 $(GROOT_IMAGE) \
 		python /opt/brainstack/test_libero_v3_offline.py
 	docker run --rm --platform linux/amd64 -v $(CURDIR)/groot:/opt/brainstack-tree:ro $(GROOT_IMAGE) \
 		python /opt/brainstack-tree/test_policy_client_offline.py
+	docker run --rm --platform linux/amd64 -v $(CURDIR)/groot:/opt/brainstack-tree:ro $(GROOT_IMAGE) \
+		python /opt/brainstack-tree/test_z1_v3_offline.py
 	@python3 scripts/test_groot_wrappers.py
 
 groot.shell: ## Interactive shell in the GR00T image, NFS mounted

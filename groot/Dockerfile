@@ -176,13 +176,17 @@ PY
 
 COPY smoke_groot.py groot_common.py libero_v3.py finetune_libero.py eval_libero.py \
      serve_policy.py policy_client.py serve_check.py libero_observation.py \
-     test_libero_v3_offline.py test_policy_client_offline.py /opt/brainstack/
+     z1_v3.py finetune_z1.py z1_observation.py \
+     test_libero_v3_offline.py test_policy_client_offline.py test_z1_v3_offline.py /opt/brainstack/
 
 # The v3 bridge, end to end, on a synthetic dataset — fails the build, not a GPU run.
 RUN python /opt/brainstack/test_libero_v3_offline.py
 # The policy-server protocol: client framing byte-identical to upstream's
 # MsgSerializer, the server loop over a stub policy, the real-observation loader.
 RUN python /opt/brainstack/test_policy_client_offline.py
+# The Z1 embodiment: modality config, the inline-PNG loader, relative-action
+# statistics, the served observation — on a synthetic harvest-shaped dataset.
+RUN python /opt/brainstack/test_z1_v3_offline.py
 
 # The policy server (serve_policy.py). Published on the host as 127.0.0.1:8604 only.
 EXPOSE 8604
