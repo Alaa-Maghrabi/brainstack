@@ -87,71 +87,15 @@ simulation_app = SimulationApp({"headless": True})
 import numpy as np  # noqa: E402
 
 import domain_randomization as dr  # noqa: E402
-from frames import _blank  # noqa: E402
 import policy_wire  # noqa: E402
 import push_task as pt  # noqa: E402
-from sim_arrays import as_float32, physics_backend  # noqa: E402
+from sim_arrays import physics_backend  # noqa: E402
 import z1_scene as scene  # noqa: E402
 import z1_urdf  # noqa: E402
 
 ASSET_CACHE = os.environ.get("Z1_ASSET_CACHE", "/checkpoints/isaac/assets/z1")
 MESH_ROOT = os.environ.get("Z1_MESH_ROOT") or None
 PHYSICS_BACKEND, PHYSICS_DEVICE = physics_backend(os.environ.get("Z1_EVAL_PHYSICS_DEVICE", ""))
-RESET_WARMUP = 8   # rendered frames after every reset, as the harvest's rest frame
-
-
-class Z1PushEnv:
-    """The scene behind `eval_loop.run_episode`: reset = the harvest's
-    randomize-in-place + home, step = one recorded frame of PhysX with the last
-    substep rendered, so the frame and the state describe the same instant."""
-
-    def __init__(self, world, z1, cubes, ground_material, light, marker, camera,
-                 home, joints, gripper: bool, steps_per_frame: int) -> None:
-        self.world, self.z1, self.cubes = world, z1, cubes
-        self.ground_material, self.light, self.marker = ground_material, light, marker
-        self.camera, self._home, self.joints, self.gripper = camera, home, joints, gripper
-        self.steps_per_frame = steps_per_frame
-        self.home = as_float32(home)
-        self.to_device = scene.device_mover(PHYSICS_BACKEND, PHYSICS_DEVICE)
-
-    def measure(self) -> dict:
-        n = len(self.joints)
-        return {"joint_positions": as_float32(self.z1.get_joint_positions())[:n],
-                "joint_velocities": as_float32(self.z1.get_joint_velocities())[:n],
-                "cube_0": scene.pose7(self.cubes[0]),
-                "cube_1": scene.pose7(self.cubes[1])}
-
-    def reset(self, randomization: dict, warmup_budget: int):
-        scene.apply_randomization(self.world, randomization, self.cubes,
-                                  self.ground_material, self.light, self.marker)
-        self.world.reset()
-        if self.gripper:  # the reset re-parsed the USD's importer gains
-            scene.set_gripper_drive(self.z1, self.joints, PHYSICS_BACKEND, PHYSICS_DEVICE)
-        scene.home_arm(self.z1, self._home)
-        for _ in range(RESET_WARMUP):
-            self.world.step(render=True)
-        rgb, extra = self.camera.get_rgb(), 0
-        while _blank(rgb) and extra < warmup_budget:
-            self.world.step(render=True)
-            rgb, extra = self.camera.get_rgb(), extra + 1
-        if extra and not _blank(rgb):
-            print(f"  (camera needed {RESET_WARMUP + extra} rendered frames after the reset)")
-        return rgb, self.measure()
-
-    def step(self, positions, velocities):
-        from isaacsim.core.utils.types import ArticulationAction
-
-        self.z1.apply_action(ArticulationAction(
-            joint_positions=self.to_device(np.asarray(positions, dtype=np.float32)),
-            joint_velocities=(None if velocities is None else
-                              self.to_device(np.asarray(velocities, dtype=np.float32)))))
-        for step in range(self.steps_per_frame):
-            self.world.step(render=step == self.steps_per_frame - 1)
-        return self.camera.get_rgb(), self.measure()
-
-    def rerender(self):
-        self.world.render()
-        return self.camera.get_rgb()
 
 
 def make_policy(cfg: loop.EvalConfig):
@@ -233,8 +177,8 @@ def main() -> int:
     if not probe_ok:
         print("warn: the camera probe found no image — expect blank-frame harness failures")
 
-    env = Z1PushEnv(world, z1, cubes, ground_material, light, marker, camera, home, joints,
-                    gripper, max(scene.PHYSICS_HZ // cfg.fps, 1))
+    env = scene.SceneEnv(world, z1, cubes, ground_material, light, marker, camera, home, joints,
+                         gripper, max(scene.PHYSICS_HZ // cfg.fps, 1), PHYSICS_BACKEND, PHYSICS_DEVICE)
     try:
         summary = loop.run_eval(env, policy, cfg, gripper, extra={
             "isaac_sim": isaac_version, "physics_device": PHYSICS_DEVICE,

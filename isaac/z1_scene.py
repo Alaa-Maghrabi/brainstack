@@ -1,6 +1,6 @@
 """The Z1 push scene, shared by the harvest and the eval — no Kit boot at import.
 
-`z1_harvest.py` and `z1_eval.py` both construct a `SimulationApp` at import and
+`z1_harvest.py`, `z1_eval.py` and `z1_brain.py` each construct a `SimulationApp` at import and
 then need the same stage: ground + light + Z1 + two cubes + goal marker, built
 ONCE per run and randomized in place. Those pieces live here so the eval rolls a
 policy out in exactly the scene the training data came from, not in a copy that
@@ -325,3 +325,63 @@ def device_mover(backend: str, device: str):
 
         return lambda a: torch.as_tensor(a, dtype=torch.float32, device=device)
     return lambda a: a
+
+
+RESET_WARMUP = 8   # rendered frames after every reset, as the harvest's rest frame
+
+
+class SceneEnv:
+    """The scene behind a closed loop (`eval_loop.run_episode`, `brain_loop.run_episode`):
+    reset = the harvest's randomize-in-place + home, step = one recorded frame
+    of PhysX with the last substep rendered, so the frame and the state describe
+    the same instant. Built once per run around the prims `build_scene` made."""
+
+    def __init__(self, world, z1, cubes, ground_material, light, marker, camera,
+                 home, joints, gripper: bool, steps_per_frame: int,
+                 backend: str, device: str) -> None:
+        self.world, self.z1, self.cubes = world, z1, cubes
+        self.ground_material, self.light, self.marker = ground_material, light, marker
+        self.camera, self._home, self.joints, self.gripper = camera, home, joints, gripper
+        self.steps_per_frame = steps_per_frame
+        self.backend, self.device = backend, device
+        self.home = as_float32(home)
+        self.to_device = device_mover(backend, device)
+
+    def measure(self) -> dict:
+        n = len(self.joints)
+        return {"joint_positions": as_float32(self.z1.get_joint_positions())[:n],
+                "joint_velocities": as_float32(self.z1.get_joint_velocities())[:n],
+                "cube_0": pose7(self.cubes[0]),
+                "cube_1": pose7(self.cubes[1])}
+
+    def reset(self, randomization: dict, warmup_budget: int):
+        apply_randomization(self.world, randomization, self.cubes,
+                            self.ground_material, self.light, self.marker)
+        self.world.reset()
+        if self.gripper:  # the reset re-parsed the USD's importer gains
+            set_gripper_drive(self.z1, self.joints, self.backend, self.device)
+        home_arm(self.z1, self._home)
+        for _ in range(RESET_WARMUP):
+            self.world.step(render=True)
+        rgb, extra = self.camera.get_rgb(), 0
+        while _blank(rgb) and extra < warmup_budget:
+            self.world.step(render=True)
+            rgb, extra = self.camera.get_rgb(), extra + 1
+        if extra and not _blank(rgb):
+            print(f"  (camera needed {RESET_WARMUP + extra} rendered frames after the reset)")
+        return rgb, self.measure()
+
+    def step(self, positions, velocities):
+        from isaacsim.core.utils.types import ArticulationAction
+
+        self.z1.apply_action(ArticulationAction(
+            joint_positions=self.to_device(np.asarray(positions, dtype=np.float32)),
+            joint_velocities=(None if velocities is None else
+                              self.to_device(np.asarray(velocities, dtype=np.float32)))))
+        for step in range(self.steps_per_frame):
+            self.world.step(render=step == self.steps_per_frame - 1)
+        return self.camera.get_rgb(), self.measure()
+
+    def rerender(self):
+        self.world.render()
+        return self.camera.get_rgb()

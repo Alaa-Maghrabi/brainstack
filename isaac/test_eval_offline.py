@@ -810,13 +810,16 @@ def test_eval_shares_the_harvests_scene_and_keeps_one_stage():
                 for c in ast.walk(node) if isinstance(c, ast.Call)}
 
     main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
-    env = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Z1PushEnv")
+    # The env both closed loops drive (the eval and the brain runner) is z1_scene.SceneEnv.
+    scene_tree = ast.parse((HERE / "z1_scene.py").read_text())
+    env = next(n for n in scene_tree.body if isinstance(n, ast.ClassDef) and n.name == "SceneEnv")
+    assert "SceneEnv" in called(main) and "class Z1PushEnv" not in (HERE / "z1_eval.py").read_text()
     assert {"create_new_stage", "World", "build_scene", "add_camera", "probe_camera",
             "run_eval", "sample_eval", "resolve_gripper"} <= called(main)
     assert not [n for n in ast.walk(main) if isinstance(n, (ast.For, ast.While))], \
         "the episode loop lives in eval_loop.run_eval, not in z1_eval.main"
     rebuild = {"clear_instance", "create_new_stage", "World", "add_camera", "build_scene"}
-    assert not rebuild & called(env), f"Z1PushEnv rebuilds per episode: {rebuild & called(env)}"
+    assert not rebuild & called(env), f"SceneEnv rebuilds per episode: {rebuild & called(env)}"
     reset = next(n for n in env.body if isinstance(n, ast.FunctionDef) and n.name == "reset")
     assert {"apply_randomization", "reset", "home_arm"} <= called(reset)
     source = (HERE / "z1_eval.py").read_text()

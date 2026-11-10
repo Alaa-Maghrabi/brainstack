@@ -13,7 +13,7 @@ eval MEANS lives here, where the offline suite can run it on fakes:
 * one mp4 per episode, the per-episode JSON, `summary.json` and the tracking
   payload (`sim_push_success_rate`, tagged with split and policy).
 
-The sim is anything with this shape (`z1_eval.Z1PushEnv`, or a fake):
+The sim is anything with this shape (`z1_scene.SceneEnv`, or a fake):
 
     env.home                                   float32 rest joints
     env.reset(randomization, warmup_budget)    -> (frame, measurement)
