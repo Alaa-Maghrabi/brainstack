@@ -6,7 +6,15 @@
 #   scripts/lerobot_train.sh [--steps N] [--batch-size N] [--output DIR]
 #                            [--save-freq N] [--log-freq N] [--num-workers N]
 #                            [--policy PATH] [--rename-map JSON] [--timeout SEC]
-#                            [--run-name NAME]
+#                            [--run-name NAME] [--dataset-repo ID] [--dataset-root DIR]
+#                            [--dataset-features] [--phase N]
+#
+#   --dataset-repo/--dataset-root  another LeRobot v3.0 dataset, e.g. a harvested Z1
+#                     push set: --dataset-repo brainstack/z1_sim_push_train50_v0
+#                     --dataset-root /data/lerobot/brainstack/z1_sim_push_train50_v0
+#   --dataset-features  take the policy's input features from the DATASET, not from
+#                     the base checkpoint (see correction 7); needs --rename-map ''
+#   --phase N         roadmap phase of the tracked run (default 4; 6 for a sim-harvest train)
 #
 # The command phase0-lerobot/README.md documented and never ran. Corrections that
 # came from reading the installed lerobot 0.4.4 and from running it (t_95202482):
@@ -35,6 +43,15 @@
 #     either — the first DataLoader worker dies. PyAV 15.1 is installed and works
 #     (TRAIN_VIDEO_BACKEND overrides). Eval is unaffected: it never decodes video.
 #
+#  7. **`--policy.path` keeps the base checkpoint's input features.** `make_policy`
+#     only fills `input_features` from the dataset when the config has none, and
+#     smolvla-450m's has camera1/2/3 + a (6,) state. A checkpoint trained that way
+#     on the Z1 harvest would still declare camera1/2/3 and state (6,), and
+#     `make isaac.eval` feeds a checkpoint by the names and shapes it declares
+#     (`observation.images.harvest_camera`, state (12,)). `--dataset-features`
+#     passes `--policy.type=smolvla --policy.pretrained_path=<policy>` instead:
+#     a fresh config, features from the dataset, weights still from the base.
+#
 # Exit codes: 0 trained, checkpoint written, metrics logged · 1 failed · 2 preconditions.
 
 set -uo pipefail
@@ -57,6 +74,8 @@ NUM_WORKERS="${TRAIN_NUM_WORKERS:-4}"
 VIDEO_BACKEND="${TRAIN_VIDEO_BACKEND:-pyav}"   # see correction 6
 TIMEOUT="${TRAIN_TIMEOUT:-86400}"
 RUN_NAME="${TRAIN_RUN_NAME:-smolvla-libero-finetune}"
+DATASET_FEATURES="${TRAIN_DATASET_FEATURES:-}"   # see correction 7
+PHASE="${TRAIN_PHASE:-4}"
 # See correction 3. `-` not `:-`: TRAIN_RENAME_MAP='' passes no --rename_map.
 default_rename_map='{"observation.images.image": "observation.images.camera1", "observation.images.image2": "observation.images.camera2"}'
 RENAME_MAP="${TRAIN_RENAME_MAP-$default_rename_map}"
@@ -73,13 +92,23 @@ while [[ $# -gt 0 ]]; do
         --rename-map)  RENAME_MAP="${2:-}"; shift 2 ;;
         --timeout)     TIMEOUT="${2:-}"; shift 2 ;;
         --run-name)    RUN_NAME="${2:-}"; shift 2 ;;
-        -h|--help)     sed -n '2,40p' "$0"; exit 0 ;;
+        --dataset-repo) DATASET_REPO="${2:-}"; shift 2 ;;
+        --dataset-root) DATASET_ROOT="${2:-}"; shift 2 ;;
+        --dataset-features) DATASET_FEATURES=1; shift ;;
+        --phase)       PHASE="${2:-}"; shift 2 ;;
+        -h|--help)     sed -n '2,56p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 for v in STEPS BATCH SAVE_FREQ TIMEOUT; do
     [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || { echo "$v must be a positive integer (got '${!v}')" >&2; exit 2; }
 done
+[[ "$PHASE" =~ ^[0-6]$ ]] || { echo "--phase must be 0..6 (got '$PHASE')" >&2; exit 2; }
+case "${DATASET_FEATURES,,}" in ""|0|false|no|off) DATASET_FEATURES="" ;; *) DATASET_FEATURES=1 ;; esac
+if [[ -n "$DATASET_FEATURES" && -n "$RENAME_MAP" ]]; then
+    echo "--dataset-features keeps the dataset's own camera keys: pass --rename-map '' with it." >&2
+    exit 2
+fi
 [[ "$NUM_WORKERS" =~ ^[0-9]+$ ]] || { echo "NUM_WORKERS must be >= 0 (got '$NUM_WORKERS')" >&2; exit 2; }
 # A loss reading every ~10% of the run, capped at lerobot's default 200.
 if [[ -z "$LOG_FREQ" ]]; then
@@ -90,14 +119,15 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "$IMAGE not built — run 'make lerobot.build' first." >&2
     exit 2
 fi
-for d in "$NAS_CHECKPOINTS" "$NAS_CHECKPOINTS/models"; do
+for d in "$NAS_DATASETS" "$NAS_CHECKPOINTS" "$NAS_CHECKPOINTS/models"; do
     [[ -d "$d" ]] || { echo "$d missing — run 'make nas.dirs'." >&2; exit 2; }
 done
 host_policy="${POLICY/#\/models/$NAS_CHECKPOINTS/models}"
 host_policy="${host_policy/#\/checkpoints/$NAS_CHECKPOINTS}"
 host_dataset="${DATASET_ROOT/#\/models/$NAS_CHECKPOINTS/models}"
+host_dataset="${host_dataset/#\/data/$NAS_DATASETS}"
 [[ -f "$host_policy/config.json" ]] || { echo "policy $POLICY has no config.json ($host_policy) — run 'make models.pull'." >&2; exit 2; }
-[[ -f "$host_dataset/meta/info.json" ]] || { echo "dataset $DATASET_ROOT has no meta/info.json ($host_dataset) — run 'make models.pull'." >&2; exit 2; }
+[[ -f "$host_dataset/meta/info.json" ]] || { echo "dataset $DATASET_ROOT has no meta/info.json ($host_dataset) — run 'make models.pull' (or 'make isaac.harvest' for a sim dataset)." >&2; exit 2; }
 host_output="${OUTPUT/#\/checkpoints/$NAS_CHECKPOINTS}"
 if [[ -e "$host_output" ]]; then
     echo "output $OUTPUT already exists ($host_output) — lerobot will not overwrite it." >&2
@@ -120,7 +150,11 @@ echo "dataset:  $DATASET_REPO @ $DATASET_ROOT (read-only)"
 echo "train:    $STEPS steps, batch $BATCH, save every $SAVE_FREQ, log every $LOG_FREQ"
 echo "output:   $OUTPUT  (host: $host_output)"
 echo "log:      $log"
-echo "cameras:  ${RENAME_MAP:-<no --rename_map — dataset keys must already match the policy>}"
+if [[ -n "$DATASET_FEATURES" ]]; then
+    echo "features: from the dataset (--policy.type=smolvla, weights from $POLICY)"
+else
+    echo "cameras:  ${RENAME_MAP:-<no --rename_map — dataset keys must already match the policy>}"
+fi
 
 args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
       -v "$NAS_DATASETS:/data"
@@ -131,8 +165,12 @@ args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
       -e HF_HUB_DISABLE_TELEMETRY=1
       -e WANDB_MODE=disabled)
 
-train_args=(--policy.path="$POLICY"
-            --policy.device=cuda
+if [[ -n "$DATASET_FEATURES" ]]; then
+    train_args=(--policy.type=smolvla --policy.pretrained_path="$POLICY")
+else
+    train_args=(--policy.path="$POLICY")
+fi
+train_args+=(--policy.device=cuda
             --policy.push_to_hub=false
             --dataset.repo_id="$DATASET_REPO"
             --dataset.root="$DATASET_ROOT"
@@ -180,15 +218,21 @@ step_dir="$(readlink "$host_output/checkpoints/last")"
 echo
 echo "train result: train_steps=$STEPS train_loss=$loss_last (first logged $loss_first) wall=${wall}s"
 echo "checkpoint:   $OUTPUT/checkpoints/$step_dir/pretrained_model  (last -> $step_dir)"
-echo "eval it:      make lerobot.eval ARGS=\"--policy $OUTPUT/checkpoints/last/pretrained_model\""
+if [[ -n "$DATASET_FEATURES" ]]; then
+    echo "eval it:      make isaac.eval ARGS=\"--policy $OUTPUT/checkpoints/$step_dir/pretrained_model --split id\"  (a Z1 harvest checkpoint)"
+else
+    echo "eval it:      make lerobot.eval ARGS=\"--policy $OUTPUT/checkpoints/last/pretrained_model\""
+fi
+if [[ -n "$DATASET_FEATURES" ]]; then features_from=dataset; else features_from=policy; fi
 scripts/track.sh log \
-    --run-name "$RUN_NAME" --phase 4 --status pass \
+    --run-name "$RUN_NAME" --phase "$PHASE" --status pass \
     --metric "train_steps=$STEPS" --metric "train_loss=$loss_last" \
     --metric "train_loss_first=$loss_first" --metric "wall_clock_s=$wall" \
     --param "policy=$POLICY" --param "dataset=$DATASET_REPO" \
     --param "dataset_root=$DATASET_ROOT" --param "batch_size=$BATCH" \
     --param "checkpoint=$OUTPUT/checkpoints/$step_dir/pretrained_model" \
     --param "rename_map=${RENAME_MAP:-none}" --param "finetuned=true" \
+    --param "features_from=$features_from" \
     || echo "warn: tracking log failed — the checkpoint above still stands." >&2
 
 echo

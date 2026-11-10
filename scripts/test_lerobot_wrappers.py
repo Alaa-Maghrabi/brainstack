@@ -196,6 +196,47 @@ class TrainWrapper(_Base):
         self.assertEqual(self.track_kv("--param")["checkpoint"],
                          "/checkpoints/phase0-lerobot/smolvla-libero/checkpoints/000200/pretrained_model")
 
+    def test_harvested_dataset_takes_its_features_from_the_dataset(self):
+        root = self.tmp / "datasets/lerobot/brainstack/z1_push/meta"
+        root.mkdir(parents=True)
+        (root / "info.json").write_text("{}")
+        p = self.run_script("lerobot_train.sh", "--steps", "200",
+                            "--dataset-repo", "brainstack/z1_push",
+                            "--dataset-root", "/data/lerobot/brainstack/z1_push",
+                            "--dataset-features", "--rename-map", "", "--phase", "6",
+                            "--output", "/checkpoints/phase0-lerobot/z1", "--run-name", "z1-train")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        argv = self.lines("argv")
+        for want in ("--policy.type=smolvla", "--policy.pretrained_path=/models/smolvla-450m",
+                     "--dataset.repo_id=brainstack/z1_push",
+                     "--dataset.root=/data/lerobot/brainstack/z1_push"):
+            self.assertIn(want, argv)
+        # --policy.path would keep smolvla-450m's camera1/2/3 + (6,) state.
+        self.assertFalse(any(a.startswith(("--policy.path=", "--rename_map=")) for a in argv))
+        t = self.lines("track")
+        self.assertEqual(t[t.index("--run-name") + 1], "z1-train")
+        self.assertEqual(t[t.index("--phase") + 1], "6")
+        params = self.track_kv("--param")
+        self.assertEqual(params["features_from"], "dataset")
+        self.assertEqual(params["dataset"], "brainstack/z1_push")
+        self.assertIn("make isaac.eval", p.stdout)
+
+    def test_dataset_features_with_a_rename_map_is_refused(self):
+        p = self.run_script("lerobot_train.sh", "--dataset-features")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--rename-map ''", p.stderr)
+        self.assertEqual(self.lines("argv"), [])
+
+    def test_missing_harvested_dataset_is_a_precondition_failure(self):
+        p = self.run_script("lerobot_train.sh", "--dataset-root", "/data/lerobot/brainstack/nope")
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(self.lines("argv"), [])
+
+    def test_default_run_reports_policy_features(self):
+        p = self.run_script("lerobot_train.sh", "--steps", "200")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.track_kv("--param")["features_from"], "policy")
+
     def test_existing_output_is_refused_before_docker(self):
         (self.ck / "phase0-lerobot/smolvla-libero").mkdir(parents=True)
         p = self.run_script("lerobot_train.sh", "--steps", "200")

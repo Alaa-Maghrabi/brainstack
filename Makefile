@@ -285,7 +285,7 @@ lerobot.eval: ## Closed-loop LIBERO eval of SmolVLA (GPU) -> success rate + trac
 	@LEROBOT_IMAGE=$(LEROBOT_IMAGE) $(TRACKING_URI_PASS) \
 		bash scripts/lerobot_eval.sh $(ARGS)
 
-lerobot.train: ## Fine-tune SmolVLA on lerobot/libero (GPU) -> checkpoint + tracking
+lerobot.train: ## Fine-tune SmolVLA (GPU) -> checkpoint + tracking; default lerobot/libero, --dataset-root + --dataset-features = a Z1 harvest
 	@LEROBOT_IMAGE=$(LEROBOT_IMAGE) $(TRACKING_URI_PASS) \
 		bash scripts/lerobot_train.sh $(ARGS)
 
