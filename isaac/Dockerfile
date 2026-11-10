@@ -68,7 +68,8 @@ COPY --chown=isaac-sim:isaac-sim \
      domain_randomization.py frames.py sim_arrays.py push_task.py test_harvest_offline.py \
      test_z1_cache_offline.py \
      z1_scene.py z1_eval.py eval_loop.py policy_wire.py smolvla_server.py \
-     test_eval_offline.py pick_place_task.py test_pick_place_offline.py /opt/brainstack/
+     test_eval_offline.py pick_place_task.py test_pick_place_offline.py \
+     pick_place_fake.py brain_loop.py z1_brain.py test_brain_offline.py /opt/brainstack/
 COPY --chown=isaac-sim:isaac-sim assets /opt/brainstack/assets
 
 # The harvest writes LeRobot v3.0 datasets, which are parquet. pandas and
@@ -87,6 +88,11 @@ COPY --chown=isaac-sim:isaac-sim assets /opt/brainstack/assets
 # per episode): a pure-python wheel around a bundled static ffmpeg, so H.264 /
 # yuv420p files that play in a browser. Kit's own OpenCV only has `mp4v`, which
 # eval_loop.Mp4Writer falls back to when this package is absent.
+# pyzmq + msgpack + msgpack-numpy are what groot/policy_client.py needs: the
+# brain runner (z1_brain.py, `make isaac.brain`) drives the GR00T policy server
+# from inside this image. Same versions as the groot image, so the two ends of
+# the wire pack arrays identically; msgpack-numpy is pure python and its only
+# dependencies (numpy, msgpack) are Kit's numpy and the line above it.
 RUN /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps \
         pyarrow==21.0.0 \
         pandas==2.2.3 \
@@ -95,7 +101,10 @@ RUN /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps \
         tzdata==2024.2 \
         six==1.16.0 \
         pillow==11.0.0 \
-        imageio-ffmpeg==0.6.0
+        imageio-ffmpeg==0.6.0 \
+        pyzmq==27.0.1 \
+        msgpack==1.1.0 \
+        msgpack-numpy==0.4.8
 
 # The six cache paths scripts/isaac_scene.sh and scripts/isaac_harvest.sh mount as
 # named volumes. Named volumes are the right choice there — they inherit the image
@@ -121,7 +130,7 @@ USER isaac-sim
 # Fails the build if that install disturbed numpy or landed a broken wheel —
 # needs no GPU, so it is a real build-time gate rather than a run-time surprise.
 RUN /isaac-sim/python.sh -c "\
-import numpy, pandas, pyarrow, PIL, sys; \
+import numpy, pandas, pyarrow, PIL, sys, zmq, msgpack, msgpack_numpy; \
 print('python', sys.version.split()[0], '| numpy', numpy.__version__, \
       '| pandas', pandas.__version__, '| pyarrow', pyarrow.__version__, \
       '| pillow', PIL.__version__); \
