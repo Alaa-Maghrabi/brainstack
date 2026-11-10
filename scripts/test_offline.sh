@@ -5,7 +5,8 @@
 #
 #   milestones  scripts/track.py show-milestones lists all 7 roadmap gates
 #   worldmodels worldmodels/test_frame_unwrap.py inside brainstack-worldmodels
-#   isaac       the make isaac.test suites inside brainstack-isaac
+#   isaac       the make isaac.test suites inside brainstack-isaac (harvest, Z1 USD
+#               cache, the closed-loop eval on fakes) + the isaac_eval.sh wrapper test
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
 #               the Cosmos-Reason2 smoke judges its reply by) and

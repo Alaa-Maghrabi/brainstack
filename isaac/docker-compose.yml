@@ -113,6 +113,46 @@ services:
       Z1_GRIPPER: ${Z1_GRIPPER:-0}
     restart: "no"
 
+  # One-shot: closed-loop eval of the scripted expert on the Z1 push task. Same
+  # thing `make isaac.eval` runs for `--policy expert`. A checkpoint policy needs
+  # the policy sidecar from the lerobot image, which only the make wrapper
+  # starts (scripts/isaac_eval.sh) — so this service is expert-only.
+  eval:
+    <<: *isaac
+    container_name: brainstack-isaac-eval
+    command: ["/opt/brainstack/z1_eval.py"]
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      ACCEPT_EULA: "Y"
+      PRIVACY_CONSENT: "Y"
+      OMNI_KIT_ACCEPT_EULA: "YES"
+      Z1_EVAL_POLICY: expert
+      Z1_EVAL_EPISODES: ${Z1_EVAL_EPISODES:-10}
+      # id = DR inside the training ranges; shift = outside them.
+      Z1_EVAL_SPLIT: ${Z1_EVAL_SPLIT:-id}
+      # The eval seed INDEX. Fixed default on purpose: two policies are only
+      # comparable on the same scenes. Never a harvest seed (own namespace).
+      Z1_EVAL_SEED: ${Z1_EVAL_SEED:-0}
+      # Empty = the defaults in isaac/eval_loop.py (180 frames, 30 fps,
+      # /checkpoints/isaac/eval/<label>_<split>_seed<index>).
+      Z1_EVAL_FRAMES: ${Z1_EVAL_FRAMES:-}
+      Z1_EVAL_FPS: ${Z1_EVAL_FPS:-}
+      Z1_EVAL_OUTPUT: ${Z1_EVAL_OUTPUT:-}
+      Z1_EVAL_OVERWRITE: ${Z1_EVAL_OVERWRITE:-0}
+      Z1_EVAL_POLICY_LABEL: ${Z1_EVAL_POLICY_LABEL:-}
+      # One mp4 per episode under <output>/videos.
+      Z1_EVAL_VIDEO: ${Z1_EVAL_VIDEO:-1}
+      Z1_EVAL_CAMERA_RES: ${Z1_EVAL_CAMERA_RES:-512x512}
+      Z1_EVAL_IMAGE_RES: ${Z1_EVAL_IMAGE_RES:-256x256}
+      Z1_EVAL_WARMUP_BUDGET: ${Z1_EVAL_WARMUP_BUDGET:-188}
+      Z1_EVAL_RENDER_RETRIES: ${Z1_EVAL_RENDER_RETRIES:-2}
+      # "EPISODE:FRAME,..." forces a blank frame there (a harness failure), for testing.
+      Z1_EVAL_INJECT_BLANK: ${Z1_EVAL_INJECT_BLANK:-}
+      Z1_EVAL_PHYSICS_DEVICE: ${Z1_EVAL_PHYSICS_DEVICE:-cuda:0}
+      Z1_MESH_ROOT: ${Z1_MESH_ROOT:-}
+      Z1_GRIPPER: ${Z1_GRIPPER:-0}
+    restart: "no"
+
   # Long-lived, for phase-3 scene work. Started on demand:
   #   docker compose --profile phase3 up -d isaac-sim
   isaac-sim:
