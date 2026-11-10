@@ -161,6 +161,89 @@ class Prompt(unittest.TestCase):
         self.assertEqual(sg.long_entries(["ok"]), [])
 
 
+def failed_verdict(text):
+    verdict, checks = sg.evaluate_verdict(text)
+    return verdict, [c.name for c in checks if not c.ok]
+
+
+class Verdict(unittest.TestCase):
+    """The success judge's reply (M5 criterion 3): achieved / not achieved / malformed / empty."""
+
+    def test_achieved(self):
+        v, failed = failed_verdict('{"achieved": true, "remaining": ""}')
+        self.assertEqual(failed, [])
+        self.assertEqual((v.achieved, v.remaining), (True, ""))
+        self.assertEqual(sg.parse_verdict('{"achieved": true}'), sg.Verdict(True, ""))
+
+    def test_not_achieved_says_what_remains(self):
+        v, failed = failed_verdict('{"achieved": false, "remaining": " place the bowl on the plate "}')
+        self.assertEqual(failed, [])
+        self.assertEqual((v.achieved, v.remaining), (False, "place the bowl on the plate"))
+        _, checks = sg.evaluate_verdict('{"achieved": false, "remaining": "x"}')
+        self.assertEqual([c.name for c in checks], list(sg.VERDICT_CHECKS))
+
+    def test_wrappers_prose_and_think_block_are_stripped(self):
+        text = ("<think>\nThe bowl {is} still [on the table].\n</think>\n\n<answer>\n```json\n"
+                '{"achieved": false, "remaining": "pick up the bowl"}\n```\n</answer>')
+        self.assertEqual(sg.parse_verdict(text), sg.Verdict(False, "pick up the bowl"))
+        self.assertEqual(sg.parse_verdict('Verdict: {"achieved": true, "remaining": null} done'),
+                         sg.Verdict(True, ""))
+
+    def test_yes_no_strings_and_remaining_list_are_read(self):
+        self.assertTrue(sg.parse_verdict('{"achieved": "Yes"}').achieved)
+        self.assertFalse(sg.parse_verdict('{"achieved": "false"}').achieved)
+        v = sg.parse_verdict('{"achieved": false, "remaining": ["grasp the bowl", " ", "move it to the plate"]}')
+        self.assertEqual(v.remaining, "grasp the bowl; move it to the plate")
+
+    def test_empty_reply_is_no_verdict(self):
+        for text in ("", "   \n", None):
+            v, failed = failed_verdict(text)
+            self.assertIsNone(v)
+            self.assertEqual(failed, list(sg.VERDICT_CHECKS))
+            with self.assertRaises(sg.VerdictError) as ctx:
+                sg.parse_verdict(text)
+            self.assertIn("empty reply", str(ctx.exception))
+
+    def test_malformed_replies_are_no_verdict(self):
+        cases = {
+            "The goal is not achieved yet.": "valid_json",                    # prose, no JSON
+            '["achieved", false]': "valid_json",                              # an array is not a verdict
+            '{"achieved": false, "remaining": "pick up the': "valid_json",    # truncated at max_new_tokens
+            "<think>still reasoning about the bowl": "valid_json",            # unterminated think block
+            '{"done": true}': "achieved_is_boolean",                          # no `achieved` key
+            '{"achieved": "maybe"}': "achieved_is_boolean",
+            '{"achieved": 1}': "achieved_is_boolean",                         # a number is not a boolean
+            '{"achieved": null}': "achieved_is_boolean",
+            '{"achieved": false, "remaining": {"step": 1}}': "remaining_is_text",
+            '{"achieved": false, "remaining": [1, 2]}': "remaining_is_text",
+        }
+        for text, first_failed in cases.items():
+            v, failed = failed_verdict(text)
+            self.assertIsNone(v, text)
+            self.assertEqual(failed[0], first_failed, text)
+            with self.assertRaises(sg.VerdictError):
+                sg.parse_verdict(text)
+
+    def test_verdict_error_is_a_subgoal_error(self):
+        self.assertTrue(issubclass(sg.VerdictError, sg.SubgoalError))
+
+    def test_judge_messages_shape(self):
+        msgs = sg.build_judge_messages(INSTRUCTION)
+        self.assertEqual([m["role"] for m in msgs], ["system", "user"])
+        self.assertEqual(msgs[1]["content"][0], {"type": "image"})
+        self.assertIn(f"Goal: {INSTRUCTION}", msgs[1]["content"][1]["text"])
+        system = msgs[0]["content"][0]["text"]
+        self.assertIn('"achieved"', system)
+        self.assertIn('"remaining"', system)
+        self.assertNotIn("<think>", system)
+        self.assertIn("<think>", sg.build_judge_messages(INSTRUCTION, thinking=True)[0]["content"][0]["text"])
+
+    def test_subgoal_parser_still_takes_arrays_first(self):
+        # extract_json's default scan is unchanged by the judge's object-only scan
+        self.assertEqual(sg.extract_json('x ["a", "b"] {"k": 1}'), ["a", "b"])
+        self.assertEqual(sg.extract_json('x ["a", "b"] {"k": 1}', openers="{"), {"k": 1})
+
+
 class _Result(unittest.TextTestResult):
     def addSuccess(self, test):
         super().addSuccess(test)
