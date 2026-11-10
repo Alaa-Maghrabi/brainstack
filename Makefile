@@ -49,7 +49,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         groot.serve groot.serve.check \
         reasoner.build reasoner.smoke reasoner.test reasoner.shell reasoner.loop \
         isaac.check isaac.build isaac.check.own isaac.shell \
-        isaac.harvest isaac.eval isaac.test \
+        isaac.harvest isaac.eval isaac.brain isaac.test \
         tracking.build tracking.up tracking.down tracking.ping \
         tracking.milestones tracking.testrun
 
@@ -247,7 +247,10 @@ isaac.harvest: ## Harvest randomized Z1 sim episodes to NFS in LeRobot v3.0 (GPU
 isaac.eval: ## Closed-loop Z1 push eval (GPU): ARGS="--policy expert|<ckpt> --episodes N --split id|shift [--dry-run]"
 	@ISAAC_IMAGE=$(ISAAC_IMAGE) LEROBOT_IMAGE=$(LEROBOT_IMAGE) bash scripts/isaac_eval.sh $(ARGS)
 
-isaac.test: ## Offline harvest + pick-and-place + eval checks (LeRobot schema, randomization, experts, eval loop) — no GPU
+isaac.brain: ## Brain loop on Z1 pick-and-place (GPU): flat GR00T vs reasoner subgoals, mp4 per episode+arm — ARGS="--policy expert|<ckpt> --episodes N [--arms flat,subgoal] [--dry-run]"
+	@ISAAC_IMAGE=$(ISAAC_IMAGE) GROOT_IMAGE=$(GROOT_IMAGE) bash scripts/isaac_brain.sh $(ARGS)
+
+isaac.test: ## Offline harvest + pick-and-place + eval + brain-loop checks (LeRobot schema, randomization, experts, eval loop, flat/subgoal runner on fakes) — no GPU
 	docker run --rm --platform linux/amd64 $(ISAAC_IMAGE) \
 		/opt/brainstack/test_harvest_offline.py
 	docker run --rm --platform linux/amd64 $(ISAAC_IMAGE) \
@@ -256,8 +259,12 @@ isaac.test: ## Offline harvest + pick-and-place + eval checks (LeRobot schema, r
 		/opt/brainstack/test_eval_offline.py
 	docker run --rm --platform linux/amd64 -v $(CURDIR):/repo:ro -e BRAINSTACK_REPO=/repo $(ISAAC_IMAGE) \
 		/opt/brainstack/test_pick_place_offline.py
+	docker run --rm --platform linux/amd64 -v $(CURDIR):/repo:ro -e BRAINSTACK_REPO=/repo \
+		-e BRAINSTACK_REASONER_DIR=/repo/reasoner -e BRAINSTACK_GROOT_DIR=/repo/groot $(ISAAC_IMAGE) \
+		/opt/brainstack/test_brain_offline.py
 	python3 scripts/test_isaac_harvest_wrapper.py
 	python3 scripts/test_isaac_eval_wrapper.py
+	python3 scripts/test_isaac_brain_wrapper.py
 
 isaac.shell: ## Interactive shell in brainstack's Isaac image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
