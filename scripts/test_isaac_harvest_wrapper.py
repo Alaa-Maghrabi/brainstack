@@ -165,6 +165,40 @@ class WrapperTest(unittest.TestCase):
         self.assertIn("z1_sim_sweep_gripper_v0", p.stdout)
         self.assertTrue((self.tmp / "logs" / "isaac_harvest_sweep_gripper_seed7.log").exists())
 
+    def test_pick_place_task_is_forwarded_and_implies_the_gripper(self):
+        # The task needs the jaws: --gripper is implied, even against Z1_GRIPPER=0,
+        # and the default root / log name are the gripper dataset's.
+        script = ["bash", str(self.tmp / "scripts" / "isaac_harvest.sh"), "--seed", "7",
+                  "--task", "pick_place"]
+        for env in (dict(self.env, FAKE_RCS="0"), dict(self.env, FAKE_RCS="0", Z1_GRIPPER="0")):
+            p = subprocess.run(script, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            args = self._container_args()
+            self.assertIn("-e Z1_HARVEST_TASK=pick_place", args)
+            self.assertIn("-e Z1_GRIPPER=1", args)
+            self.assertNotIn("Z1_HARVEST_ROOT=", args)
+            self.assertNotIn("Z1_HARVEST_FRAMES=", args)   # the task's own default (300)
+            self.assertIn("z1_sim_pick_place_gripper_v0", p.stdout)
+            self.assertIn("gripper: on - 7 joints", p.stdout)
+            self.assertIn("one language instruction per episode", p.stdout)
+            self.assertTrue(
+                (self.tmp / "logs" / "isaac_harvest_pick_place_gripper_seed7.log").exists())
+        # The env var selects it too (what compose / .env would set).
+        p = subprocess.run(script[:-2], env=dict(self.env, FAKE_RCS="0", Z1_HARVEST_TASK="pick_place"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("-e Z1_HARVEST_TASK=pick_place", self._container_args())
+        self.assertIn("-e Z1_GRIPPER=1", self._container_args())
+
+    def test_push_and_sweep_do_not_get_the_pick_place_banner(self):
+        for task in ("push", "sweep"):
+            p = subprocess.run(["bash", str(self.tmp / "scripts" / "isaac_harvest.sh"),
+                                "--seed", "7", "--task", task], env=dict(self.env, FAKE_RCS="0"),
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertNotIn("language instruction", p.stdout)
+            self.assertNotIn("Z1_GRIPPER", self._container_args())
+
     def test_unknown_task_is_a_precondition_error(self):
         p = subprocess.run(
             ["bash", str(self.tmp / "scripts" / "isaac_harvest.sh"), "--task", "pick"],
@@ -177,6 +211,8 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertIn("Exit codes: 0 harvested", p.stdout)
         self.assertIn("--task push|sweep", p.stdout)
+        self.assertIn("--task pick_place", p.stdout)
+        self.assertIn("z1_sim_pick_place_gripper_v0", p.stdout)
         self.assertIn("--gripper", p.stdout)
         self.assertIn("Z1_GRIPPER=1", p.stdout)
 

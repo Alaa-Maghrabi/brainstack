@@ -3,7 +3,7 @@
 # Host wrapper for the Z1 sim harvest, run inside brainstack's OWN Isaac Sim
 # 6.0.1 container. SIM ONLY — nothing in this path can reach a real Z1.
 #
-#   scripts/isaac_harvest.sh [--task push|sweep] [--episodes N] [--frames N]
+#   scripts/isaac_harvest.sh [--task push|sweep|pick_place] [--episodes N] [--frames N]
 #                            [--fps N] [--seed N] [--root PATH] [--timeout SEC] [--attempts N]
 #                            [--no-camera] [--camera-res WxH] [--mesh-root DIR]
 #                            [--physics-device cuda:0|cpu] [--image-res WxH]
@@ -14,6 +14,11 @@
 #                     joint-space sweep, no labels (Z1_HARVEST_TASK). The
 #                     default --root follows it: .../z1_sim_push_v0 or
 #                     .../z1_sim_sweep_v0
+#   --task pick_place language-conditioned pick-and-place: pick the cube the
+#                     episode's instruction names (red or blue) and put it on the
+#                     green pad; instruction stored per episode as the LeRobot
+#                     task. Implies --gripper (7 joints); 300 frames by default;
+#                     default --root .../z1_sim_pick_place_gripper_v0
 #   --no-camera       no RGB at all: state-only dataset, no sidecar PNG
 #                     (Z1_HARVEST_CAMERA=0)
 #   --camera-res WxH  render + sidecar PNG size, default 512x512 (Z1_HARVEST_CAMERA_RES)
@@ -84,7 +89,7 @@ while [[ $# -gt 0 ]]; do
         --image-res)  IMAGE_RES="${2:-}"; shift 2 ;;
         --probe-budget) PROBE_BUDGET="${2:-}"; shift 2 ;;
         --gripper)    GRIPPER=1; shift ;;
-        -h|--help)  sed -n '2,32p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,37p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -93,9 +98,12 @@ done
 case "${GRIPPER,,}" in ""|0|false|no|off) GRIPPER="" ;; *) GRIPPER=1 ;; esac
 
 case "${TASK:-push}" in
-    push|sweep) ;;
-    *) echo "--task must be push or sweep, got '$TASK'" >&2; exit 2 ;;
+    push|sweep|pick_place) ;;
+    *) echo "--task must be push or sweep or pick_place, got '$TASK'" >&2; exit 2 ;;
 esac
+# Pick-and-place cannot be done by the bare arm: the gripper is part of the task
+# (push_task.resolve_gripper reads it the same way), whatever Z1_GRIPPER says.
+case "$TASK" in pick_place) GRIPPER=1 ;; esac
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "$IMAGE not built — run 'make isaac.build' first." >&2
@@ -164,6 +172,7 @@ else
 fi
 root_txt="${ROOT:-<task default: /data/lerobot/brainstack/z1_sim_${TASK:-push}${GRIPPER:+_gripper}_v0>}"
 echo "harvest: task=${TASK:-push} episodes=$EPISODES frames=${FRAMES:-<task default>} fps=$FPS root=$root_txt"
+case "$TASK" in pick_place) echo "task:    pick_place - one language instruction per episode (red cube / blue cube -> green pad)" ;; esac
 case "$CAMERA" in 0|false|no) cam_txt=off ;; *) cam_txt="on ${CAMERA_RES:-512x512}, dataset images ${IMAGE_RES:-256x256}" ;; esac
 echo "camera:  $cam_txt   meshes: ${MESH_ROOT:-<none - primitive visuals>}"
 echo "physics: ${PHYSICS_DEVICE:-cuda:0 (default, GPU dynamics)}"

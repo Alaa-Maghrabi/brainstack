@@ -20,6 +20,7 @@ import numpy as np
 
 import domain_randomization as dr
 from frames import _blank, to_rgb_uint8
+import pick_place_task as ppt
 import push_task as pt
 from sim_arrays import as_float32
 import z1_urdf
@@ -78,9 +79,16 @@ def build_scene(world, randomization: dict, z1_usd: str):
             color=np.array(spec["rgb"]),
             mass=spec["mass_kg"],
         )))
+    if randomization.get("task") == ppt.TASK_KIND:
+        # Pick-and-place only: the jaws hold the cube by friction, so the cubes
+        # get a grippier material than DynamicCuboid's default (static 0.2).
+        # The push and sweep scenes keep that default, untouched.
+        for cube in cubes:
+            grip_cube(cube)
     # Push task: a flat, collision-free square on the table at the goal, the
     # size of the success tolerance, so an image-conditioned policy can SEE
     # where the cube has to go (the goal is also in environment_state).
+    # Pick-and-place: the same prim is the green pad, `pad_size_m` on a side.
     marker = None
     if "goal" in randomization:
         from isaacsim.core.api.objects import VisualCuboid
@@ -88,9 +96,31 @@ def build_scene(world, randomization: dict, z1_usd: str):
         marker = world.scene.add(VisualCuboid(
             prim_path="/World/goal_marker", name="goal_marker",
             position=goal_marker_position(randomization), size=1.0,
-            scale=np.array(GOAL_MARKER_M), color=np.array([0.1, 0.8, 0.2]),
+            scale=np.array(goal_marker_scale(randomization)), color=np.array([0.1, 0.8, 0.2]),
         ))
     return z1, cubes, ground_material, light, marker
+
+
+def goal_marker_scale(randomization: dict) -> tuple[float, float, float]:
+    """The marker's footprint: the push's tolerance square, or the pad."""
+    side = randomization["goal"].get("pad_size_m")
+    return GOAL_MARKER_M if side is None else (float(side), float(side), GOAL_MARKER_M[2])
+
+
+def grip_cube(cube) -> None:
+    """Set the cube's own physics material to `pick_place_task.CUBE_FRICTION`
+    (static and dynamic). DynamicCuboid authors one material per cube at
+    creation; it is edited in place so the collision offsets it set stay."""
+    from isaacsim.core.api.materials import PhysicsMaterial
+
+    material = cube.get_applied_physics_material()
+    if material is None:
+        material = PhysicsMaterial(prim_path=f"{cube.prim_path}_grip_material",
+                                   static_friction=ppt.CUBE_FRICTION,
+                                   dynamic_friction=ppt.CUBE_FRICTION, restitution=0.0)
+        cube.apply_physics_material(material)
+    material.set_static_friction(ppt.CUBE_FRICTION)
+    material.set_dynamic_friction(ppt.CUBE_FRICTION)
 
 
 def goal_marker_position(randomization: dict) -> np.ndarray:

@@ -14,7 +14,7 @@ two cubes, + a goal marker for the push task), then per episode:
      task labels and (when the camera works) an RGB image per frame,
   5. write the whole batch as one LeRobot v3.0 dataset (`lerobot_writer`).
 
-Two scripted experts, chosen by Z1_HARVEST_TASK:
+Three scripted experts, chosen by Z1_HARVEST_TASK:
 
 * `push` (default) — the task: push cube_0 onto a per-episode goal drawn
   +0.10..+0.20 m along +x from its spawn (`push_task.PushExpert`: URDF
@@ -25,6 +25,13 @@ Two scripted experts, chosen by Z1_HARVEST_TASK:
   succeeds when its LAST frame does; the run prints `task success: N/EPISODES`.
 * `sweep` — the original joint-space waypoint sweep, no task and no labels;
   byte-identical to earlier harvests for the same seed.
+* `pick_place` — language-conditioned: pick the cube the episode's instruction
+  names (red or blue; it is always cube_0) and put it on the green pad
+  (`pick_place_task.PickPlaceExpert`: top-down grasp with Unitree's gripper,
+  lift, carry, release). Always the 7-joint gripper schema. Same labels and
+  environment_state (17, the pad in the goal slot) as push; `next.success` =
+  cube_0 within `PLACE_TOL_M` of the pad centre and resting on the table. Each
+  episode's instruction is its LeRobot task string.
 
 Whether the dataset carries `observation.images.harvest_camera` is decided ONCE,
 before episode 0, by probing the camera: LeRobot features are fixed for the whole
@@ -34,12 +41,14 @@ episode, never a mix.
 Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
 `sys.argv` itself:
 
-    Z1_HARVEST_TASK      push | sweep          (default push)
+    Z1_HARVEST_TASK      push | sweep | pick_place   (default push)
     Z1_HARVEST_ROOT      dataset root          (default follows the task:
-                                                /data/lerobot/brainstack/z1_sim_push_v0
-                                                or .../z1_sim_sweep_v0)
+                                                /data/lerobot/brainstack/z1_sim_push_v0,
+                                                .../z1_sim_sweep_v0 or
+                                                .../z1_sim_pick_place_gripper_v0)
     Z1_HARVEST_EPISODES  episodes to record    (default 5)
-    Z1_HARVEST_FRAMES    frames per episode    (default 180 push, 120 sweep)
+    Z1_HARVEST_FRAMES    frames per episode    (default 180 push, 120 sweep,
+                                                300 pick_place)
     Z1_HARVEST_FPS       recorded frame rate   (default 30)
     Z1_HARVEST_SEED      run seed              (default: drawn from OS entropy
                                                 and printed; set it to replay a run)
@@ -63,7 +72,8 @@ Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
                          positions; velocities move to `observation.velocity`),
                          the expert opens and re-closes the jaws during the
                          approach, and the default root is
-                         .../z1_sim_<task>_gripper_v0
+                         .../z1_sim_<task>_gripper_v0. Implied by
+                         Z1_HARVEST_TASK=pick_place.
 """
 
 from __future__ import annotations
@@ -85,6 +95,7 @@ import numpy as np  # noqa: E402
 
 import domain_randomization as dr  # noqa: E402
 from frames import FrameStream, parse_res  # noqa: E402
+import pick_place_task as ppt  # noqa: E402
 import push_task as pt  # noqa: E402
 from sim_arrays import as_float32, physics_backend  # noqa: E402
 import z1_urdf  # noqa: E402
@@ -120,7 +131,17 @@ IMAGE_KEY = "observation.images.harvest_camera"
 PHYSICS_BACKEND, PHYSICS_DEVICE = physics_backend(os.environ.get("Z1_HARVEST_PHYSICS_DEVICE", ""))
 
 # The task string in meta/tasks.parquet says what the episodes actually do.
+# (pick_place: each episode stores its own instruction instead.)
 TASK = pt.TASK_TEXT[TASK_KIND]
+# Tasks with a goal and labels; which module scores them.
+LABELLED = TASK_KIND in pt.LABELLED_TASKS
+LABELS = ppt if TASK_KIND == ppt.TASK_KIND else pt
+
+
+# What "success" means, for the log: the labels themselves come from LABELS.
+SUCCESS_TEXT = (f"cube_0 within {ppt.PLACE_TOL_M:.2f} m of the pad centre and resting on the "
+                "table at the last frame" if TASK_KIND == ppt.TASK_KIND else
+                f"cube_0 within {pt.SUCCESS_TOL_M:.2f} m of the goal at the last frame")
 
 
 def waypoint_policy(limits: dict[str, tuple[float, float]], seed: int,
@@ -175,7 +196,7 @@ def add_camera(world):
 def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
                    steps_per_frame: int, camera=None,
                    rest_frame: np.ndarray | None = None,
-                   expert: pt.PushExpert | None = None,
+                   expert: pt.PushExpert | ppt.PickPlaceExpert | None = None,
                    goal=None) -> dict[str, np.ndarray]:
     """Drive the arm and sample the scene at the recorded frame rate.
 
@@ -183,6 +204,8 @@ def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
     environment_state is cube_0's pose (7). Push: `expert` computes each
     frame's command from cube_0's pose as measured at the end of the previous
     frame (closed loop), and environment_state is cube_0 + cube_1 + goal (17).
+    Pick-and-place: like push, but the expert is given cube_0's whole pose
+    and commands all seven joints itself (the jaw is the grasp, not a gesture).
     Either way `action` is the commanded joint positions.
 
     Bare arm: `action` (6,), `observation.state` (12,) = positions then
@@ -213,7 +236,9 @@ def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
     # numpy targets on CPU PhysX, torch tensors on the GPU pipeline.
     to_device = scene.device_mover(PHYSICS_BACKEND, PHYSICS_DEVICE)
     commanded = to_device(targets) if expert is None else None
-    cube_xy = _pose7(cube)[:2] if expert is not None else None
+    # How much of cube_0's pose the expert reads: xy (push) or all 7 (pick).
+    seen = getattr(expert, "CUBE_OBS", 2)
+    cube_xy = _pose7(cube)[:seen] if expert is not None else None
     q_measured = None  # joints at the end of the previous frame (push only)
 
     for i in range(frames):
@@ -223,7 +248,7 @@ def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
         else:
             arm = expert.step(i, cube_xy, q_measured)
             velocity = expert.velocity
-            if GRIPPER:
+            if GRIPPER and len(arm) < n:  # push: the expert drives six joints
                 jaw, jaw_rate = pt.gripper_gesture(i, FPS)
                 arm, velocity = np.append(arm, jaw), np.append(velocity, jaw_rate)
             action[i] = arm
@@ -247,7 +272,7 @@ def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
             env_state[i] = np.concatenate([as_float32(cube_pos), as_float32(cube_rot)])
         else:
             pose0 = _pose7(cube)
-            cube_xy, q_measured = pose0[:2], positions
+            cube_xy, q_measured = pose0[:seen], positions
             env_state[i] = np.concatenate([pose0, _pose7(cubes[1]),
                                            np.asarray(goal, dtype=np.float32)])
     data = {"action": action, "observation.state": state,
@@ -256,7 +281,7 @@ def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
         data["observation.state"] = state[:, :n]
         data["observation.velocity"] = state[:, n:]
     if expert is not None:
-        data.update(pt.episode_labels(env_state, goal))
+        data.update(LABELS.episode_labels(env_state, goal))
     if stream is not None:
         data[IMAGE_KEY] = stream.result()
         if stream.repeated:
@@ -279,8 +304,9 @@ def main() -> int:
     if GRIPPER:
         print(f"gripper: ON (Z1_GRIPPER) — {len(JOINTS)} joints {JOINTS}; action and "
               f"observation.state are ({len(JOINTS)},), velocities in observation.velocity")
-    print(f"task: {TASK!r}" + (f" (success = cube_0 within {pt.SUCCESS_TOL_M:.2f} m of the goal "
-                               "at the last frame)" if TASK_KIND == "push" else " (no task labels)"))
+    print(f"task: {TASK!r}" + (f" (success = {SUCCESS_TEXT})" if LABELLED else " (no task labels)"))
+    if TASK_KIND == ppt.TASK_KIND:
+        print(f"instructions: one per episode, drawn from {list(ppt.INSTRUCTIONS)}")
     if SEED_SOURCE == "entropy":
         print(f"run seed: {SEED} (drawn from OS entropy — two runs of this command "
               f"randomize differently)")
@@ -298,7 +324,7 @@ def main() -> int:
     # (environment_state 7 -> 17, plus next.reward / next.success / next.done).
     # The gripper flag swaps in the 7-joint layout; off, nothing changes.
     features = pt.harvest_features(TASK_KIND, JOINTS, gripper=GRIPPER)
-    kinematics = pt.Z1Kinematics(gripper=GRIPPER) if TASK_KIND == "push" else None
+    kinematics = pt.Z1Kinematics(gripper=GRIPPER) if LABELLED else None
     successes, final_distances = 0, []
     steps_per_frame = max(PHYSICS_HZ // FPS, 1)
     randomizations = []
@@ -410,6 +436,15 @@ def main() -> int:
             data = record_episode(world, z1, cubes, None, FRAMES, steps_per_frame,
                                   camera=record_camera, rest_frame=rest_frame,
                                   expert=expert, goal=goal)
+        elif TASK_KIND == ppt.TASK_KIND:
+            goal = randomization["goal"]["position_m"]
+            target = randomization["cubes"][0]
+            expert = ppt.PickPlaceExpert(kinematics, as_float32(home), target["position_xy_m"],
+                                         target["yaw_rad"], target["size_m"], goal, FRAMES, FPS)
+            print(f"  instruction: {randomization['instruction']!r}")
+            data = record_episode(world, z1, cubes, None, FRAMES, steps_per_frame,
+                                  camera=record_camera, rest_frame=rest_frame,
+                                  expert=expert, goal=goal)
         else:
             targets = waypoint_policy(limits, dr.episode_seed(SEED, episode), FRAMES)
             data = record_episode(world, z1, cubes, targets, FRAMES, steps_per_frame,
@@ -449,7 +484,25 @@ def main() -> int:
             randomization["reapproaches"] = expert.reapproaches
             successes += ok
             final_distances.append(final)
-        writer.add_episode(data)
+        elif TASK_KIND == ppt.TASK_KIND:
+            line, ok, final = ppt.summarize_episode(episode, data["observation.environment_state"], goal)
+            print(line)
+            track = np.abs(data["action"][:, :6] - data["observation.state"][:, :6]).max(axis=0)
+            print(f"  pick_place ep{episode}: face {np.round(expert.opening[:2], 2).tolist()}, "
+                  f"jaw open/closed {expert.jaw_open:.3f}/{expert.jaw_closed:.3f} rad, "
+                  f"worst IK error {max(expert.hover_err, expert.ik_err) * 1000:.1f} mm, "
+                  f"regrasps {expert.regrasps}, final phase {expert.phase}, "
+                  f"max |command - measured| per joint {np.round(track, 3).tolist()} rad")
+            if episode == 0:
+                _check_tool_kinematics(z1, kinematics, data["observation.state"][-1, :6])
+            randomization["final_goal_distance_m"] = final
+            randomization["success"] = ok
+            randomization["regrasps"] = expert.regrasps
+            randomization["final_phase"] = expert.phase
+            successes += ok
+            final_distances.append(final)
+        # A per-episode instruction (pick_place) is that episode's task string.
+        writer.add_episode(data, task=randomization.get("instruction"))
 
     info = writer.finalize()
 
@@ -483,10 +536,9 @@ def main() -> int:
     else:
         print("  sim frames: none — dataset is state-only, so the world-model "
               "rollouts have no sim image to condition on")
-    if TASK_KIND == "push":
+    if LABELLED:
         print(f"  final cube_0-to-goal distances (m): {[round(d, 4) for d in final_distances]}")
-        print(f"task success: {successes}/{EPISODES} (cube_0 within {pt.SUCCESS_TOL_M:.2f} m "
-              "of the goal at the last frame)")
+        print(f"task success: {successes}/{EPISODES} ({SUCCESS_TEXT})")
     print("HARVEST_OK: episodes written in LeRobot v3.0 format")
     return 0
 

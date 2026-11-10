@@ -113,16 +113,27 @@ CORRIDOR_BEHIND_M = 0.10
 TASK_ENV = "Z1_HARVEST_TASK"
 DEFAULT_TASK = "push"
 TASK_SWEEP = "sweep the workspace with the Z1 arm"
-TASK_TEXT = {"push": TASK_PUSH, "sweep": TASK_SWEEP}
+# `pick_place` is defined in pick_place_task.py (which imports this module, so
+# only what task SELECTION needs is repeated here). Its text is the dataset-level
+# description: every episode stores its own instruction as the LeRobot task.
+TASK_PICK_PLACE = "pick up the named cube and place it on the green pad with the Z1 gripper"
+TASK_TEXT = {"push": TASK_PUSH, "sweep": TASK_SWEEP, "pick_place": TASK_PICK_PLACE}
+# Tasks with a goal: environment_state (17) and next.reward/success/done.
+LABELLED_TASKS = ("push", "pick_place")
+# Tasks that cannot be done without the gripper: Z1_GRIPPER is implied.
+GRIPPER_TASKS = ("pick_place",)
 # Push episodes are longer: a re-approach costs ~1 s on top of the ~2.7 s
 # approach + push. Sweep keeps the 120 frames every earlier harvest used.
-DEFAULT_FRAMES = {"push": 180, "sweep": 120}
+# Pick-and-place is ~7.5 s of scripted motion plus room for one regrasp.
+DEFAULT_FRAMES = {"push": 180, "sweep": 120, "pick_place": 300}
 DEFAULT_ROOTS = {"push": "/data/lerobot/brainstack/z1_sim_push_v0",
                  "sweep": "/data/lerobot/brainstack/z1_sim_sweep_v0"}
 # A gripper harvest has a different schema (7 joints), so it never shares a
 # default root with the 6-DoF dataset of the same task.
 GRIPPER_ROOTS = {"push": "/data/lerobot/brainstack/z1_sim_push_gripper_v0",
-                 "sweep": "/data/lerobot/brainstack/z1_sim_sweep_gripper_v0"}
+                 "sweep": "/data/lerobot/brainstack/z1_sim_sweep_gripper_v0",
+                 # pick_place has no 6-DoF dataset: it is always a gripper harvest.
+                 "pick_place": "/data/lerobot/brainstack/z1_sim_pick_place_gripper_v0"}
 
 # -- the gripper (Z1_GRIPPER) ---------------------------------------------------
 GRIPPER_ENV = "Z1_GRIPPER"
@@ -140,7 +151,10 @@ GRIPPER_DAMPING = 4.0         # N m s / rad
 
 
 def resolve_gripper(environ) -> bool:
-    """Z1_GRIPPER: unset, empty, 0, false, no, off -> the bare 6-DoF arm."""
+    """Z1_GRIPPER: unset, empty, 0, false, no, off -> the bare 6-DoF arm —
+    unless Z1_HARVEST_TASK is a task that needs the gripper (GRIPPER_TASKS)."""
+    if (environ.get(TASK_ENV) or "").strip().lower() in GRIPPER_TASKS:
+        return True
     return (environ.get(GRIPPER_ENV) or "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
@@ -242,7 +256,7 @@ def harvest_features(task: str, joint_names=JOINT_NAMES, gripper: bool = False) 
                     "observation.velocity": {**vector, "names": [f"{n}.vel" for n in names]}}
     features["observation.environment_state"] = {"dtype": "float32", "shape": (7,),
                                                  "names": ENV_STATE_NAMES_PUSH[:7]}
-    if task == "push":
+    if task in LABELLED_TASKS:
         features["observation.environment_state"] = {
             "dtype": "float32", "shape": (len(ENV_STATE_NAMES_PUSH),),
             "names": list(ENV_STATE_NAMES_PUSH)}

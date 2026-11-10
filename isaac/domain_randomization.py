@@ -47,7 +47,9 @@ CUBE_X_M = (0.25, 0.50)
 CUBE_Y_M = (-0.20, 0.20)
 # The goal for cube_0 (push task only) is the 5th axis: `push_task.GOAL_DX_M`
 # along +x from the spawn, capped inside the reach. See `sample(task=...)`.
-TASKS = ("push", "sweep")
+# `pick_place` adds its own axes on top (instruction variant, pad position,
+# graspable cube size): `pick_place_task.randomize`.
+TASKS = ("push", "sweep", "pick_place")
 
 # ---------------------------------------------------------------- eval splits
 # `make isaac.eval` scores a policy on two splits. `id` draws every axis from
@@ -255,6 +257,12 @@ def _draw(seed: int, run_seed: int, episode_index: int, n_cubes: int, task: str,
         out["goal"] = push_task.sample_goal(rng, cubes[0]["position_xy_m"], cubes[0]["size_m"])
         for other in cubes[1:]:
             _clear_push_corridor(cubes[0], other, out["goal"])
+    elif task == "pick_place":
+        # Imported here: pick_place_task reads this module's size range.
+        import pick_place_task
+
+        out["task"] = "pick_place"
+        out.update(pick_place_task.randomize(rng, cubes))
     return out
 
 
@@ -302,7 +310,10 @@ def summarize(dr: dict) -> str:
             f"friction={dr['table_friction']:.3f} {cubes}")
     if "goal" in dr:
         gx, gy, _ = dr["goal"]["position_m"]
-        line += f" goal@({gx:.3f},{gy:.3f})/+{dr['goal']['dx_m'] * 100:.1f}cm"
+        if "dx_m" in dr["goal"]:
+            line += f" goal@({gx:.3f},{gy:.3f})/+{dr['goal']['dx_m'] * 100:.1f}cm"
+        else:  # pick_place: the pad, and which instruction variant was drawn
+            line += f" pad@({gx:.3f},{gy:.3f}) variant={dr['variant']}"
     if "split" in dr:
         line += f" split={dr['split']}"
     return line

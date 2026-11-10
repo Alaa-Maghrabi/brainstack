@@ -85,12 +85,15 @@ services:
       PRIVACY_CONSENT: "Y"
       OMNI_KIT_ACCEPT_EULA: "YES"
       # push (default) = scripted push-to-goal expert with next.reward/success/done;
-      # sweep = the old joint-space sweep. Empty root = the task's default
-      # (/data/lerobot/brainstack/z1_sim_push_v0 or .../z1_sim_sweep_v0).
+      # sweep = the old joint-space sweep; pick_place = language-conditioned
+      # pick-and-place with the gripper (implies Z1_GRIPPER, one instruction per
+      # episode). Empty root = the task's default
+      # (/data/lerobot/brainstack/z1_sim_push_v0, .../z1_sim_sweep_v0 or
+      # .../z1_sim_pick_place_gripper_v0).
       Z1_HARVEST_TASK: ${Z1_HARVEST_TASK:-push}
       Z1_HARVEST_ROOT: ${Z1_HARVEST_ROOT:-}
       Z1_HARVEST_EPISODES: ${Z1_HARVEST_EPISODES:-5}
-      # Empty = the task's default (180 push, 120 sweep).
+      # Empty = the task's default (180 push, 120 sweep, 300 pick_place).
       Z1_HARVEST_FRAMES: ${Z1_HARVEST_FRAMES:-}
       Z1_HARVEST_FPS: ${Z1_HARVEST_FPS:-30}
       # No default on purpose: unset means the harvest draws its run seed from
@@ -110,6 +113,7 @@ services:
       Z1_MESH_ROOT: ${Z1_MESH_ROOT:-}
       # 1 = the arm WITH Unitree's gripper: 7 joints, action/observation.state (7,),
       # default root .../z1_sim_<task>_gripper_v0. 0 = the 6-DoF arm, schema unchanged.
+      # Z1_HARVEST_TASK=pick_place turns it on whatever is set here.
       Z1_GRIPPER: ${Z1_GRIPPER:-0}
     restart: "no"
 

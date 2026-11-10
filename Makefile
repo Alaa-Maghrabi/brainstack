@@ -241,19 +241,22 @@ isaac.build: ## Build brainstack's OWN Isaac Sim 6.0.1 image (python 3.12, isola
 isaac.check.own: ## Boot the headless scene INSIDE brainstack's own Isaac container (GPU)
 	@ISAAC_IMAGE=$(ISAAC_IMAGE) bash scripts/isaac_scene.sh $(ARGS)
 
-isaac.harvest: ## Harvest randomized Z1 sim episodes to NFS in LeRobot v3.0 (GPU); ARGS="--gripper" = 7-joint arm
+isaac.harvest: ## Harvest randomized Z1 sim episodes to NFS in LeRobot v3.0 (GPU); ARGS="--gripper" = 7-joint arm, ARGS="--task pick_place" = language-conditioned pick-and-place
 	@ISAAC_IMAGE=$(ISAAC_IMAGE) bash scripts/isaac_harvest.sh $(ARGS)
 
 isaac.eval: ## Closed-loop Z1 push eval (GPU): ARGS="--policy expert|<ckpt> --episodes N --split id|shift [--dry-run]"
 	@ISAAC_IMAGE=$(ISAAC_IMAGE) LEROBOT_IMAGE=$(LEROBOT_IMAGE) bash scripts/isaac_eval.sh $(ARGS)
 
-isaac.test: ## Offline harvest + eval checks (LeRobot schema, randomization, eval loop) — no GPU
+isaac.test: ## Offline harvest + pick-and-place + eval checks (LeRobot schema, randomization, experts, eval loop) — no GPU
 	docker run --rm --platform linux/amd64 $(ISAAC_IMAGE) \
 		/opt/brainstack/test_harvest_offline.py
 	docker run --rm --platform linux/amd64 $(ISAAC_IMAGE) \
 		/opt/brainstack/test_z1_cache_offline.py
 	docker run --rm --platform linux/amd64 $(ISAAC_IMAGE) \
 		/opt/brainstack/test_eval_offline.py
+	docker run --rm --platform linux/amd64 -v $(CURDIR):/repo:ro -e BRAINSTACK_REPO=/repo $(ISAAC_IMAGE) \
+		/opt/brainstack/test_pick_place_offline.py
+	python3 scripts/test_isaac_harvest_wrapper.py
 	python3 scripts/test_isaac_eval_wrapper.py
 
 isaac.shell: ## Interactive shell in brainstack's Isaac image (GPU attached)
