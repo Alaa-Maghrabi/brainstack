@@ -33,6 +33,7 @@ import pick_place_task as ppt  # noqa: E402
 import push_task as pt  # noqa: E402
 import z1_urdf  # noqa: E402
 from lerobot_writer import LeRobotV3Writer  # noqa: E402
+from pick_place_fake import FakeSim  # noqa: E402  (shared with the brain runner's fakes)
 
 HERE = Path(__file__).resolve().parent
 # The plumbing test reads the wrapper, compose, Dockerfile and Makefile, which
@@ -52,105 +53,6 @@ def _raises(exc, fn, *args, **kwargs) -> bool:
     except exc:
         return True
     return False
-
-
-# ---------------------------------------------------------------- the fake sim
-class FakeSim:
-    """A kinematic stand-in for the PhysX scene, for the expert's logic only.
-
-    Models: joints that lag their targets (first order, `lag` per frame) and
-    sit a constant `sag` off them (what the importer's drives do, per
-    isaac-sim.md); a cube resting on the table; the closing jaw pushing the
-    cube onto the fixed pad; a grasp once both pads touch it (the cube then
-    rides with link06); a release when the jaw reopens (the cube drops straight
-    down). `slips` makes that many grasps fail: the cube is knocked sideways
-    out of the jaws and turned, as a bad closure would.
-
-    Records as `violations` anything a real scene would punish: the jaws
-    arriving over the cube not open wide enough, off-centre, tilted or not
-    square to its faces; the fixed pad inside the cube; the tips in the table.
-
-    Does NOT model: contact forces, friction, whether the angled pads actually
-    hold the cube, inertia, or collisions with cube_1. Those are the GPU run's.
-    """
-
-    def __init__(self, cube_xy, yaw: float, size: float, lag: float = 0.6,
-                 sag=(0.03, -0.04, 0.02, 0.0, 0.0, 0.0), slips: int = 0) -> None:
-        self.q = np.zeros(7)
-        self.size = float(size)
-        self.cube = np.array([cube_xy[0], cube_xy[1], self.size / 2.0], dtype=np.float64)
-        self.yaw = float(yaw)
-        self.lag, self.sag = float(lag), np.asarray(sag, dtype=np.float64)
-        self.slips = int(slips)
-        self.held: np.ndarray | None = None
-        self.held_angle = 0.0
-        self.engaged = False          # the jaws are down around the cube
-        self.grasps = 0
-        self.drop_heights: list[float] = []
-        self.violations: list[str] = []
-
-    def cube_pose(self) -> np.ndarray:
-        return np.array([*self.cube, math.cos(self.yaw / 2), 0.0, 0.0, math.sin(self.yaw / 2)])
-
-    def step(self, command) -> None:
-        target = np.asarray(command, dtype=np.float64).copy()
-        target[:6] += self.sag
-        self.q += self.lag * (target - self.q)
-        T = KIN.frames(self.q[:6])[-1]
-        R, t = T[:3, :3], T[:3, 3]
-        tip = R @ KIN.tool_tip_local + t
-        angle = -self.q[6]
-        if tip[2] < 0.004:
-            self.violations.append(f"jaw tips {tip[2] * 1000:.1f} mm above the table")
-        if self.held is not None:
-            if angle > self.held_angle + 0.02:      # released: straight down
-                self.drop_heights.append(float(self.cube[2] - self.size / 2.0))
-                self.cube[2] = self.size / 2.0
-                self.held = None
-            else:
-                self.cube = R @ self.held + t
-            return
-
-        local = R.T @ (self.cube - t)
-        axis, opening = R @ KIN.tool_axis_local, R @ ppt.OPEN_AXIS_LOCAL
-        around = (tip[2] < self.size - 0.002 and abs(local[2]) < 0.09
-                  and abs(local[1]) < (GEOMETRY.width_y + self.size) / 2.0)
-        if not around:
-            self.engaged = False
-            return
-        back = self.size - tip[2]                   # cube's top edge, back from the tips
-        face_gap = local[2] - self.size / 2.0 - GEOMETRY.stator_pad_z
-        gap = GEOMETRY.gap(angle, back)
-        if not self.engaged:                        # the moment the jaws come down around it
-            self.engaged = True
-            square = max(abs(float(np.dot(opening[:2], f[:2])))
-                         for f in ppt.PickPlaceExpert._faces(self.yaw))
-            if axis[2] > -0.995:
-                self.violations.append("tool not vertical over the cube")
-            if square < math.cos(math.radians(3.0)):
-                self.violations.append("jaws not square to the cube's faces")
-            if abs(local[1]) > 0.012:
-                self.violations.append(f"cube {local[1] * 1000:.1f} mm off the jaws' centre line")
-            if face_gap < 0.0 or gap < self.size + face_gap + 0.004:
-                self.violations.append(
-                    f"jaws came down on the cube (fixed pad gap {face_gap * 1000:.1f} mm, "
-                    f"opening {gap * 1000:.1f} mm for a {self.size * 1000:.0f} mm cube)")
-        if face_gap < -0.0015:
-            self.violations.append(f"fixed pad {-face_gap * 1000:.1f} mm inside the cube")
-        if gap < self.size + face_gap:              # the moving jaw pushes the cube over
-            shift = min(self.size + face_gap - gap, max(face_gap, 0.0))
-            self.cube[:2] -= opening[:2] * shift
-            face_gap -= shift
-        if gap <= self.size + 5e-4 and face_gap <= 5e-4:
-            if self.slips > 0:                      # a failed closure: knocked out, turned
-                self.slips -= 1
-                side = R @ np.cross(ppt.OPEN_AXIS_LOCAL, KIN.tool_axis_local)
-                self.cube[:2] += side[:2] * 0.07
-                self.yaw += 0.4
-                return
-            self.grasps += 1
-            self.held = R.T @ (self.cube - t)
-            self.held_angle = angle
 
 
 def _episode(seed: int = SEED, index: int = 0, split: str | None = None) -> dict:
