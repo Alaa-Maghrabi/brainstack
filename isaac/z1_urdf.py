@@ -24,6 +24,15 @@ anything they should stop on. `prepare_urdf()` patches each with a primitive
 cylinder spanning the joint origins the link connects — length and centre from
 that span, radius from the neighbouring links' cylinders — and reports the
 addition under `links_collision_added`.
+
+THE GRIPPER (`prepare_urdf(gripper=True)`, off by default). Unitree's z1.urdf
+is the arm alone; the gripper lives behind `UnitreeGripper:=true` in the xacro
+it was expanded from. `assets/z1/z1_gripper.urdf.fragment` is exactly what that
+switch adds to xacro's output (two links, a fixed mount and the revolute
+`jointGripper`), and it is grafted after the last arm link — where xacro puts
+it. Its collision geometry is mesh-only, so each mesh is replaced by boxes
+measured off Unitree's STLs (`assets/z1/z1_gripper_collision.json`) and the
+swap is reported under `links_collision_substituted`.
 """
 
 from __future__ import annotations
@@ -38,7 +47,17 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 VENDORED_URDF = HERE / "assets" / "z1" / "z1.urdf"
+GRIPPER_FRAGMENT = HERE / "assets" / "z1" / "z1_gripper.urdf.fragment"
+GRIPPER_COLLISION = HERE / "assets" / "z1" / "z1_gripper_collision.json"
 JOINT_NAMES = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
+GRIPPER_JOINT_NAME = "jointGripper"   # joint 7: 0 = closed, lower limit = open
+GRIPPER_LINK_NAMES = ["gripperStator", "gripperMover"]
+
+
+def joint_names(gripper: bool = False) -> list[str]:
+    """The actuated joints in URDF order: the six arm joints, plus the gripper
+    joint when the arm is built with one."""
+    return JOINT_NAMES + [GRIPPER_JOINT_NAME] if gripper else list(JOINT_NAMES)
 
 
 def joint_limits(urdf_path: str | Path = VENDORED_URDF) -> dict[str, tuple[float, float]]:
@@ -174,8 +193,54 @@ def _insert_collision(link, collision):
         link.append(collision)
 
 
+def _graft_gripper(root, fragment: Path) -> list[str]:
+    """Insert Unitree's gripper fragment after the last arm link, in the order
+    xacro emits it. Returns the names of the links it added.
+
+    The fragment is a slice of xacro output (several top-level elements), so it
+    is wrapped in a throwaway root to parse. Its mount joint names its parent;
+    that must be the link the last arm joint drives, or the fragment belongs to
+    a different arm and grafting it would build a robot Unitree never shipped."""
+    elements = list(ET.fromstring(f"<fragment>{Path(fragment).read_text()}</fragment>"))
+    new_links = [e.get("name") for e in elements if e.tag == "link"]
+    existing = {link.get("name"): link for link in root.findall("link")}
+    clash = sorted(set(new_links) & set(existing))
+    if clash:
+        raise ValueError(f"URDF already has the gripper links {clash}")
+    parents = [j.find("parent").get("link") for j in elements
+               if j.tag == "joint" and j.find("parent").get("link") not in new_links]
+    last_arm_link = None
+    for joint in root.findall("joint"):
+        if joint.get("name") == JOINT_NAMES[-1]:
+            last_arm_link = joint.find("child").get("link")
+    if last_arm_link is None or parents != [last_arm_link]:
+        raise ValueError(f"gripper fragment mounts on {parents}, but the last arm "
+                         f"link is {last_arm_link!r}")
+    anchor = existing[last_arm_link]
+    index = list(root).index(anchor) + 1
+    elements[-1].tail = anchor.tail  # keep the file's indentation
+    for offset, element in enumerate(elements):
+        root.insert(index + offset, element)
+    return new_links
+
+
+def _box_collisions(boxes):
+    """`<collision>` elements for measured boxes ({"xyz": centre, "size": extents})."""
+    out = []
+    for box in boxes:
+        collision = ET.Element("collision")
+        origin = ET.SubElement(collision, "origin")
+        origin.set("rpy", "0 0 0")
+        origin.set("xyz", " ".join(_fmt_num(float(v)) for v in box["xyz"]))
+        geometry = ET.SubElement(collision, "geometry")
+        ET.SubElement(geometry, "box").set(
+            "size", " ".join(_fmt_num(float(v)) for v in box["size"]))
+        out.append(collision)
+    return out
+
+
 def prepare_urdf(dest_dir: str | Path, src: str | Path = VENDORED_URDF,
-                 mesh_root: Path | None = None) -> tuple[Path, dict]:
+                 mesh_root: Path | None = None, gripper: bool = False) -> tuple[Path, dict]:
     """Write an import-ready copy of the URDF into `dest_dir`.
 
     Returns `(path, gaps)` where `gaps` records what had to be substituted or
@@ -183,15 +248,43 @@ def prepare_urdf(dest_dir: str | Path, src: str | Path = VENDORED_URDF,
     [...], "links_without_collision": [...]}`. All of it belongs in the run
     log — a "coarse import" that does not say where it is coarse is just an
     undocumented one.
+
+    `gripper=True` grafts Unitree's gripper (joint 7, `jointGripper`) onto the
+    last arm link and adds `"gripper": True`, `"gripper_links"` and
+    `"links_collision_substituted"` (links whose mesh collision became measured
+    boxes) to `gaps`. `gripper=False` writes the same bytes and the same gaps
+    it always has.
     """
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     tree = ET.parse(src)
     root = tree.getroot()
 
-    substituted, dropped, added, no_collision = [], [], [], []
+    gripper_links, primitives = [], {}
+    if gripper:
+        gripper_links = _graft_gripper(root, GRIPPER_FRAGMENT)
+        primitives = json.loads(GRIPPER_COLLISION.read_text())["links"]
+
+    substituted, dropped, added, no_collision, collision_substituted = [], [], [], [], []
     for link in root.findall("link"):
         name = link.get("name")
+        mesh_collisions = [c for c in link.findall("collision")
+                           if c.find("geometry/mesh") is not None
+                           and not _mesh_is_resolvable(c.find("geometry/mesh").get("filename"), mesh_root)]
+        if mesh_collisions:
+            # A collision mesh that cannot be loaded would import as no shape at
+            # all. Swap it for the boxes measured off that mesh; with none on
+            # record the link falls through to the derived-cylinder patch below.
+            position = list(link).index(mesh_collisions[0])
+            tail = mesh_collisions[0].tail
+            for collision in mesh_collisions:
+                link.remove(collision)
+            boxes = primitives.get(name, {}).get("boxes", [])
+            for offset, collision in enumerate(_box_collisions(boxes)):
+                collision.tail = tail
+                link.insert(position + offset, collision)
+            if boxes:
+                collision_substituted.append(name)
         collisions = link.findall("collision")
         if link.find("inertial") is not None and not collisions:
             # Pre-existing in Unitree's file, not caused by this rewrite — but a
@@ -236,6 +329,12 @@ def prepare_urdf(dest_dir: str | Path, src: str | Path = VENDORED_URDF,
         "links_collision_added": added,
         "links_without_collision": no_collision,
     }
+    if gripper:
+        gaps.update({
+            "gripper": True,
+            "gripper_links": gripper_links,
+            "links_collision_substituted": collision_substituted,
+        })
     return out, gaps
 
 
@@ -323,15 +422,18 @@ def _find_usd(key_dir: Path) -> Path | None:
 
 
 def ensure_z1_usd(cache_dir: str | Path, mesh_root: Path | None = None,
-                  force: bool = False) -> tuple[str, dict]:
+                  force: bool = False, gripper: bool = False) -> tuple[str, dict]:
     """Prepared URDF -> USD, cached on NFS under usd/<key[:12]>/.
 
     The key covers the prepared URDF and import settings, so a changed input
     re-imports instead of reusing a stale USD. `force` removes only that key
-    dir; legacy usd/z1_N dirs are never touched.
+    dir; legacy usd/z1_N dirs are never touched. `gripper` builds the arm with
+    its gripper: a different prepared URDF (kept in its own `urdf-gripper/`
+    so the two never overwrite each other), hence a different key dir.
     """
     cache_dir = Path(cache_dir)
-    urdf, gaps = prepare_urdf(cache_dir / "urdf", mesh_root=mesh_root)
+    urdf, gaps = prepare_urdf(cache_dir / ("urdf-gripper" if gripper else "urdf"),
+                              mesh_root=mesh_root, gripper=gripper)
     key = usd_cache_key(urdf, mesh_root)
     key_dir = cache_dir / "usd" / key[:12]
     if force and key_dir.exists():

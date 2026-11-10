@@ -86,6 +86,27 @@ def test_changed_inputs_miss_cache():
         z1_urdf.urdf_to_usd = orig
 
 
+def test_gripper_gets_its_own_key_dir_and_leaves_the_arm_cache_alone():
+    fake, orig = _patched()
+    try:
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            arm_path, arm = z1_urdf.ensure_z1_usd(t)
+            arm_urdf = (t / "urdf" / "z1.urdf").read_bytes()
+            _, grip = z1_urdf.ensure_z1_usd(t, gripper=True)
+            assert grip["cache_key"] != arm["cache_key"] and fake.calls == 2
+            assert grip["gripper"] is True and "gripper" not in arm
+            # the gripper URDF is prepared beside, not over, the arm-only one
+            assert (t / "urdf" / "z1.urdf").read_bytes() == arm_urdf
+            assert b"jointGripper" in (t / "urdf-gripper" / "z1.urdf").read_bytes()
+            again_path, again = z1_urdf.ensure_z1_usd(t)
+            _, grip_again = z1_urdf.ensure_z1_usd(t, gripper=True)
+            assert again["cached"] is True and grip_again["cached"] is True
+            assert again_path == arm_path and fake.calls == 2
+    finally:
+        z1_urdf.urdf_to_usd = orig
+
+
 def test_force_removes_only_its_key_dir():
     fake, orig = _patched()
     try:

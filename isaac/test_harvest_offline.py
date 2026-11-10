@@ -366,6 +366,166 @@ def test_joint_limits_match_unitrees_urdf():
         assert lo < hi
 
 
+# ------------------------------------------------------------ the Z1 gripper
+# sha256 of what prepare_urdf() wrote BEFORE the gripper option existed (10430
+# bytes, same on host python 3.12.3 and the image's 3.12.13). gripper=False
+# must keep writing exactly this, or every cached 6-DoF USD key changes.
+ARM_ONLY_PREPARED_SHA256 = "310dd035c846c052886db7bb39158dbfb4658ef98d7395499efc5b0781056ebb"
+VENDORED_SHA256 = {
+    "z1.urdf": "8c065e6c8ba910c4fa01d3f5261541f54b864af97bdd98388d8a9f5ddd8e6833",
+    "z1_gripper.urdf.fragment": "3766b9424894cc773849bfac4849afcf08f56fd97c59a1a6ca813c05f705e148",
+    "z1_gripper_collision.json": "601c08901e7b3a376a9fa84ea8521292490127ad0680d82e701c85e3d62241d0",
+}
+
+
+def _sha256(path):
+    import hashlib
+
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def test_vendored_z1_assets_match_provenance():
+    """z1.urdf is never edited in place, and the gripper files are the ones
+    PROVENANCE.md records — both the constant here and the document must move
+    together with the bytes."""
+    assets = z1_urdf.VENDORED_URDF.parent
+    provenance = (assets / "PROVENANCE.md").read_text()
+    for name, digest in VENDORED_SHA256.items():
+        assert _sha256(assets / name) == digest, name
+        assert digest in provenance, f"PROVENANCE.md does not record {name}'s sha256"
+    assert "f10d1c6add85785542fed20fc5e3b4e66a13f64b" in provenance
+
+
+def test_no_gripper_output_is_byte_identical_to_before():
+    with tempfile.TemporaryDirectory() as tmp:
+        default, gaps = z1_urdf.prepare_urdf(Path(tmp) / "a")
+        explicit, gaps_explicit = z1_urdf.prepare_urdf(Path(tmp) / "b", gripper=False)
+        assert _sha256(default) == ARM_ONLY_PREPARED_SHA256
+        assert default.read_bytes() == explicit.read_bytes()
+        assert gaps == gaps_explicit
+        assert sorted(gaps) == ["links_collision_added", "links_left_invisible",
+                                "links_visuals_substituted", "links_without_collision",
+                                "mesh_root", "source"], sorted(gaps)
+    assert z1_urdf.joint_names() == z1_urdf.JOINT_NAMES
+
+
+def test_gripper_urdf_has_seven_joints_and_complete_gripper_links():
+    import xml.etree.ElementTree as ET
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path, gaps = z1_urdf.prepare_urdf(tmp, gripper=True)
+        root = ET.parse(path).getroot()
+
+    moving = [j.get("name") for j in root.findall("joint") if j.get("type") != "fixed"]
+    assert moving == z1_urdf.joint_names(gripper=True), moving
+    assert len(moving) == 7 and moving[-1] == z1_urdf.GRIPPER_JOINT_NAME == "jointGripper"
+
+    joints = {j.get("name"): j for j in root.findall("joint")}
+    grip = joints["jointGripper"]
+    assert grip.get("type") == "revolute"
+    assert grip.find("parent").get("link") == "gripperStator"
+    assert grip.find("child").get("link") == "gripperMover"
+    limit = grip.find("limit")
+    values = {k: float(limit.get(k)) for k in ("lower", "upper", "effort", "velocity")}
+    assert all(math.isfinite(v) for v in values.values()), values
+    # Unitree's numbers: -90 deg (open) .. 0 (closed), 30 N.m, 3.1415 rad/s.
+    assert np.isclose(values["lower"], -math.pi / 2) and values["upper"] == 0.0
+    assert values["lower"] < values["upper"]
+    assert values["effort"] == 30.0 and np.isclose(values["velocity"], 3.1415)
+    # The gripper hangs off the LAST arm link, through a fixed mount.
+    mount = joints["gripperStator"]
+    assert mount.get("type") == "fixed"
+    assert mount.find("parent").get("link") == "link06"
+    assert mount.find("child").get("link") == "gripperStator"
+
+    links = {link.get("name"): link for link in root.findall("link")}
+    assert gaps["gripper"] is True
+    assert gaps["gripper_links"] == z1_urdf.GRIPPER_LINK_NAMES == ["gripperStator", "gripperMover"]
+    for name in z1_urdf.GRIPPER_LINK_NAMES:
+        link = links[name]
+        assert float(link.find("inertial/mass").get("value")) > 0, name
+        collisions = link.findall("collision")
+        assert len(collisions) >= 1, name
+        for collision in collisions:
+            # mesh-only upstream -> measured boxes, each with a real volume
+            size = [float(v) for v in collision.find("geometry/box").get("size").split()]
+            assert len(size) == 3 and all(0.001 < v < 0.2 for v in size), (name, size)
+        assert link.findall("visual"), name
+    assert np.isclose(float(links["gripperStator"].find("inertial/mass").get("value")), 0.52603655)
+    assert np.isclose(float(links["gripperMover"].find("inertial/mass").get("value")), 0.27621302)
+
+    # Nothing in the file may still need a ROS workspace or a mesh on disk.
+    assert not [m.get("filename") for m in root.iter("mesh")]
+    assert gaps["links_collision_substituted"] == ["gripperStator", "gripperMover"]
+    assert gaps["links_visuals_substituted"][-2:] == ["gripperStator", "gripperMover"]
+    assert gaps["links_collision_added"] == ["link01", "link05"]
+    assert gaps["links_without_collision"] == [] and gaps["links_left_invisible"] == []
+    # The arm half is untouched: same 10 arm collisions as without the gripper.
+    arm = sum(len(links[n].findall("collision")) for n in links if n.startswith("link"))
+    assert arm == 10, arm
+
+
+def test_gripper_boxes_are_the_measured_ones_and_the_pads_meet_when_closed():
+    import xml.etree.ElementTree as ET
+
+    measured = json.loads(z1_urdf.GRIPPER_COLLISION.read_text())["links"]
+    with tempfile.TemporaryDirectory() as tmp:
+        path, _ = z1_urdf.prepare_urdf(tmp, gripper=True)
+        root = ET.parse(path).getroot()
+    links = {link.get("name"): link for link in root.findall("link")}
+    boxes = {}
+    for name in z1_urdf.GRIPPER_LINK_NAMES:
+        boxes[name] = [([float(v) for v in c.find("origin").get("xyz").split()],
+                        [float(v) for v in c.find("geometry/box").get("size").split()])
+                       for c in links[name].findall("collision")]
+        assert len(boxes[name]) == len(measured[name]["boxes"]) == 3, name
+        for (xyz, size), box in zip(boxes[name], measured[name]["boxes"]):
+            assert np.allclose(xyz, box["xyz"]) and np.allclose(size, box["size"]), name
+
+    # At joint = 0 (closed) the mover's pad sits on the stator's pad: the last
+    # box of each is the pad, the joint is 0.049 m along the stator's X, and
+    # the two faces must coincide (0.2 mm = the boxes' rounding) over the same
+    # X range — otherwise "closed" would leave a gap or start interpenetrated.
+    joint_x = float(next(j for j in root.findall("joint") if j.get("name") == "jointGripper")
+                    .find("origin").get("xyz").split()[0])
+    (s_xyz, s_size), (m_xyz, m_size) = boxes["gripperStator"][-1], boxes["gripperMover"][-1]
+    stator_top = s_xyz[2] + s_size[2] / 2
+    mover_bottom = m_xyz[2] - m_size[2] / 2
+    assert abs(stator_top - mover_bottom) <= 2e-4, (stator_top, mover_bottom)
+    assert np.isclose(s_xyz[0], joint_x + m_xyz[0]) and np.isclose(s_size[0], m_size[0])
+
+
+def test_gripper_keeps_real_collision_meshes_when_mesh_root_has_them():
+    """With Unitree's z1_description on disk the collision meshes stay; the
+    boxes are only the fallback for a mesh that cannot be loaded."""
+    import xml.etree.ElementTree as ET
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mesh_root = Path(tmp) / "z1_description"
+        (mesh_root / "meshes" / "collision").mkdir(parents=True)
+        for name in ("z1_GripperStator.STL", "z1_GripperMover.STL"):
+            (mesh_root / "meshes" / "collision" / name).write_bytes(b"stl")
+        path, gaps = z1_urdf.prepare_urdf(Path(tmp) / "out", mesh_root=mesh_root, gripper=True)
+        root = ET.parse(path).getroot()
+    assert gaps["links_collision_substituted"] == []
+    kept = sorted(m.get("filename").rsplit("/", 1)[1]
+                  for m in root.findall("link/collision/geometry/mesh"))
+    assert kept == ["z1_GripperMover.STL", "z1_GripperStator.STL"], kept
+
+
+def test_gripper_fragment_refuses_an_arm_it_does_not_fit():
+    """Grafting twice (or onto a URDF whose last link is not the fragment's
+    parent) must raise, not write a robot Unitree never shipped."""
+    with tempfile.TemporaryDirectory() as tmp:
+        with_gripper, _ = z1_urdf.prepare_urdf(Path(tmp) / "a", gripper=True)
+        try:
+            z1_urdf.prepare_urdf(Path(tmp) / "b", src=with_gripper, gripper=True)
+        except ValueError as exc:
+            assert "gripper" in str(exc)
+        else:
+            raise AssertionError("a second gripper was grafted onto the first")
+
+
 # ------------------------------------------------------------ dataset schema
 def test_dataset_layout_and_info():
     with tempfile.TemporaryDirectory() as tmp:
