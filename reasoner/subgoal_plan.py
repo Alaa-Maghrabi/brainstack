@@ -22,7 +22,9 @@ bench means the same thing on the other:
   groot/policy_client.py so it is testable on a host without msgpack;
 * the planner — Cosmos-Reason2-2B through plain transformers (`Planner`),
   `plan_entries` over a list of {key, instruction, start_frame} and the
-  `plans.json` document (`plans_document`, `write_plans`).
+  `plans.json` document (`plans_document`, `write_plans`);
+* the success judge — `Planner.judge(image, goal)` and `verdict_reply`, the
+  same model asked whether a goal is achieved in a frame (M5 criterion 3).
 
 Import cost: stdlib + reasoner/subgoals.py. numpy, PIL, torch and transformers
 are imported inside the functions that need them.
@@ -250,6 +252,23 @@ def judge_reply(reply: str, instruction: str) -> dict:
             "valid": all(c.ok for c in checks)}
 
 
+JUDGE_MAX_NEW_TOKENS = 96  # one small JSON object; a longer reply is a truncated, invalid verdict
+
+
+def verdict_reply(reply: str, goal: str) -> dict:
+    """The judge's raw reply through the verdict contract's checks (reasoner/subgoals.py).
+
+    `valid` False means there is no verdict: `achieved` is None and the caller must not act on it.
+    """
+    verdict, checks = sg.evaluate_verdict(reply)
+    return {"goal": goal,
+            "raw_reply": reply,
+            "achieved": verdict.achieved if verdict else None,
+            "remaining": verdict.remaining if verdict else "",
+            "checks": [{"name": c.name, "ok": c.ok, "detail": c.detail} for c in checks],
+            "valid": verdict is not None}
+
+
 class Planner:
     """Cosmos-Reason2-2B through plain transformers, the reasoner smoke's recipe (bf16, sdpa, greedy)."""
 
@@ -282,26 +301,34 @@ class Planner:
         self.transformers = transformers.__version__
         self.torch_version = torch.__version__
 
-    def plan(self, image, instruction: str) -> dict:
+    def _generate(self, messages: list[dict], image, max_new_tokens: int) -> dict:
+        """One greedy reply to `messages` + `image`, with its latency and token counts."""
         torch = self.torch
-        messages = sg.build_messages(instruction)
         text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = self.processor(text=[text], images=[image], return_tensors="pt").to(self.device)
         n_prompt = int(inputs["input_ids"].shape[-1])
         t0 = time.perf_counter()
         with torch.inference_mode():
-            out = self.model.generate(**inputs, max_new_tokens=self.max_new_tokens, do_sample=False,
+            out = self.model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
                                       temperature=None, top_p=None, top_k=None)
         if self.device == "cuda":
             torch.cuda.synchronize()
         latency_ms = (time.perf_counter() - t0) * 1000.0
         new = out[:, n_prompt:]
-        reply = self.processor.batch_decode(new, skip_special_tokens=True)[0]
-        return {**judge_reply(reply, instruction),
+        return {"raw_reply": self.processor.batch_decode(new, skip_special_tokens=True)[0],
                 "latency_ms": round(latency_ms, 1),
                 "new_tokens": int(new.shape[-1]),
                 "prompt_tokens": n_prompt,
-                "truncated": int(new.shape[-1]) >= self.max_new_tokens}
+                "truncated": int(new.shape[-1]) >= max_new_tokens}
+
+    def plan(self, image, instruction: str) -> dict:
+        gen = self._generate(sg.build_messages(instruction), image, self.max_new_tokens)
+        return {**judge_reply(gen["raw_reply"], instruction), **gen}
+
+    def judge(self, image, goal: str, max_new_tokens: int = JUDGE_MAX_NEW_TOKENS) -> dict:
+        """Is `goal` achieved in `image`? The success judge's contract (reasoner/subgoals.py)."""
+        gen = self._generate(sg.build_judge_messages(goal), image, max_new_tokens)
+        return {**verdict_reply(gen["raw_reply"], goal), **gen}
 
     def vram(self) -> dict:
         torch = self.torch
