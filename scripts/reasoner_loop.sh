@@ -17,10 +17,12 @@
 #                            [--seed 7] [--max-episode-steps N] [--steps-per-subgoal N]
 #                            [--n-action-steps 8] [--max-new-tokens 512] [--mujoco-gl egl|osmesa]
 #                            [--port 8604] [--output DIR] [--run-name NAME] [--phase plan|run|all]
-#                            [--overwrite] [--timeout SEC] [--dry-run]
+#                            [--overwrite] [--video-dir DIR | --no-video] [--timeout SEC] [--dry-run]
 #
 # --policy defaults to the 20k fine-tune's checkpoint-20000 (libero_spatial 0.92).
 # --output defaults to /checkpoints/reasoner/loop/<run dir>/<checkpoint name>.
+# --video-dir (container path) defaults to <output>/videos: one mp4 per episode and arm,
+#   taskNN_seedS_{flat,subgoal}.mp4 (agentview | wrist + caption); --no-video records none.
 # --dry-run prints the preflight status and the exact docker commands, runs nothing,
 #   and exits 0 even without the GPU or the images.
 #
@@ -54,6 +56,8 @@ READY_TIMEOUT="${GROOT_SERVE_READY_TIMEOUT:-900}"
 NAME="brainstack-groot-serve-loop"
 DRY_RUN=0
 OVERWRITE=0
+VIDEO_DIR=""
+NO_VIDEO=0
 extra=()
 
 while [[ $# -gt 0 ]]; do
@@ -69,6 +73,8 @@ while [[ $# -gt 0 ]]; do
         --phase)      PHASE="${2:-}"; shift 2 ;;
         --timeout)    TIMEOUT="${2:-}"; shift 2 ;;
         --overwrite)  OVERWRITE=1; shift ;;
+        --video-dir)  VIDEO_DIR="${2:-}"; shift 2 ;;
+        --no-video)   NO_VIDEO=1; shift ;;
         --dry-run)    DRY_RUN=1; shift ;;
         --tasks|--max-episode-steps|--steps-per-subgoal|--n-action-steps|--max-new-tokens|--modes|--timeout-ms)
                       extra+=("$1" "${2:-}"); shift 2 ;;
@@ -166,6 +172,9 @@ common=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
 loop_args=(--output "$OUTPUT" --task-suite "$SUITE" --episodes "$EPISODES" --seed "$SEED"
            --reasoner-model "$REASONER_MODEL" "${extra[@]}")
 [[ "$OVERWRITE" -eq 1 ]] && loop_args+=(--overwrite)
+# Per-episode mp4s: default <output>/videos (decided in loop_libero.py), --no-video turns them off.
+if [[ "$NO_VIDEO" -eq 1 ]]; then loop_args+=(--no-video)
+elif [[ -n "$VIDEO_DIR" ]]; then loop_args+=(--video-dir "$VIDEO_DIR"); fi
 plan_cmd=(docker "${common[@]}" "$IMAGE" python /opt/brainstack-reasoner/loop_libero.py
           --phase plan --require-device cuda "${loop_args[@]}")
 serve_cmd=(bash scripts/groot_serve.sh --policy "$POLICY" --port "$PORT" --name "$NAME" --detach)
@@ -177,6 +186,7 @@ echo "run:      $RUN_NAME (phase 5) -> $OUTPUT"
 echo "policy:   $POLICY  (server $NAME on 127.0.0.1:$PORT)"
 echo "env:      $SUITE · $EPISODES episodes PER TASK · modes flat + subgoal · seed $SEED · MUJOCO_GL=$MUJOCO_GL ${extra[*]:-}"
 echo "phase:    $PHASE"
+if [[ "$NO_VIDEO" -eq 1 ]]; then echo "videos:   off (--no-video)"; else echo "videos:   ${VIDEO_DIR:-$OUTPUT/videos}  (taskNN_seedS_{flat,subgoal}.mp4)"; fi
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo
     echo "dry run — nothing executed. The commands, in order:"

@@ -253,7 +253,7 @@ class FakeClient:
 
 
 def run(env, client, **kw):
-    base = dict(instruction=INSTRUCTION, seed=7, max_steps=48, n_action_steps=8, action_keys=ACTION_KEYS,
+    base = dict(subgoals=None, instruction=INSTRUCTION, seed=7, max_steps=48, n_action_steps=8, action_keys=ACTION_KEYS,
                 state_keys=STATE_KEYS, video_keys=VIDEO_KEYS, action_horizon=HORIZON)
     base.update(kw)
     return ll.run_episode(env, client, **base)
@@ -565,6 +565,110 @@ class SummaryTest(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+class _Rec:
+    """Recorder stand-in: what run_episode hands the video writer, no encoder needed."""
+
+    def __init__(self):
+        self.calls = []
+
+    def add(self, obs, caption):
+        self.calls.append((obs["video.image"].copy(), list(caption)))
+
+
+def _has_video_deps() -> bool:
+    try:
+        import av  # noqa: F401
+        import PIL  # noqa: F401
+    except ImportError:
+        return False
+    return np is not None
+
+
+@unittest.skipUnless(np is not None, "numpy not available on this host")
+class VideoTest(unittest.TestCase):
+    def test_file_naming(self):
+        self.assertEqual(ll.video_name(3, 3007, "subgoal"), "task03_seed3007_subgoal.mp4")
+        self.assertEqual(ll.video_name(0, 7, "flat"), "task00_seed7_flat.mp4")
+        self.assertEqual(ll.video_name(12, 12001, "flat"), "task12_seed12001_flat.mp4")
+        self.assertEqual(ll.video_path("/v", 4, 4002, "flat"), "/v/task04_seed4002_flat.mp4")
+
+    def test_one_frame_per_step_equals_episode_length(self):
+        rec = _Rec()
+        r = run(FakeEnv(success_at=19), FakeClient(), mode="flat", recorder=rec)
+        self.assertEqual(r["steps"], 19)
+        self.assertEqual(len(rec.calls), r["steps"])
+        # an episode that runs out of budget too
+        rec = _Rec()
+        r = run(FakeEnv(), FakeClient(), mode="flat", max_steps=24, recorder=rec)
+        self.assertEqual((r["steps"], len(rec.calls)), (24, 24))
+
+    def test_frame_is_what_the_policy_saw(self):
+        env, rec = FakeEnv(success_at=3), _Rec()
+        first = env.reset(seed=7)[0]["video.image"]
+        run(env, FakeClient(), mode="flat", recorder=rec)
+        self.assertTrue((rec.calls[0][0] == first).all())
+
+    def test_subgoal_caption_carries_active_subgoal_and_step(self):
+        rec = _Rec()
+        r = run(FakeEnv(), FakeClient(), mode="subgoal", subgoals=SUBGOALS, recorder=rec)
+        self.assertEqual(len(rec.calls), r["steps"])
+        shown = [c[1][1] for c in rec.calls]
+        self.assertEqual(shown[0], SUBGOALS[0])
+        self.assertEqual(shown[-1], SUBGOALS[-1])
+        self.assertTrue(rec.calls[0][1][0].startswith("subgoal 1/6  step 1/48"))
+        self.assertTrue(rec.calls[-1][1][0].startswith("subgoal 6/6  step 48/48"))
+        # the caption changes exactly where the schedule switches
+        changes = [i for i in range(1, len(shown)) if shown[i] != shown[i - 1]]
+        self.assertEqual(changes, [sw["step"] for sw in r["switches"][1:]])
+
+    def test_flat_caption_names_the_instruction(self):
+        rec = _Rec()
+        run(FakeEnv(success_at=2), FakeClient(), mode="flat", recorder=rec)
+        self.assertEqual(rec.calls[0][1], ["flat  step 1/48", INSTRUCTION])
+
+    def test_success_at_step_zero_records_nothing(self):
+        env = FakeEnv()
+        env.reset = lambda seed=None, options=None: (FakeEnv._obs(env), {"success": True})
+        rec = _Rec()
+        r = run(env, FakeClient(), mode="flat", recorder=rec)
+        self.assertEqual((r["steps"], len(rec.calls)), (0, 0))
+
+    def test_no_recorder_is_the_old_behaviour(self):
+        a = run(FakeEnv(success_at=9), FakeClient(), mode="flat")
+        b = run(FakeEnv(success_at=9), FakeClient(), mode="flat", recorder=_Rec())
+        for k in ("steps", "success", "success_step", "switches", "start_frame_sha256"):
+            self.assertEqual(a[k], b[k])
+
+    @unittest.skipUnless(_has_video_deps(), "PyAV/PIL not available here (in brainstack-groot they are)")
+    def test_real_mp4_has_one_frame_per_step(self):
+        import av
+
+        tmp = Path(tempfile.mkdtemp(prefix="loop_video_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = ll.video_path(str(tmp / "videos"), 3, 7, "subgoal")
+        rec = ll.EpisodeVideo(path)
+        r = run(FakeEnv(h=64, w=64), FakeClient(), mode="subgoal", subgoals=SUBGOALS, recorder=rec)
+        rec.close()
+        self.assertEqual(rec.n_frames, r["steps"])
+        with av.open(path) as c:
+            st = c.streams.video[0]
+            n = sum(1 for _ in c.decode(st))
+            self.assertEqual(n, r["steps"])
+            self.assertEqual((st.width % 2, st.height % 2), (0, 0))
+            self.assertEqual(st.width, 128)  # agentview | wrist
+
+    def test_arg_defaults_and_flags(self):
+        a = ll.parse_args(["--output", "/o"])
+        self.assertIsNone(a.video_dir)
+        self.assertFalse(a.no_video)
+        self.assertEqual(ll.resolve_video_dir(a, "/o"), "/o/videos")
+        a = ll.parse_args(["--output", "/o", "--video-dir", "/v"])
+        self.assertEqual(ll.resolve_video_dir(a, "/o"), "/v")
+        a = ll.parse_args(["--output", "/o", "--no-video", "--video-dir", "/v"])
+        self.assertIsNone(ll.resolve_video_dir(a, "/o"))
+
+
+# --------------------------------------------------------------------------- #
 class CliTest(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run([sys.executable, str(HERE / "loop_libero.py"), *args],
@@ -581,6 +685,16 @@ class CliTest(unittest.TestCase):
         self.assertEqual(cfg["switching"]["example_8_subgoals"]["budget_steps"], 32)
         self.assertEqual(cfg["policy_server"], "tcp://127.0.0.1:8604")
         self.assertIn("restores it for both modes", cfg["start_state"])
+
+    def test_dry_run_video_dir_default_override_and_off(self):
+        def cfg(*extra):
+            r = self.run_cli("--output", "/tmp/x", "--dry-run", *extra)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return json.loads(r.stdout.split("DRY_RUN_OK")[0])["video_dir"]
+
+        self.assertEqual(cfg(), "/tmp/x/videos")
+        self.assertEqual(cfg("--video-dir", "/tmp/elsewhere"), "/tmp/elsewhere")
+        self.assertIsNone(cfg("--no-video"))
 
     def test_help_and_bad_values(self):
         self.assertEqual(self.run_cli("--help").returncode, 0)
@@ -776,6 +890,27 @@ class WrapperTest(unittest.TestCase):
             self.assertIn("PYOPENGL_PLATFORM=osmesa", argv)
         self.assertEqual(self.flag(run_, "--port"), "8605")
         self.assertEqual(self.flag(serve, "-p"), "127.0.0.1:8605:8604")
+
+    def test_video_flags_reach_plan_and_run_containers(self):
+        out = "/checkpoints/reasoner/loop/groot-n1.7-libero-20k/checkpoint-20000"
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for which in ("plan", "run"):  # default: the loop decides <output>/videos
+            argv = self.argv(which)
+            self.assertNotIn("--video-dir", argv)
+            self.assertNotIn("--no-video", argv)
+        self.assertIn(f"videos:   {out}/videos", self.run_script("--dry-run").stdout)
+
+    def test_video_dir_and_no_video_plumbed(self):
+        r = self.run_script("--video-dir", "/checkpoints/reasoner/loop/vids", "--overwrite")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.flag(self.argv("run"), "--video-dir"), "/checkpoints/reasoner/loop/vids")
+        self.assertEqual(self.flag(self.argv("plan"), "--video-dir"), "/checkpoints/reasoner/loop/vids")
+        r = self.run_script("--no-video", "--overwrite")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--no-video", self.argv("run"))
+        self.assertNotIn("--video-dir", self.argv("run"))
+        self.assertIn("videos:   off", self.run_script("--dry-run", "--no-video").stdout)
 
     def test_dry_run_runs_nothing_and_exits_0_even_when_blocked(self):
         shutil.rmtree(self.ck / "models/cosmos-reason2-2b")

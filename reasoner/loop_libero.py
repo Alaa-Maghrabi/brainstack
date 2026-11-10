@@ -62,6 +62,7 @@ Exit 0 ok · 1 failed · 2 preconditions (missing plans/weights/assets, server n
 from __future__ import annotations
 
 import argparse
+import textwrap
 import hashlib
 import json
 import os
@@ -307,11 +308,92 @@ def env_action(action: dict, step_in_chunk: int, action_keys: list[str]) -> dict
     return out
 
 
+# --------------------------------------------------------------------------- #
+# Episode video. Encoder = PyAV (already in brainstack-groot; the lerobot eval
+# wrapper uses it too), caption = PIL (already used by the plan phase). No new
+# dependency. One frame per env step: the observation the policy acted on.
+VIDEO_FPS = 20
+CAPTION_H = 48  # px strip under the camera view; even, so yuv420p is fine
+
+
+def video_name(task_id: int, seed: int, mode: str) -> str:
+    return f"task{int(task_id):02d}_seed{int(seed)}_{mode}.mp4"
+
+
+def video_path(video_dir: str, task_id: int, seed: int, mode: str) -> str:
+    return os.path.join(video_dir, video_name(task_id, seed, mode))
+
+
+def compose_frame(obs: dict, caption: list[str]):
+    """agentview | wrist (when the obs has it) over a caption strip -> (H, W, 3) uint8, even sides."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    views = [np.asarray(obs["video.image"], dtype=np.uint8)]
+    if "video.wrist_image" in obs:
+        views.append(np.asarray(obs["video.wrist_image"], dtype=np.uint8))
+    h = views[0].shape[0]
+    views = [v for v in views if v.shape[0] == h]
+    img = np.concatenate(views, axis=1)
+    w = img.shape[1]
+    strip = Image.new("RGB", (w, CAPTION_H), (16, 16, 16))
+    draw = ImageDraw.Draw(strip)
+    chars = max(8, w // 6)  # PIL's default bitmap font is ~6 px wide
+    lines: list[str] = []
+    for text in caption:
+        lines += textwrap.wrap(text, chars) or [""]
+    for i, line in enumerate(lines[:3]):
+        draw.text((3, 2 + 15 * i), line, fill=(255, 255, 255))
+    out = np.concatenate([img, np.asarray(strip)], axis=0)
+    ph, pw = out.shape[0] % 2, out.shape[1] % 2
+    return np.pad(out, ((0, ph), (0, pw), (0, 0)), mode="edge") if (ph or pw) else out
+
+
+class EpisodeVideo:
+    """Streams composed frames into one mp4 (opened on the first frame, so an episode that
+    succeeds at step 0 leaves no file). `n_frames` is what the record reports."""
+
+    def __init__(self, path: str, fps: int = VIDEO_FPS) -> None:
+        self.path, self.fps, self.n_frames = path, fps, 0
+        self._container = self._stream = None
+
+    def add(self, obs: dict, caption: list[str]) -> None:
+        import av
+
+        frame = compose_frame(obs, caption)
+        if self._container is None:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            self._container = av.open(self.path, "w")
+            try:
+                self._stream = self._container.add_stream("libx264", rate=self.fps)
+            except Exception:  # noqa: BLE001 - a PyAV build without libx264
+                self._stream = self._container.add_stream("mpeg4", rate=self.fps)
+            self._stream.width, self._stream.height = frame.shape[1], frame.shape[0]
+            self._stream.pix_fmt = "yuv420p"
+        vf = av.VideoFrame.from_ndarray(frame, format="rgb24")
+        for packet in self._stream.encode(vf):
+            self._container.mux(packet)
+        self.n_frames += 1
+
+    def close(self) -> None:
+        if self._container is not None:
+            for packet in self._stream.encode():
+                self._container.mux(packet)
+            self._container.close()
+            self._container = None
+
+
+def _caption(mode: str, schedule, idx: int, text: str, step: int, max_steps: int) -> list[str]:
+    if schedule is not None:
+        return [f"subgoal {idx + 1}/{len(schedule.subgoals)}  step {step}/{max_steps}", text]
+    return [f"{mode}  step {step}/{max_steps}", text]
+
+
 def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str] | None, seed: int,
                 max_steps: int, n_action_steps: int, action_keys: list[str], state_keys: list[str],
                 video_keys: list[str], language_key: str = LANGUAGE_KEY, action_horizon: int | None = None,
                 steps_per_subgoal: int | None = None, start_state: dict | None = None,
-                planned_frame_sha256: str | None = None) -> dict:
+                planned_frame_sha256: str | None = None, recorder=None) -> dict:
     """One closed-loop episode. `env` is a LiberoEnv-like gym env (flat obs, info['success']);
     `client` has get_action(observation) -> (action, info) and reset(). Duck-typed for the test.
 
@@ -321,6 +403,10 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
     the start frame must hash to; the record's `start_frame_match` says whether it
     did (False too when there was nothing to compare against). A mismatched
     episode is still run and recorded — the caller counts it, it is not dropped.
+
+    `recorder` (EpisodeVideo-like: add(obs, caption_lines)) gets one frame per env
+    step, taken just before the step — so its frame count equals `steps`. In the
+    subgoal arm the caption carries the active subgoal and the step counter.
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -372,6 +458,8 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
         for t in range(n_action_steps):
             if step >= max_steps:
                 break
+            if recorder is not None:
+                recorder.add(obs, _caption(mode, schedule, idx, text, step + 1, max_steps))
             obs, _reward, done, truncated, info = env.step(env_action(action, t, action_keys))
             step += 1
             if info.get("success", False):
@@ -711,6 +799,9 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str,
               "this plans.json predates the restore rule and a seed-only reset is not reproducible; "
               "re-run --phase plan (with --overwrite)", file=sys.stderr)
         raise SystemExit(EXIT_PRECONDITION)
+    video_dir = resolve_video_dir(args, out_dir)
+    if video_dir:
+        os.makedirs(video_dir, exist_ok=True)
     t_start = time.time()
 
     with pc.PolicyClient(args.host, args.port, args.timeout_ms) as client:
@@ -750,6 +841,7 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str,
                         raise SystemExit(1)
                     planned_sha = (plan or {}).get("start_frame_sha256")
                     for mode in modes:
+                        recorder = EpisodeVideo(video_path(video_dir, task_id, seed, mode)) if video_dir else None
                         try:
                             rec = run_episode(env, client, mode=mode, instruction=task.language,
                                               subgoals=subs if mode == "subgoal" else None, seed=seed,
@@ -757,10 +849,17 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str,
                                               action_keys=action_keys, state_keys=state_keys, video_keys=video_keys,
                                               language_key=language_key, action_horizon=horizon,
                                               steps_per_subgoal=args.steps_per_subgoal,
-                                              start_state=start_state, planned_frame_sha256=planned_sha)
+                                              start_state=start_state, planned_frame_sha256=planned_sha,
+                                              recorder=recorder)
                         except (pc.PolicyClientError, pc.PolicyServerError) as exc:
                             print(f"LOOP_FAILED: task {task_id} seed {seed} {mode}: {exc}", file=sys.stderr)
                             raise SystemExit(1)
+                        finally:
+                            if recorder is not None:
+                                recorder.close()
+                        rec["video"] = (os.path.relpath(recorder.path, out_dir)
+                                        if recorder is not None and recorder.n_frames else None)
+                        rec["video_frames"] = recorder.n_frames if recorder is not None else None
                         rec.update({"task_id": task_id, "task_name": task.name, "task_suite": args.task_suite,
                                     "episode": ep, "plan_key": plan_key(task_id, seed),
                                     "plan_valid": bool(plan and plan.get("valid")),
@@ -798,7 +897,7 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str,
         "steps_per_subgoal_override": args.steps_per_subgoal, "action_horizon": horizon,
         "policy": info.get("policy"), "embodiment_tag": info.get("embodiment_tag"), "host": args.host, "port": args.port,
         "server_requests_served": info_after.get("requests_served"), "ready_wait_s": round(waited, 1),
-        "mujoco_gl": os.environ.get("MUJOCO_GL", "egl"),
+        "mujoco_gl": os.environ.get("MUJOCO_GL", "egl"), "video_dir": video_dir,
         "reasoner": plans_doc.get("reasoner"), "plans_json": os.path.join(out_dir, "plans.json"),
         "plans_valid": plans_doc.get("n_valid"), "plans_total": plans_doc.get("n_plans"),
         "vram": {"measured": bool(peaks), "peak_allocated_gib": max(peaks) if peaks else None,
@@ -851,6 +950,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--steps-per-subgoal", type=int, default=None, help="override the fixed budget rule")
     ap.add_argument("--modes", default=",".join(MODES), help="comma-separated subset of flat,subgoal")
     ap.add_argument("--plans", default=None, help="plans.json to run from (default <output>/plans.json)")
+    ap.add_argument("--video-dir", default=None,
+                    help="per-episode mp4s (taskNN_seedS_{flat,subgoal}.mp4); default <output>/videos")
+    ap.add_argument("--no-video", action="store_true", help="do not record videos")
     ap.add_argument("--overwrite", action="store_true", help="replace an existing plans.json / summary.json")
     # reasoner (plan phase)
     ap.add_argument("--reasoner-model", default=DEFAULT_REASONER_MODEL)
@@ -865,6 +967,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--ready-timeout", type=float, default=900.0)
     ap.add_argument("--dry-run", action="store_true", help="print the resolved configuration and exit (no GPU)")
     return ap.parse_args(argv)
+
+
+def resolve_video_dir(args, out_dir: str) -> str | None:
+    return None if args.no_video else (args.video_dir or os.path.join(out_dir, "videos"))
 
 
 def resolved_config(args) -> dict:
@@ -884,6 +990,7 @@ def resolved_config(args) -> dict:
         "switching": {"rule": "fixed budget: largest multiple of n_action_steps <= max_steps/n_subgoals (min one "
                               "chunk); last subgoal keeps the remainder", "example_8_subgoals": example},
         "reasoner": {"model": args.reasoner_model, "max_new_tokens": args.max_new_tokens, "device": args.device},
+        "video_dir": resolve_video_dir(args, args.output),
         "policy_server": f"tcp://{args.host}:{args.port}", "plans": args.plans or os.path.join(args.output, "plans.json"),
     }
 
