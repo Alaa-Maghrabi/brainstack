@@ -17,11 +17,16 @@ Usage (inside brainstack-groot, NFS mounted):
     python finetune_libero.py [--steps 200] [--batch-size 8] [--output DIR]
                               [--dataset /models/libero] [--view DIR] [--check-data]
                               [--save-steps N --save-optimizer] [--resume [CHECKPOINT]]
+
+Everything that is specific to LIBERO sits in the `Recipe` at the top (dataset,
+view, embodiment tag, bridge module, data check). `finetune_z1.py` runs the same
+`main()` with a Z1 recipe, so the two fine-tunes cannot drift apart.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import sys
@@ -39,17 +44,38 @@ DEFAULT_OUTPUT = os.environ.get("GROOT_TRAIN_OUTPUT", "/checkpoints/groot/finetu
 EMBODIMENT = "libero_sim"
 
 
-def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+@dataclasses.dataclass(frozen=True)
+class Recipe:
+    """What differs between two fine-tunes of the same model: the data and its embodiment."""
+
+    name: str                 # short id: "libero", "z1"
+    run: str                  # the `run` written into train_summary.json
+    dataset_label: str        # the `dataset` written into train_summary.json
+    embodiment: str           # EmbodimentTag name or value
+    default_dataset: str
+    default_view: str
+    default_output: str
+    bridge: object            # module with ensure_view(source, view, force=) and install_loader()
+    check_data: object        # callable(view) -> exit code, for --check-data (no GPU, no model)
+    missing_dataset_hint: str
+    doc: str
+    # Registers the modality config of an embodiment upstream does not ship
+    # (NEW_EMBODIMENT). Must run before the training config is built.
+    register: object = None
+    use_relative_action: bool = True
+
+
+def parse_args(recipe: Recipe) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=recipe.doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--steps", type=int, default=200, help="optimizer steps (default: a 200-step wiring proof)")
     ap.add_argument("--batch-size", type=int, default=8, help="global batch size on the one GPU")
     ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--weight-decay", type=float, default=1e-5)
     ap.add_argument("--warmup-ratio", type=float, default=0.05)
-    ap.add_argument("--output", default=DEFAULT_OUTPUT)
-    ap.add_argument("--dataset", default=DEFAULT_DATASET, help="LeRobot v3.0 root (read-only NFS copy)")
-    ap.add_argument("--view", default=DEFAULT_VIEW, help="where the metadata-only GR00T view is written")
+    ap.add_argument("--output", default=recipe.default_output)
+    ap.add_argument("--dataset", default=recipe.default_dataset, help="LeRobot v3.0 root (read-only NFS copy)")
+    ap.add_argument("--view", default=recipe.default_view, help="where the metadata-only GR00T view is written")
     ap.add_argument("--rebuild-view", action="store_true")
     ap.add_argument("--base-model", default=gc.DEFAULT_CHECKPOINT)
     ap.add_argument("--backbone", default=gc.DEFAULT_BACKBONE)
@@ -153,8 +179,23 @@ def resolve_resume(output: str, which: str) -> str | None:
     return path
 
 
-def main() -> int:
-    args = parse_args()
+LIBERO = Recipe(
+    name="libero",
+    run="groot-n1.7-libero-finetune",
+    dataset_label="lerobot/libero",
+    embodiment=EMBODIMENT,
+    default_dataset=DEFAULT_DATASET,
+    default_view=DEFAULT_VIEW,
+    default_output=DEFAULT_OUTPUT,
+    bridge=libero_v3,
+    check_data=check_data,
+    missing_dataset_hint="run `make models.pull NAME=libero`",
+    doc=__doc__,
+)
+
+
+def main(recipe: Recipe = LIBERO) -> int:
+    args = parse_args(recipe)
     t_start = time.time()
 
     gc.backbone_preflight(args.backbone)
@@ -163,15 +204,17 @@ def main() -> int:
               file=sys.stderr)
         return gc.EXIT_PRECONDITION
     if not os.path.isfile(os.path.join(args.dataset, "meta", "info.json")):
-        print(f"dataset {args.dataset} has no meta/info.json — run `make models.pull NAME=libero`", file=sys.stderr)
+        print(f"dataset {args.dataset} has no meta/info.json — {recipe.missing_dataset_hint}", file=sys.stderr)
         return gc.EXIT_PRECONDITION
 
-    marker = libero_v3.ensure_view(args.dataset, args.view, force=args.rebuild_view)
+    marker = recipe.bridge.ensure_view(args.dataset, args.view, force=args.rebuild_view)
     print(f"view: {args.view} <- {marker['source']} ({marker['episodes']} episodes, "
           f"{marker['frames']} frames, {marker['tasks']} tasks, {marker['codebase_version']})")
 
     if args.check_data:
-        return check_data(args.view)
+        if recipe.register is not None:
+            recipe.register()
+        return recipe.check_data(args.view)
 
     import torch
 
@@ -191,8 +234,11 @@ def main() -> int:
               "(a rerun into an existing run dir would overwrite it), or --resume to continue it", file=sys.stderr)
         return gc.EXIT_PRECONDITION
 
-    # The three deviations from launch_finetune.py, in order.
-    libero_v3.install_loader()
+    # The three deviations from launch_finetune.py, in order. A custom embodiment's
+    # modality config goes in first: the config below and gr00t.data.stats read the table.
+    if recipe.register is not None:
+        recipe.register()
+    recipe.bridge.install_loader()
     alias = gc.alias_backbone(args.backbone)
     print(f"backbone: {gc.BACKBONE_HUB_ID} -> {alias} -> {args.backbone} (hub offline)")
 
@@ -223,7 +269,10 @@ def main() -> int:
 
     experiment.Gr00tTrainer = RecordingTrainer
 
-    tag = EmbodimentTag.resolve(EMBODIMENT)
+    tag = EmbodimentTag.resolve(recipe.embodiment)
+    from gr00t.configs.data.embodiment_configs import MODALITY_CONFIGS
+
+    action_horizon = len(MODALITY_CONFIGS[tag.value]["action"].delta_indices)
     save_steps = args.save_steps or args.steps
     log_every = args.log_every or max(1, min(10, args.steps // 20))
 
@@ -251,7 +300,7 @@ def main() -> int:
     m.reproject_vision = False
     m.model_name = gc.BACKBONE_HUB_ID
     m.backbone_trainable_params_fp32 = True
-    m.use_relative_action = True
+    m.use_relative_action = recipe.use_relative_action
 
     t.experiment_name = None  # output_dir IS the run dir (no nested experiment subdir)
     t.start_from_checkpoint = args.base_model
@@ -311,7 +360,8 @@ def main() -> int:
 
     vram = gc.vram_summary()
     summary = {
-        "run": "groot-n1.7-libero-finetune",
+        "run": recipe.run,
+        "recipe": recipe.name,
         "model": "GR00T-N1.7-3B",
         "base_model": args.base_model,
         "backbone": gc.BACKBONE_HUB_ID,
@@ -319,7 +369,7 @@ def main() -> int:
         "gr00t_commit": gc.GR00T_COMMIT,
         "embodiment_tag": tag.name,
         "embodiment_value": tag.value,
-        "dataset": "lerobot/libero",
+        "dataset": recipe.dataset_label,
         "dataset_root": args.dataset,
         "view": args.view,
         "view_marker": marker,
@@ -327,6 +377,9 @@ def main() -> int:
         "batch_size": int(args.batch_size),
         "grad_accum": int(args.grad_accum),
         "learning_rate": args.lr,
+        "seed": int(args.seed),
+        "action_horizon": action_horizon,
+        "action_representation": marker.get("action_representation"),
         "optim": t.optim,
         "gradient_checkpointing": t.gradient_checkpointing,
         "logging_steps": log_every,
