@@ -41,6 +41,13 @@ policy trained on the raw column would therefore drive the gripper backwards at
 eval time. `remap_gripper_action` (g = (1 - raw) / 2) is applied to every action
 row the loader hands out, and `meta/stats.json` is written for the REMAPPED
 column so normalisation matches. The env stays byte-for-byte upstream.
+
+## What is shared with other v3 datasets
+
+`write_view`, `ensure_view(..., builder=)`, `view_is_current(..., links=)` and
+`make_base_loader_class()` know nothing about LIBERO: they take the modality
+table, the feature shapes and the camera columns as arguments. `z1_v3.py` (the
+Z1 pick-and-place harvest, images inline in the parquet) is built on them.
 """
 
 from __future__ import annotations
@@ -132,7 +139,7 @@ def _source_fingerprint(source: Path) -> str:
     return _sha256_file(source / "meta" / "info.json")
 
 
-def view_is_current(source: Path, view: Path) -> bool:
+def view_is_current(source: Path, view: Path, links: tuple[str, ...] = ("data", "videos")) -> bool:
     marker = view / "meta" / VIEW_MARKER
     if not marker.is_file():
         return False
@@ -145,8 +152,7 @@ def view_is_current(source: Path, view: Path) -> bool:
         and meta.get("source_info_sha256") == _source_fingerprint(source)
         and (view / "meta" / "episodes.jsonl").is_file()
         and (view / "meta" / "stats.json").is_file()
-        and (view / "data").is_dir()
-        and (view / "videos").is_dir()
+        and all((view / sub).is_dir() for sub in links)
     )
 
 
@@ -179,8 +185,28 @@ def _task_index_per_episode(source: Path, info: dict) -> dict[int, int]:
     return out
 
 
-def build_view(source: Path | str, view: Path | str) -> dict:
-    """Write the metadata-only view of a LeRobot v3.0 LIBERO dataset. Returns the marker dict."""
+def write_view(
+    source: Path | str,
+    view: Path | str,
+    *,
+    modality_json: dict,
+    embodiment: str,
+    state_shape: tuple[int, ...],
+    action_shape: tuple[int, ...],
+    video_files: bool = True,
+    stats_transform=None,
+    marker_extra: dict | None = None,
+) -> dict:
+    """Write the metadata-only GR00T (LeRobot v2) view of a LeRobot v3.0 dataset. Returns the marker dict.
+
+    `modality_json` is written verbatim as meta/modality.json; its video entries name
+    the camera columns (`original_key`). `video_files=True` means the cameras are
+    aggregated mp4s under `videos/` (each episode line then carries their v3
+    locators and `videos/` is linked); False means the frames live in the data
+    parquet itself (LeRobot `image` features) and only `data/` is linked.
+    `stats_transform(feature, entry) -> entry` rewrites one feature's statistics
+    (LIBERO's gripper remap); `marker_extra` is merged into meta/view.json.
+    """
     import pandas as pd
     from gr00t.data.stats import STATS_FINGERPRINTS_KEY, _compute_stats_fingerprint
 
@@ -195,21 +221,29 @@ def build_view(source: Path | str, view: Path | str) -> dict:
     for key in ("observation.state", "action"):
         if key not in features:
             raise ValueError(f"{source}: info.json has no feature {key!r}")
-    if tuple(features["observation.state"]["shape"]) != (8,) or tuple(features["action"]["shape"]) != (7,):
+    if (tuple(features["observation.state"]["shape"]) != tuple(state_shape)
+            or tuple(features["action"]["shape"]) != tuple(action_shape)):
         raise ValueError(
-            "MODALITY_JSON is written for state[8]/action[7]; this dataset has "
-            f"state{features['observation.state']['shape']} action{features['action']['shape']}"
+            f"the {embodiment} modality table is written for state{list(state_shape)}/action{list(action_shape)}; "
+            f"this dataset has state{features['observation.state']['shape']} action{features['action']['shape']}"
         )
-    video_keys = [v["original_key"] for v in MODALITY_JSON["video"].values()]
+    video_keys = [v["original_key"] for v in modality_json["video"].values()]
+    want_dtype = "video" if video_files else "image"
     for key in video_keys:
         if key not in features:
             raise ValueError(f"{source}: info.json has no video feature {key!r}")
+        if features[key].get("dtype") != want_dtype:
+            raise ValueError(
+                f"{source}: feature {key!r} is dtype {features[key].get('dtype')!r}, this view expects "
+                f"{want_dtype!r} ({'aggregated mp4s' if video_files else 'frames inline in the data parquet'})"
+            )
     fps = float(info["fps"])
+    links = ("data", "videos") if video_files else ("data",)
 
     (view / "meta").mkdir(parents=True, exist_ok=True)
 
     # data/ and videos/ are the SOURCE's, read-only, never copied.
-    for sub in ("data", "videos"):
+    for sub in links:
         link = view / sub
         target = source / sub
         if link.is_symlink() or link.exists():
@@ -244,7 +278,7 @@ def build_view(source: Path | str, view: Path | str) -> dict:
             length = int(r["length"])
             total_frames += length
             videos = {}
-            for key in video_keys:
+            for key in video_keys if video_files else ():
                 videos[key] = {
                     "chunk_index": int(r[f"videos/{key}/chunk_index"]),
                     "file_index": int(r[f"videos/{key}/file_index"]),
@@ -278,14 +312,14 @@ def build_view(source: Path | str, view: Path | str) -> dict:
         if feat not in src_stats:
             raise ValueError(f"{source}/meta/stats.json has no entry for {feat!r}")
         entry = {k: list(map(float, np.ravel(src_stats[feat][k]))) for k in STAT_KEYS}
-        if feat == "action":
-            entry = remap_gripper_stats(entry)
+        if stats_transform is not None:
+            entry = stats_transform(feat, entry)
         stats[feat] = entry
         fingerprints[feat] = _compute_stats_fingerprint(feat, features[feat])
     stats[STATS_FINGERPRINTS_KEY] = fingerprints
     (view / "meta" / "stats.json").write_text(json.dumps(stats, indent=2) + "\n")
 
-    (view / "meta" / "modality.json").write_text(json.dumps(MODALITY_JSON, indent=2) + "\n")
+    (view / "meta" / "modality.json").write_text(json.dumps(modality_json, indent=2) + "\n")
     (view / "meta" / "info.json").write_text(json.dumps(info, indent=2) + "\n")
 
     marker = {
@@ -293,23 +327,40 @@ def build_view(source: Path | str, view: Path | str) -> dict:
         "source": str(source),
         "source_info_sha256": _source_fingerprint(source),
         "codebase_version": info["codebase_version"],
-        "embodiment_tag": EMBODIMENT_TAG_VALUE,
+        "embodiment_tag": embodiment,
         "episodes": int(len(eps)),
         "frames": int(total_frames),
         "tasks": len(task_rows),
         "fps": fps,
-        "gripper_action_remap": "g = (1 - raw) / 2  (LIBERO -1 open/+1 close -> 1 open/0 close)",
+        "links": list(links),
+        **(marker_extra or {}),
         "written_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     (view / "meta" / VIEW_MARKER).write_text(json.dumps(marker, indent=2) + "\n")
     return marker
 
 
-def ensure_view(source: Path | str, view: Path | str, force: bool = False) -> dict:
+def build_view(source: Path | str, view: Path | str) -> dict:
+    """Write the metadata-only view of a LeRobot v3.0 LIBERO dataset. Returns the marker dict."""
+    return write_view(
+        source, view,
+        modality_json=MODALITY_JSON,
+        embodiment=EMBODIMENT_TAG_VALUE,
+        state_shape=(8,),
+        action_shape=(7,),
+        video_files=True,
+        stats_transform=lambda feat, entry: remap_gripper_stats(entry) if feat == "action" else entry,
+        marker_extra={"gripper_action_remap": "g = (1 - raw) / 2  (LIBERO -1 open/+1 close -> 1 open/0 close)"},
+    )
+
+
+def ensure_view(source: Path | str, view: Path | str, force: bool = False, *, builder=None,
+                links: tuple[str, ...] = ("data", "videos")) -> dict:
+    """The current view's marker, (re)building the view with `builder` (default: LIBERO's) when stale."""
     source, view = Path(source), Path(view)
-    if not force and view_is_current(source, view):
+    if not force and view_is_current(source, view, links):
         return json.loads((view / "meta" / VIEW_MARKER).read_text())
-    return build_view(source, view)
+    return (builder or build_view)(source, view)
 
 
 def decode_segment(path: Path | str, from_ts: float, to_ts: float, fps: float) -> np.ndarray:
@@ -343,13 +394,22 @@ def decode_segment(path: Path | str, from_ts: float, to_ts: float, fps: float) -
     return np.stack(frames)
 
 
-def make_loader_class():
-    """Build the loader subclass lazily so this module imports without gr00t (host tests, docs)."""
+def make_base_loader_class():
+    """The v3-aware loader every dataset shares: rows by global index out of the aggregated parquet.
+
+    Built lazily so this module imports without gr00t (host tests, docs). A
+    subclass says where the frames come from (`_load_video_data`), may narrow
+    the columns read (`ROW_COLUMNS`) and may rewrite the rows (`_prepare_rows`).
+    """
     import pandas as pd
     from gr00t.data.dataset.lerobot_episode_loader import LANG_KEYS, LeRobotEpisodeLoader
 
-    class LiberoV3EpisodeLoader(LeRobotEpisodeLoader):
-        """Upstream loader over the view; only the two file readers know about v3."""
+    class V3EpisodeLoader(LeRobotEpisodeLoader):
+        """Upstream loader over a view; only the file readers know about v3."""
+
+        # None = every column. A dataset with frames inline in the parquet names
+        # the low-dimensional columns here so the rows are not read with the PNGs.
+        ROW_COLUMNS: list[str] | None = None
 
         def _load_metadata(self) -> None:
             super()._load_metadata()
@@ -363,18 +423,33 @@ def make_loader_class():
             self._parquet_cache: tuple[Path | None, pd.DataFrame | None] = (None, None)
 
         # ---- parquet: one aggregated file per many episodes, sliced by global index
-        def _read_episode_rows(self, episode_index: int) -> pd.DataFrame:
+        def _data_file(self, episode_index: int) -> Path:
             loc = self._v3[episode_index]
-            path = (
+            return (
                 self.dataset_path
                 / "data"
                 / f"chunk-{loc['data_chunk_index']:03d}"
                 / f"file-{loc['data_file_index']:03d}.parquet"
             )
+
+        def _file_rows(self, path: Path) -> pd.DataFrame:
+            """Every row of one data file (ROW_COLUMNS only), cached: consecutive episodes share it."""
             cached_path, cached_df = self._parquet_cache
             if cached_path != path:
-                cached_df = pd.read_parquet(path)
+                cached_df = pd.read_parquet(path, columns=self.ROW_COLUMNS)
                 self._parquet_cache = (path, cached_df)
+            return cached_df
+
+        def _prepare_rows(self, rows: pd.DataFrame) -> pd.DataFrame:
+            """Hook: the episode's rows as the model should see them (a copy, safe to edit)."""
+            for col in ("observation.state", "action"):
+                rows[col] = rows[col].map(lambda v: np.asarray(v, dtype=np.float32))
+            return rows
+
+        def _read_episode_rows(self, episode_index: int) -> pd.DataFrame:
+            loc = self._v3[episode_index]
+            path = self._data_file(episode_index)
+            cached_df = self._file_rows(path)
             rows = cached_df[
                 (cached_df["index"] >= loc["from_index"]) & (cached_df["index"] < loc["to_index"])
             ].reset_index(drop=True)
@@ -383,12 +458,7 @@ def make_loader_class():
                     f"episode {episode_index}: {len(rows)} rows for index range "
                     f"[{loc['from_index']}, {loc['to_index']}) in {path}"
                 )
-            rows = rows.copy()
-            rows["action"] = rows["action"].map(lambda a: remap_gripper_action(np.asarray(a)))
-            rows["observation.state"] = rows["observation.state"].map(
-                lambda s: np.asarray(s, dtype=np.float32)
-            )
-            return rows
+            return self._prepare_rows(rows.copy())
 
         def _load_parquet_data(self, episode_index: int) -> pd.DataFrame:
             # Same processing as upstream, over rows read the v3 way.
@@ -419,6 +489,34 @@ def make_loader_class():
                     loaded_df[f"{modality_type}.{joint_group}"] = joint_groups_df[joint_group]
             return loaded_df
 
+        def _video_original_key(self, image_key: str) -> str:
+            """The dataset column behind one configured camera key (upstream's resolution, shared)."""
+            meta_key = self._video_key_mapping.get(image_key, image_key)
+            original_key = self.modality_meta["video"][meta_key].get(
+                "original_key", f"observation.images.{meta_key}"
+            )
+            assert original_key in self.feature_config, (
+                f"Original key {original_key} not found in feature config"
+            )
+            return original_key
+
+    return V3EpisodeLoader
+
+
+def make_loader_class():
+    """The LIBERO loader: the shared v3 row reader + the gripper remap + frames out of aggregated mp4s."""
+    base = make_base_loader_class()
+
+    class LiberoV3EpisodeLoader(base):
+        """Upstream loader over the LIBERO view."""
+
+        def _prepare_rows(self, rows):
+            rows["action"] = rows["action"].map(lambda a: remap_gripper_action(np.asarray(a)))
+            rows["observation.state"] = rows["observation.state"].map(
+                lambda s: np.asarray(s, dtype=np.float32)
+            )
+            return rows
+
         # ---- video: one aggregated mp4 per many episodes, sliced by timestamp
         def _load_video_data(self, episode_index: int, indices: np.ndarray) -> dict[str, np.ndarray]:
             video_data: dict[str, np.ndarray] = {}
@@ -427,13 +525,7 @@ def make_loader_class():
             loc = self._v3[episode_index]
             indices = np.asarray(indices)
             for image_key in self.modality_configs["video"].modality_keys:
-                meta_key = self._video_key_mapping.get(image_key, image_key)
-                original_key = self.modality_meta["video"][meta_key].get(
-                    "original_key", f"observation.images.{meta_key}"
-                )
-                assert original_key in self.feature_config, (
-                    f"Original key {original_key} not found in feature config"
-                )
+                original_key = self._video_original_key(image_key)
                 v = loc["videos"][original_key]
                 path = (
                     self.dataset_path
@@ -455,12 +547,12 @@ def make_loader_class():
     return LiberoV3EpisodeLoader
 
 
-def install_loader() -> type:
-    """Point every upstream module that instantiates LeRobotEpisodeLoader at the v3 subclass."""
+def install_loader(cls: type | None = None) -> type:
+    """Point every upstream module that instantiates LeRobotEpisodeLoader at a v3 subclass (default: LIBERO's)."""
     import gr00t.data.dataset.sharded_single_step_dataset as sssd
     import gr00t.data.stats as stats
 
-    cls = make_loader_class()
+    cls = cls or make_loader_class()
     sssd.LeRobotEpisodeLoader = cls
     stats.LeRobotEpisodeLoader = cls
     return cls
