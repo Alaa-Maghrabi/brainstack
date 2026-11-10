@@ -10,6 +10,13 @@
 #   scripts/groot_serve_check.sh --policy PATH [--port 8604] [--embodiment LIBERO_PANDA]
 #                                [--episode 0] [--frame 0] [--iters 5] [--warmup 1]
 #                                [--output FILE] [--ready-timeout SEC] [--run-name NAME]
+#                                [--view DIR] [--dataset DIR]
+#
+# Z1 (a checkpoint from `make groot.finetune_z1`): the observation comes from the
+# Z1 view, which serve_check.py recognises by its marker —
+#   --embodiment NEW_EMBODIMENT --view /checkpoints/groot/datasets/z1-pickplace-groot-view \
+#   --dataset /data/lerobot/brainstack/z1_sim_pickplace_v0 --run-name groot-n1.7-z1-serve-check
+# (the NFS datasets share is mounted read-only at /data in the client container).
 #
 # The client runs in a second brainstack-groot container on the HOST network, so
 # it reaches 127.0.0.1:<port> exactly as the reasoner would; it needs no GPU. The
@@ -30,6 +37,7 @@ cd "$repo_root"
 
 IMAGE="${GROOT_IMAGE:-brainstack-groot:latest}"
 NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
+NAS_DATASETS="${NAS_DATASETS:-/mnt/nas/datasets/brainstack}"
 POLICY="${GROOT_SERVE_POLICY:-}"
 PORT="${GROOT_SERVE_PORT:-8604}"
 EMBODIMENT="${GROOT_SERVE_EMBODIMENT:-LIBERO_PANDA}"
@@ -48,6 +56,8 @@ while [[ $# -gt 0 ]]; do
         --embodiment)    EMBODIMENT="${2:-}"; shift 2 ;;
         --output)        OUTPUT="${2:-}"; shift 2 ;;
         --run-name)      RUN_NAME="${2:-}"; shift 2 ;;
+        --view)          VIEW="${2:-}"; shift 2 ;;
+        --dataset)       DATASET="${2:-}"; shift 2 ;;
         --ready-timeout) READY_TIMEOUT="${2:-}"; shift 2 ;;
         --episode|--frame|--iters|--warmup|--timeout-ms)
                          extra+=("$1" "${2:-}"); shift 2 ;;
@@ -69,10 +79,13 @@ if [[ -z "$OUTPUT" ]]; then
     esac
 fi
 
-host_dataset="${DATASET/#\/models/$NAS_CHECKPOINTS/models}"
+case "$DATASET" in
+    /data|/data/*) host_dataset="${DATASET/#\/data/$NAS_DATASETS}" ;;
+    *)             host_dataset="${DATASET/#\/models/$NAS_CHECKPOINTS/models}" ;;
+esac
 host_view="${VIEW/#\/checkpoints/$NAS_CHECKPOINTS}"
 if [[ ! -f "$host_view/meta/episodes.jsonl" && ! -f "$host_dataset/meta/info.json" ]]; then
-    echo "neither the view ($host_view) nor the dataset ($host_dataset, meta/info.json) is on NFS — run 'make models.pull NAME=libero'." >&2
+    echo "neither the view ($host_view) nor the dataset ($host_dataset, meta/info.json) is on NFS — run 'make models.pull NAME=libero' (Z1: 'make groot.finetune_z1 ARGS=--check-data')." >&2
     exit 2
 fi
 
@@ -108,6 +121,8 @@ args=(run --rm --platform linux/amd64 --network host
       -v "$NAS_CHECKPOINTS/models:/models:ro"
       -e HF_HUB_DISABLE_TELEMETRY=1
       -e HF_HUB_OFFLINE=1)
+# The Z1 view's data/ link points into the datasets share; mount it only then.
+[[ "$DATASET" == /data || "$DATASET" == /data/* ]] && args+=(-v "$NAS_DATASETS:/data:ro")
 check_args=(--host 127.0.0.1 --port "$PORT" --view "$VIEW" --dataset "$DATASET" --output "$OUTPUT"
             --ready-timeout "$READY_TIMEOUT" "${extra[@]}")
 
@@ -154,7 +169,7 @@ out = [f"--metric=latency_ms={r['latency_ms']}",
        f"--param=port={port}",
        f"--param=transport={r.get('transport')}",
        f"--param=gr00t_commit={r.get('gr00t_commit')}",
-       f"--param=observation=libero/episode{r['observation']['episode']}/frame{r['observation']['frame']}",
+       f"--param=observation={r['observation'].get('dataset', 'libero')}/episode{r['observation']['episode']}/frame{r['observation']['frame']}",
        "--param=finetuned=true"]
 if r.get("requests_served") is not None:
     out.append(f"--metric=requests_served={r['requests_served']}")
@@ -182,5 +197,5 @@ scripts/track.sh log --run-name "$RUN_NAME" --phase 4 --status pass "${metric_ar
     || echo "warn: tracking log failed — the check result above still stands." >&2
 
 echo
-echo "SERVE_CHECK_OK: the policy server answered a real LIBERO observation with a $shape chunk"
+echo "SERVE_CHECK_OK: the policy server answered a real observation with a $shape chunk"
 exit 0

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Round-trip check of a running GR00T policy server with ONE real LIBERO observation.
+"""Round-trip check of a running GR00T policy server with ONE real observation (LIBERO or Z1).
 
 Client side of `make groot.serve.check` (scripts/groot_serve_check.sh starts the
 server, runs this in a second container on the host network, stops the server).
@@ -12,6 +12,11 @@ with horizon == the checkpoint's. Records the client round-trip latency
 time and measured VRAM, and the mean absolute error of the chunk against the
 demonstrator's next actions (informative — a 20k-step policy is not expected to
 replay the demo, but a wildly wrong scale or a flipped gripper shows here).
+
+Which dataset the observation comes from follows the view: one written by
+`z1_v3.py` (marker `bridge: z1_v3`) is read with `z1_observation.py`, anything
+else with `libero_observation.py`; a missing view is built from `--dataset` by
+the bridge that dataset's features call for.
 
 Writes <output> (serve_check.json) and prints SERVE_CHECK_OK. Exit 0 ok · 1 the
 check failed · 2 preconditions (no view/dataset, server never came up).
@@ -40,6 +45,20 @@ import policy_client as pc  # noqa: E402
 
 DEFAULT_VIEW = os.environ.get("GROOT_LIBERO_VIEW", "/checkpoints/groot/datasets/libero-groot-view")
 DEFAULT_DATASET = os.environ.get("GROOT_LIBERO_DATASET", "/models/libero")
+
+
+def pick_bridge(view: str, dataset: str) -> str:
+    """"z1" or "libero": by the view's marker when it exists, by the dataset's features otherwise."""
+    import z1_v3
+
+    if os.path.isfile(os.path.join(view, "meta", "episodes.jsonl")):
+        return "z1" if z1_v3.is_z1_view(view) else "libero"
+    try:
+        with open(os.path.join(dataset, "meta", "info.json")) as fh:
+            features = json.load(fh).get("features", {})
+    except (OSError, ValueError):
+        return "libero"
+    return "z1" if z1_v3.IMAGE_COLUMN in features else "libero"
 
 
 def validate_action(action: dict, modality: dict, horizon: int) -> np.ndarray:
@@ -133,24 +152,30 @@ def main(argv=None) -> int:
     t_start = time.time()
 
     import libero_v3
+    import z1_observation
+    import z1_v3
 
+    kind = pick_bridge(args.view, args.dataset)
+    bridge, source = (z1_v3, z1_observation) if kind == "z1" else (libero_v3, libero_observation)
     view_ok = os.path.isfile(os.path.join(args.view, "meta", "episodes.jsonl"))
     if not view_ok:
         if not os.path.isfile(os.path.join(args.dataset, "meta", "info.json")):
             print(f"no view at {args.view} and no dataset at {args.dataset} (meta/info.json) — "
-                  "run `make models.pull NAME=libero` or `make groot.train ARGS=\"--check-data\"`", file=sys.stderr)
+                  "run `make models.pull NAME=libero` or `make groot.train ARGS=\"--check-data\"` "
+                  "(Z1: `make groot.finetune_z1 ARGS=\"--check-data\"`)", file=sys.stderr)
             return gc.EXIT_PRECONDITION
         print(f"view {args.view} missing — building it from {args.dataset}")
-        libero_v3.ensure_view(args.dataset, args.view)
+        bridge.ensure_view(args.dataset, args.view)
 
     try:
-        observation, gt, obs_meta = libero_observation.load_observation(
+        observation, gt, obs_meta = source.load_observation(
             args.view, episode=args.episode, frame=args.frame)
     except Exception as exc:  # noqa: BLE001
         print(f"could not load episode {args.episode} frame {args.frame} from {args.view}: "
               f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return gc.EXIT_PRECONDITION
-    print(f"observation: episode {args.episode} frame {args.frame} — {obs_meta['task']!r}, "
+    obs_meta.setdefault("dataset", kind)
+    print(f"observation: {kind} episode {args.episode} frame {args.frame} — {obs_meta['task']!r}, "
           f"video {obs_meta['video_shapes']}, state dims {obs_meta['state_dims']}")
 
     with pc.PolicyClient(args.host, args.port, args.timeout_ms) as client:
