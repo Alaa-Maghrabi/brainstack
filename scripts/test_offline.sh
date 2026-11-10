@@ -250,7 +250,8 @@ elif rri_out="$(timeout 900 docker run --rm --platform linux/amd64 \
         "$GROOT_IMAGE" python /opt/brainstack-reasoner/test_recover_offline.py 2>&1)" \
      && printf '%s\n' "$rri_out" | grep -q '^  ok test_teleport_puts_the_real_target_object_back_and_the_frame_follows$' \
      && printf '%s\n' "$rri_out" | grep -q '^  ok test_real_drop_after_the_reset_does_not_fire_the_move_trigger$' \
-     && printf '%s\n' "$rri_out" | grep -q '^  ok test_recovery_arms_on_a_real_env_through_the_stub_server$'; then
+     && printf '%s\n' "$rri_out" | grep -q '^  ok test_recovery_arms_on_a_real_env_through_the_stub_server$' \
+     && printf '%s\n' "$rri_out" | grep -q '^  ok test_run_phase_end_to_end_writes_episodes_videos_and_the_summary$'; then
     pass "reasoner: test_recover_offline.py in-image (real LiberoEnv + stub server) ok — $(suite_summary "$rri_out")"
 else
     fail "reasoner: test_recover_offline.py in-image failed or the LiberoEnv cases did not run in $GROOT_IMAGE"

@@ -1262,6 +1262,60 @@ class LiberoRecoveryIntegrationTest(unittest.TestCase):
         self.assertEqual(rec["judge"]["n_calls"], 4)
 
 
+    def test_run_phase_end_to_end_writes_episodes_videos_and_the_summary(self):
+        """recover_libero.run_phase itself — the code the GPU job runs — against the stub server,
+        from a plans.json with a saved start state, with a scripted judge instead of the model."""
+        tmp = Path(tempfile.mkdtemp(prefix="recover_run_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "frames").mkdir()
+        seed = ll.episode_seed(7, 0, 0)
+        key = ll.plan_key(0, seed)
+        obs, _ = self.env.reset(seed=seed)
+        state_path = tmp / "frames" / f"{key}.state.npz"
+        plan = {**sp.judge_reply(json.dumps(PLAN), self.task.language), "key": key, "task_id": 0, "seed": seed,
+                "latency_ms": 1100.0, "start_frame_sha256": ll.frame_sha256(obs["video.image"]),
+                "start_state": str(state_path),
+                "start_state_sha256": ll.save_start_state(str(state_path), ll.capture_start_state(self.env))}
+        self.assertTrue(plan["valid"])
+        plans_doc = {"plans": {key: plan}, "n_plans": 1, "n_valid": 1,
+                     "reasoner": {"model_dir": "/models/cosmos-reason2-2b",
+                                  "vram": {"measured": True, "peak_allocated_gib": 4.02}}}
+        args = rl.parse_args(["--output", str(tmp), "--phase", "run", "--tasks", "0", "--episodes", "1",
+                              "--max-episode-steps", "32", "--inject-trigger", "step", "--inject-step", "8",
+                              "--inject-settle-steps", "8", "--judge-every", "1", "--host", "127.0.0.1",
+                              "--port", str(self.server.port), "--ready-timeout", "20"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            summary = rl.run_phase(args, self.suite, [0], plans_doc, str(tmp), judge=FakeJudge())
+        self.assertIn("RECOVER_OK", out.getvalue())
+        on_disk = json.loads((tmp / "summary.json").read_text())
+        self.assertEqual(on_disk["tracking"], summary["tracking"])
+        self.assertEqual((on_disk["arms"], on_disk["episodes"], on_disk["start_frame_mismatches"]),
+                         (list(rl.ARMS), 4, 0))
+        for arm in rl.ARMS:
+            ep = json.loads((tmp / "episodes" / f"{key}_{arm}.json").read_text())
+            self.assertEqual((ep["arm"], ep["steps"], ep["task_id"], ep["plan_valid"]), (arm, 32, 0, True))
+            self.assertTrue(ep["start_frame_match"], arm)
+            self.assertEqual(ep["video"], f"videos/{ll.video_name(0, seed, arm)}")
+            self.assertEqual(ep["video_frames"], 32)
+            self.assertGreater((tmp / ep["video"]).stat().st_size, 1000)
+            self.assertEqual(on_disk["per_arm"][arm]["episodes"], 1)
+            self.assertEqual(on_disk["per_arm"][arm]["injected"], 0 if arm == "judge_control" else 1)
+        self.assertEqual((on_disk["per_arm"]["judge_replan"]["n_replans"], on_disk["n_replans"]), (1, 1))
+        self.assertEqual(on_disk["judge"]["calls"], 8)                # 4 per judged episode: steps 8, 16, 24, 32
+        self.assertEqual(on_disk["judge_agreement_with_info_success"], 1.0)   # "not achieved", and nothing succeeded
+        self.assertEqual(on_disk["injection"], {"kind": "teleport", "trigger": "step", "at_step": 8,
+                                                "move_threshold_m": None, "open_steps": None, "settle_steps": 8})
+        vram = on_disk["vram"]
+        self.assertEqual((vram["measured"], vram["peak_allocated_gib"], vram["judge_co_resident_with_policy"]),
+                         (True, 4.02, False))                         # max(plan-phase reasoner, stub policy 1.5)
+        m = on_disk["tracking"]["metrics"]
+        self.assertEqual((m["success_rate_flat_failure"], m["recovery_rate_judge_replan"], m["n_replans"],
+                          m["vram_peak_gib"], m["judge_calls"]), (0.0, 0.0, 1, 4.02, 8))
+        self.assertNotIn("recovery_rate_judge_control", m)
+        self.assertEqual(on_disk["tracking"]["params"]["injection"], "teleport@step")
+
+
 # --------------------------------------------------------------------------- #
 def main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
