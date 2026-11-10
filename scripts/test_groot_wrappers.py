@@ -38,7 +38,7 @@ case " $* " in
         [[ "${FAKE_SERVE_RC:-0}" == 0 ]] || exit "$FAKE_SERVE_RC"
         case " $* " in *" -d "*) echo deadbeefcafe1234 ;; esac
         exit 0 ;;
-    *"/opt/brainstack/finetune_libero.py"*|*"/opt/brainstack/eval_libero.py"*|*"/opt/brainstack/serve_check.py"*) ;;
+    *"/opt/brainstack/finetune_libero.py"*|*"/opt/brainstack/finetune_z1.py"*|*"/opt/brainstack/eval_libero.py"*|*"/opt/brainstack/serve_check.py"*) ;;
     *) exit 0 ;;
 esac
 printf '%s\n' "$@" > "$FAKE_ARGV"
@@ -66,6 +66,22 @@ case " $* " in
  "gr00t_commit": "9fbe86ad"}
 EOF
         if [[ -n "${FAKE_STALE:-}" ]]; then touch -d '2020-01-01' "$host_out/train_summary.json"; fi ;;
+    *"finetune_z1.py"*)
+        mkdir -p "$host_out/checkpoint-$steps"
+        echo '{}' > "$host_out/checkpoint-$steps/config.json"
+        cat > "$host_out/train_summary.json" <<EOF
+{"train_steps": $steps, "train_loss_first": 1.1, "train_loss": 0.05, "wall_clock_s": 70.0,
+ "vram": {"measured": true, "peak_allocated_gib": 18.5, "peak_reserved_gib": 19.5},
+ "base_model": "/models/groot-n1.7-3b", "dataset": "brainstack/z1_sim_pickplace_v0",
+ "dataset_root": "/data/lerobot/brainstack/z1_sim_pickplace_v0", "recipe": "z1",
+ "view": "/checkpoints/groot/datasets/z1-pickplace-groot-view", "embodiment_value": "new_embodiment",
+ "batch_size": 8, "learning_rate": 0.0001, "optim": "adafactor", "checkpoint": "$out/checkpoint-$steps",
+ "seed": 42, "action_horizon": 16, "gripper_action_remap": null,
+ "action_representation": {"arm": "relative to state.arm", "gripper": "absolute"},
+ "losses": [[10, 1.1], [20, 0.9], [30, 0.7], [40, 0.5], [50, 0.4], [60, 0.3], [70, 0.2], [80, 0.1], [90, 0.07], [100, 0.05]],
+ "gr00t_commit": "9fbe86ad"}
+EOF
+        ;;
     *"eval_libero.py"*)
         mkdir -p "$host_out"
         cat > "$host_out/eval_info.json" <<EOF
@@ -134,6 +150,9 @@ class _Base(unittest.TestCase):
         (self.ck / "models/libero/meta/info.json").write_text("{}")
         (self.ck / "models/groot-n1.7-3b/config.json").write_text("{}")
         (self.ck / "models/cosmos-reason2-2b/config.json").write_text("{}")
+        self.ds = self.tmp / "datasets"
+        (self.ds / "lerobot/brainstack/z1_sim_pickplace_v0/meta").mkdir(parents=True)
+        (self.ds / "lerobot/brainstack/z1_sim_pickplace_v0/meta/info.json").write_text("{}")
         self.argv_file = self.tmp / "argv.txt"
         self.serve_argv_file = self.tmp / "serve_argv.txt"
         self.track_file = self.tmp / "track.txt"
@@ -141,11 +160,13 @@ class _Base(unittest.TestCase):
             **os.environ,
             "PATH": f"{shim}:{os.environ['PATH']}",
             "NAS_CHECKPOINTS": str(self.ck),
+            "NAS_DATASETS": str(self.ds),
             "FAKE_ARGV": str(self.argv_file),
             "FAKE_SERVE_ARGV": str(self.serve_argv_file),
             "FAKE_TRACK": str(self.track_file),
         }
-        for k in ("FAKE_RC", "FAKE_STALE", "FAKE_VRAM", "FAKE_SERVE_RC", "FAKE_CONTAINER_EXISTS", "FAKE_HORIZON"):
+        for k in ("FAKE_RC", "FAKE_STALE", "FAKE_VRAM", "FAKE_SERVE_RC", "FAKE_CONTAINER_EXISTS", "FAKE_HORIZON",
+                  "GROOT_TRAIN_RECIPE", "GROOT_TRAIN_OUTPUT", "GROOT_TRAIN_RUN_NAME", "GROOT_Z1_DATASET", "GROOT_Z1_VIEW"):
             self.env.pop(k, None)
 
     def run_script(self, name, *args, **env):
@@ -362,6 +383,90 @@ class TrainTest(_Base):
         total = sum(s["wall_s"] for s in segs)
         self.assertIn(f"--metric=wall_clock_all_segments_s={total}", t)
         self.assertIn("--param=resumed_from=none", t)  # the fake summary carries no resumed_from
+
+
+class Z1TrainTest(_Base):
+    """scripts/groot_train.sh --recipe z1 (`make groot.finetune_z1`) — same wrapper, the Z1 embodiment."""
+
+    Z1_DATASET = "/data/lerobot/brainstack/z1_sim_pickplace_v0"
+    Z1_OUTPUT = "/checkpoints/groot/finetune/groot-n1.7-z1-pickplace"
+
+    def test_z1_recipe_runs_finetune_z1_on_the_datasets_share_and_tracks_it(self):
+        r = self.run_script("groot_train.sh", "--recipe", "z1", "--steps", "100", "--seed", "7")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.argv()
+        self.assertIn("/opt/brainstack/finetune_z1.py", argv)
+        self.assertNotIn("/opt/brainstack/finetune_libero.py", argv)
+        self.assertEqual(self.flag(argv, "--dataset"), self.Z1_DATASET)
+        self.assertEqual(self.flag(argv, "--view"), "/checkpoints/groot/datasets/z1-pickplace-groot-view")
+        self.assertEqual(self.flag(argv, "--output"), self.Z1_OUTPUT)
+        self.assertEqual(self.flag(argv, "--seed"), "7")
+        self.assertIn(f"{self.ds}:/data:ro", argv)  # the harvest is on the datasets share, read-only
+        self.assertIn(f"{self.ck}:/checkpoints", argv)
+        self.assertIn("--gpus", argv)
+        t = self.track()
+        self.assertEqual(self.flag(t, "--run-name"), "groot-n1.7-z1-pickplace-finetune")
+        self.assertEqual(self.flag(t, "--phase"), "4")
+        for m in ("--metric=train_steps=100", "--metric=train_loss=0.05", "--metric=train_loss_first=1.1",
+                  "--metric=vram_peak_gib=18.5", "--param=embodiment=new_embodiment",
+                  "--param=dataset=brainstack/z1_sim_pickplace_v0", f"--param=dataset_root={self.Z1_DATASET}",
+                  "--param=seed=42", "--param=action_horizon=16", "--param=recipe=z1",
+                  "--param=action_representation=arm:relative to state.arm,gripper:absolute",
+                  "--metric=train_loss_at_10pct=0.9", "--metric=train_loss_at_50pct=0.3",
+                  "--metric=train_loss_at_75pct=0.1", "--param=loss_points=10",
+                  f"--artifact={self.Z1_OUTPUT}/train_summary.json",
+                  f"--param=checkpoint={self.Z1_OUTPUT}/checkpoint-100"):
+            self.assertIn(m, t, t)
+        self.assertFalse([x for x in t if "gripper_action_remap" in x], t)  # that is LIBERO's
+        self.assertIn(f'make groot.serve ARGS="--policy {self.Z1_OUTPUT}/checkpoint-100 --embodiment NEW_EMBODIMENT"',
+                      r.stdout)
+        self.assertNotIn("make groot.eval", r.stdout)  # the LIBERO eval cannot score a Z1 policy
+        self.assertIn("TRAIN_OK", r.stdout)
+
+    def test_libero_run_does_not_mount_the_datasets_share(self):
+        r = self.run_script("groot_train.sh")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse([a for a in self.argv() if a.endswith(":/data:ro")])
+
+    def test_z1_missing_dataset_is_a_precondition_naming_the_harvest(self):
+        shutil.rmtree(self.ds / "lerobot")
+        r = self.run_script("groot_train.sh", "--recipe", "z1")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("isaac.harvest", r.stderr)
+        self.assertFalse(self.argv_file.exists())
+
+    def test_z1_check_data_and_resume_use_the_same_entry_point(self):
+        r = self.run_script("groot_train.sh", "--recipe", "z1", "--check-data")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("/opt/brainstack/finetune_z1.py", self.argv())
+        self.assertIn("--check-data", self.argv())
+        self.assertEqual(self.track(), [])
+        host_out = self.ck / "groot/finetune/groot-n1.7-z1-pickplace"
+        (host_out / "checkpoint-50").mkdir(parents=True)
+        r = self.run_script("groot_train.sh", "--recipe", "z1", "--steps", "100", "--resume")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.argv()
+        self.assertIn("/opt/brainstack/finetune_z1.py", argv)
+        self.assertIn("--resume", argv)
+        self.assertIn("--save-optimizer", argv)
+
+    def test_unknown_recipe_is_rejected(self):
+        r = self.run_script("groot_train.sh", "--recipe", "g1")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("libero or z1", r.stderr)
+
+    def test_dataset_and_run_name_overrides(self):
+        other = self.ds / "lerobot/brainstack/other/meta"
+        other.mkdir(parents=True)
+        (other / "info.json").write_text("{}")
+        r = self.run_script("groot_train.sh", "--recipe", "z1", "--dataset", "/data/lerobot/brainstack/other",
+                            "--output", "/checkpoints/groot/finetune/z1-b", "--run-name", "z1-b",
+                            "--episode-sampling-rate", "0.5")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.argv()
+        self.assertEqual(self.flag(argv, "--dataset"), "/data/lerobot/brainstack/other")
+        self.assertEqual(self.flag(argv, "--episode-sampling-rate"), "0.5")
+        self.assertEqual(self.flag(self.track(), "--run-name"), "z1-b")
 
 
 class EvalTest(_Base):
@@ -643,6 +748,24 @@ class ServeCheckTest(_Base):
             self.assertIn(m, t, t)
         self.assertIn("SERVE_CHECK_OK", r.stdout)
         self.assertIn("1x16x7", r.stdout)
+
+    def test_z1_view_and_dataset_mount_the_datasets_share(self):
+        r = self.run_check("--embodiment", "NEW_EMBODIMENT",
+                           "--view", "/checkpoints/groot/datasets/z1-pickplace-groot-view",
+                           "--dataset", "/data/lerobot/brainstack/z1_sim_pickplace_v0",
+                           "--run-name", "groot-n1.7-z1-serve-check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.flag(self.serve_argv(), "--embodiment"), "NEW_EMBODIMENT")
+        cl = self.argv()
+        self.assertEqual(self.flag(cl, "--view"), "/checkpoints/groot/datasets/z1-pickplace-groot-view")
+        self.assertEqual(self.flag(cl, "--dataset"), "/data/lerobot/brainstack/z1_sim_pickplace_v0")
+        self.assertIn(f"{self.ds}:/data:ro", cl)
+        self.assertEqual(self.flag(self.track(), "--run-name"), "groot-n1.7-z1-serve-check")
+
+    def test_libero_check_does_not_mount_the_datasets_share(self):
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse([a for a in self.argv() if a.endswith(":/data:ro")])
 
     def test_passthrough_and_output(self):
         r = self.run_check("--episode", "3", "--frame", "10", "--iters", "2", "--warmup", "0",

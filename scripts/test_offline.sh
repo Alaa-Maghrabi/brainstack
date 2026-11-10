@@ -173,6 +173,24 @@ else
 fi
 
 # --------------------------------------------------------------------------- #
+# 8b. groot (in-image, TREE copy) — the Z1 embodiment for GR00T: the modality
+#     config (arm 6 + gripper 1, arm relative / gripper absolute, 16 steps,
+#     registered under new_embodiment), the view over a harvest-shaped v3
+#     dataset, the inline-PNG loader, relative-action statistics, the served
+#     observation, finetune_z1's recipe and data check. SKIPs until the image is built.
+# --------------------------------------------------------------------------- #
+if ! timeout 60 docker image inspect "$GROOT_IMAGE" >/dev/null 2>&1; then
+    skip "groot: $GROOT_IMAGE not built yet (make groot.build) — Z1 embodiment test"
+elif gz_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/groot:/opt/brainstack-tree:ro" \
+        "$GROOT_IMAGE" python /opt/brainstack-tree/test_z1_v3_offline.py 2>&1)"; then
+    pass "groot: test_z1_v3_offline.py ok — $(printf '%s\n' "$gz_out" | grep -oE 'Ran [0-9]+ tests')"
+else
+    fail "groot: test_z1_v3_offline.py failed in $GROOT_IMAGE"
+    printf '%s\n' "$gz_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
 # 9. reasoner loop (in-image, TREE copy) — the real LiberoEnv (libero_spatial
 #    task 0, CPU osmesa) stepped by run_episode through the real ZMQ protocol to
 #    the stub policy of groot/test_policy_client_offline.py: the instruction
