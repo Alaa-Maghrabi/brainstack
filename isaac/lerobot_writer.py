@@ -223,11 +223,19 @@ class LeRobotV3Writer:
         self._episodes: list[dict] = []
         self._frames: list[dict] = []
         self._total_frames = 0
+        # Task strings in first-use order; an episode's task_index points here.
+        # A harvest that never names a per-episode task ends with [task].
+        self._tasks: list[str] = []
 
     # ---------------------------------------------------------------- episodes
-    def add_episode(self, data: dict[str, np.ndarray]) -> dict:
+    def add_episode(self, data: dict[str, np.ndarray], task: str | None = None) -> dict:
         """`data` maps each caller-supplied feature key to a `(T, n)` array, or
-        to a `(T, H, W, 3)` uint8 array for an image key."""
+        to a `(T, H, W, 3)` uint8 array for an image key. `task` is this
+        episode's own task string (a language instruction); without it the
+        episode carries the dataset's."""
+        task = self.task if task is None else str(task)
+        if not task.strip():
+            raise ValueError("refusing to write an episode with an empty task string")
         missing = {k for k in self.features if k not in DEFAULT_FEATURES} - set(data)
         if missing:
             raise ValueError(f"episode is missing features: {sorted(missing)}")
@@ -266,14 +274,16 @@ class LeRobotV3Writer:
         frame["frame_index"] = np.arange(length, dtype=np.int64)
         frame["episode_index"] = np.full(length, ep_index, dtype=np.int64)
         frame["index"] = np.arange(start, start + length, dtype=np.int64)
-        frame["task_index"] = np.zeros(length, dtype=np.int64)  # one task per harvest
+        if task not in self._tasks:
+            self._tasks.append(task)
+        frame["task_index"] = np.full(length, self._tasks.index(task), dtype=np.int64)
 
         stats.update({k: feature_stats(v) for k, v in frame.items() if k not in stats})
         self._frames.append(frame)
         self._total_frames += length
         episode = {
             "episode_index": ep_index,
-            "tasks": [self.task],
+            "tasks": [task],
             "length": length,
             "data/chunk_index": 0,
             "data/file_index": 0,
@@ -342,7 +352,8 @@ class LeRobotV3Writer:
         # so the unnamed string index round-trips through `load_tasks`.
         tasks_path = self.root / TASKS_PATH
         tasks_path.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame({"task_index": [0]}, index=[self.task]).to_parquet(tasks_path)
+        pd.DataFrame({"task_index": list(range(len(self._tasks)))},
+                     index=list(self._tasks)).to_parquet(tasks_path)
 
         # -- meta/stats.json
         agg = aggregate_stats([ep["_stats"] for ep in self._episodes])
@@ -356,7 +367,7 @@ class LeRobotV3Writer:
             "robot_type": self.robot_type,
             "total_episodes": len(self._episodes),
             "total_frames": self._total_frames,
-            "total_tasks": 1,
+            "total_tasks": len(self._tasks),
             "chunks_size": DEFAULT_CHUNK_SIZE,
             "data_files_size_in_mb": DEFAULT_DATA_FILE_SIZE_IN_MB,
             "video_files_size_in_mb": DEFAULT_VIDEO_FILE_SIZE_IN_MB,
