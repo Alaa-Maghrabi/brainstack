@@ -308,6 +308,229 @@ def test_randomization_is_reproducible():
     assert dr.summarize(dr.sample(7, 3)).startswith("DR ep003 ")
 
 
+# ----------------------------------------------------------------- eval splits
+EVAL_AXES = ("light_intensity_lux", "table_friction", "cube_x_m", "cube_y_m")
+
+
+def _strictly_inside(value: float, bounds) -> bool:
+    return bounds[0] < value < bounds[1]
+
+
+def _raises_value_error(call) -> bool:
+    try:
+        call()
+    except ValueError:
+        return True
+    return False
+
+
+def test_shift_ranges_lie_outside_the_training_ranges():
+    """(a) Every shift band is disjoint from the open training interval of its
+    axis: it ends at or below the training low, or starts at or above the
+    training high. Touching the bound is allowed, overlapping is not."""
+    assert dr.EVAL_SPLITS == ("id", "shift")
+    assert set(dr.TRAIN_RANGES) == set(dr.SHIFT_RANGES) == set(EVAL_AXES)
+    # TRAIN_RANGES is the harvest's own constants, not a second copy of them.
+    assert dr.TRAIN_RANGES == {
+        "light_intensity_lux": (dr.LIGHT_INTENSITY_LUX,),
+        "table_friction": (dr.TABLE_FRICTION,),
+        "cube_x_m": (dr.CUBE_X_M,),
+        "cube_y_m": (dr.CUBE_Y_M,),
+    }
+    assert dr.SPLIT_RANGES["id"] is dr.TRAIN_RANGES
+    assert dr.SPLIT_RANGES["shift"] is dr.SHIFT_RANGES
+    for axis in EVAL_AXES:
+        (t_lo, t_hi), = dr.TRAIN_RANGES[axis]
+        bands = dr.SHIFT_RANGES[axis]
+        assert bands, axis
+        for lo, hi in bands:
+            assert lo < hi, (axis, lo, hi)                      # a real interval
+            assert hi <= t_lo or lo >= t_hi, (axis, (lo, hi), (t_lo, t_hi))
+        # ... and the bands of one axis do not overlap each other.
+        ordered = sorted(bands)
+        assert all(a[1] <= b[0] for a, b in zip(ordered, ordered[1:])), axis
+    # Physical sanity, so "outside" never means "meaningless".
+    assert all(lo > 0 for lo, _ in dr.SHIFT_RANGES["light_intensity_lux"])
+    assert all(lo > 0 for lo, _ in dr.SHIFT_RANGES["table_friction"])
+
+
+def test_shift_samples_fall_in_the_shift_bands_and_outside_training():
+    """(a), on the draws themselves: what `sample_eval("shift")` returns is in
+    a declared band and never strictly inside the training range."""
+    seen = dict((axis, set()) for axis in EVAL_AXES)
+
+    def band_of(axis, value):
+        hits = [i for i, (lo, hi) in enumerate(dr.SHIFT_RANGES[axis]) if lo <= value <= hi]
+        assert hits, (axis, value)
+        seen[axis].add(hits[0])
+
+    for index in range(4):
+        run = dr.eval_run_seed(index)
+        for episode in range(50):
+            s = dr.sample_eval("shift", run, episode)
+            assert s["split"] == "shift" and s["task"] == "push"
+            band_of("light_intensity_lux", s["light_intensity_lux"])
+            band_of("table_friction", s["table_friction"])
+            assert not _strictly_inside(s["light_intensity_lux"], dr.LIGHT_INTENSITY_LUX)
+            assert not _strictly_inside(s["table_friction"], dr.TABLE_FRICTION)
+            for cube in s["cubes"]:
+                x, y = cube["position_xy_m"]
+                band_of("cube_x_m", x)
+                assert not _strictly_inside(x, dr.CUBE_X_M)
+                if "moved_for_push_m" in cube:
+                    continue  # cube_1 stepped sideways out of the push corridor
+                band_of("cube_y_m", y)
+                assert not _strictly_inside(y, dr.CUBE_Y_M)
+            # The pushed cube is never the one that is moved.
+            assert "moved_for_push_m" not in s["cubes"][0]
+    # Every band of every axis is actually drawn from (no dead band).
+    for axis in EVAL_AXES:
+        assert seen[axis] == set(range(len(dr.SHIFT_RANGES[axis]))), (axis, seen[axis])
+
+
+def test_id_samples_lie_within_the_training_ranges():
+    """(b) Split `id` draws every axis inside the harvest's ranges."""
+    lights = []
+    for index in range(4):
+        run = dr.eval_run_seed(index)
+        for episode in range(50):
+            s = dr.sample_eval("id", run, episode)
+            assert s["split"] == "id"
+            lights.append(s["light_intensity_lux"])
+            assert dr.LIGHT_INTENSITY_LUX[0] <= s["light_intensity_lux"] <= dr.LIGHT_INTENSITY_LUX[1]
+            assert dr.TABLE_FRICTION[0] <= s["table_friction"] <= dr.TABLE_FRICTION[1]
+            for cube in s["cubes"]:
+                x, y = cube["position_xy_m"]
+                assert dr.CUBE_X_M[0] <= x <= dr.CUBE_X_M[1]
+                if "moved_for_push_m" not in cube:
+                    assert dr.CUBE_Y_M[0] <= y <= dr.CUBE_Y_M[1]
+                assert dr.CUBE_SIZE_M[0] <= cube["size_m"] <= dr.CUBE_SIZE_M[1]
+                assert dr.CUBE_MASS_KG[0] <= cube["mass_kg"] <= dr.CUBE_MASS_KG[1]
+            assert pt.GOAL_DX_M[0] <= s["goal"]["dx_m"] <= pt.GOAL_DX_M[1]
+    # It covers the range rather than sitting in a corner of it.
+    width = dr.LIGHT_INTENSITY_LUX[1] - dr.LIGHT_INTENSITY_LUX[0]
+    assert max(lights) - min(lights) > 0.8 * width
+
+
+def test_eval_seeds_are_disjoint_from_harvest_seeds():
+    """(c) By range: harvest run and episode seeds are below 2**32, eval run
+    and episode seeds are at or above it."""
+    base = dr.EVAL_SEED_BASE
+    assert base == 2 ** 32 and dr.EVAL_SEED_SPAN == 2 ** 32
+
+    # Harvest run seeds: entropy draws are 32-bit ...
+    for _ in range(200):
+        seed, source = dr.resolve_run_seed(environ={})
+        assert source == "entropy" and 0 <= seed < base and not dr.is_eval_seed(seed)
+    # ... an explicit one at or above the eval base is refused ...
+    for bad in (base, base + 1, dr.eval_run_seed(7), base + dr.EVAL_SEED_SPAN, 2 ** 40):
+        try:
+            dr.resolve_run_seed(environ={dr.SEED_ENV: str(bad)})
+        except ValueError as exc:
+            assert "eval seed namespace" in str(exc), exc
+        else:
+            raise AssertionError(f"harvest accepted the eval-namespace seed {bad}")
+    # ... the largest harvest seed is still accepted, and a negative one can
+    # never have produced an episode.
+    assert dr.resolve_run_seed(environ={dr.SEED_ENV: str(base - 1)}) == (base - 1, "env")
+    assert _raises_value_error(lambda: dr.sample(-1, 0))
+
+    # Eval run seeds: always inside the namespace, whatever index is typed.
+    assert dr.resolve_eval_seed(environ={}) == (base, "default")
+    assert dr.resolve_eval_seed(environ={dr.EVAL_SEED_ENV: " 3 "}) == (base + 3, "env")
+    assert dr.resolve_eval_seed(environ={dr.SEED_ENV: "5"}) == (base, "default")
+    for index in (0, 1, 1234, 2 ** 32 - 1):
+        assert dr.is_eval_seed(dr.eval_run_seed(index))
+    assert _raises_value_error(lambda: dr.eval_run_seed(-1))
+    assert _raises_value_error(lambda: dr.eval_run_seed(2 ** 32))
+    assert _raises_value_error(lambda: dr.resolve_eval_seed(environ={dr.EVAL_SEED_ENV: "banana"}))
+
+    # The seeds every documented harvest used, and a spread of others.
+    harvest_runs = [0, 1, 7, 1234, 4219282005, base - 1]
+    eval_runs = [dr.eval_run_seed(i) for i in (0, 1, 7, 1234, 4219282005, 2 ** 32 - 1)]
+    assert not set(harvest_runs) & set(eval_runs)
+
+    # Episode seeds: a harvest's is one uint32, an eval's is base + one uint32.
+    harvest_eps = set(dr.episode_seed(r, e) for r in harvest_runs for e in range(200))
+    eval_eps = set(dr.eval_episode_seed(r, e) for r in eval_runs for e in range(200))
+    assert max(harvest_eps) < base <= min(eval_eps) and max(eval_eps) < 2 * base
+    assert not harvest_eps & eval_eps
+    for run in harvest_runs:
+        assert dr.sample(run, 0)["episode_seed"] < base
+    for run in eval_runs:
+        for split in dr.EVAL_SPLITS:
+            s = dr.sample_eval(split, run, 0)
+            assert s["episode_seed"] >= base and s["run_seed"] == run
+
+    # An eval cannot be run on a harvest seed (or an unknown split) by mistake.
+    assert _raises_value_error(lambda: dr.sample_eval("id", 1, 0))
+    assert _raises_value_error(lambda: dr.sample_eval("shift", base - 1, 0))
+    assert _raises_value_error(lambda: dr.eval_episode_seed(4219282005, 0))
+    assert _raises_value_error(lambda: dr.sample_eval("ood", base, 0))
+    # Same typed number, different scene: index 1 is not harvest seed 1.
+    assert dr.sample_eval("id", dr.eval_run_seed(1), 0)["cubes"] != dr.sample(1, 0, task="push")["cubes"]
+
+
+def test_eval_splits_are_reproducible_and_paired():
+    run = dr.eval_run_seed()
+    for split in dr.EVAL_SPLITS:
+        assert dr.sample_eval(split, run, 3) == dr.sample_eval(split, run, 3)
+        assert dr.sample_eval(split, run, 3) != dr.sample_eval(split, run, 4)
+        assert dr.sample_eval(split, run, 3) != dr.sample_eval(split, dr.eval_run_seed(1), 3)
+        assert dr.summarize(dr.sample_eval(split, run, 3)).endswith(f" split={split}")
+    # One draw per axis in both splits: the unshifted axes are the same episode.
+    for episode in range(10):
+        a, b = dr.sample_eval("id", run, episode), dr.sample_eval("shift", run, episode)
+        assert a["episode_seed"] == b["episode_seed"]
+        assert a["light_intensity_lux"] != b["light_intensity_lux"]
+        assert a["table_friction"] != b["table_friction"]
+        for ca, cb in zip(a["cubes"], b["cubes"]):
+            for same in ("size_m", "mass_kg", "rgb", "yaw_rad"):
+                assert ca[same] == cb[same], same
+            assert ca["position_xy_m"] != cb["position_xy_m"]
+
+
+def test_harvest_draws_are_unchanged_by_the_eval_splits():
+    """The harvest must not move: these values were read from `sample` before
+    the split code existed. A harvest dict also never grows a `split` key."""
+    r = dr.sample(1, 0, task="push")
+    assert "split" not in r and "split=" not in dr.summarize(r)
+    assert r["episode_seed"] == 1835504127
+    assert math.isclose(r["light_intensity_lux"], 2426.6217819680965, rel_tol=1e-12)
+    assert math.isclose(r["table_friction"], 0.35792202728283096, rel_tol=1e-12)
+    assert np.allclose(r["cubes"][0]["position_xy_m"],
+                       [0.43484475924382815, -0.1438806246988507], rtol=1e-12, atol=0)
+    assert math.isclose(r["cubes"][0]["mass_kg"], 0.06987766423283148, rel_tol=1e-12)
+    sweep = dr.sample(1, 0)
+    assert sweep["cubes"][0] == r["cubes"][0] and "goal" not in sweep
+
+
+def test_shift_split_stays_a_solvable_push():
+    """The shift moves the conditions, not the task: every shifted goal keeps
+    the full push distance inside the reach cap, and the expert's own logic
+    still solves the kinematic toy there."""
+    for index in range(3):
+        for episode in range(40):
+            s = dr.sample_eval("shift", dr.eval_run_seed(index), episode)
+            gx, gy, _ = s["goal"]["position_m"]
+            assert pt.GOAL_DX_M[0] <= s["goal"]["dx_m"] <= pt.GOAL_DX_M[1]
+            assert math.hypot(gx, gy) <= pt.GOAL_MAX_RADIUS_M + 1e-9, s["goal"]
+    # The corners of the placement bands leave the goal sampler its whole range.
+    for x in (dr.SHIFT_RANGES["cube_x_m"][0][0], dr.SHIFT_RANGES["cube_x_m"][-1][1]):
+        for y in (dr.SHIFT_RANGES["cube_y_m"][0][0], dr.SHIFT_RANGES["cube_y_m"][-1][1]):
+            assert math.hypot(x + pt.GOAL_DX_M[1], y) <= pt.GOAL_MAX_RADIUS_M, (x, y)
+    kin = pt.Z1Kinematics()
+    for episode in range(8):
+        s = dr.sample_eval("shift", dr.eval_run_seed(), episode)
+        expert, cube, r, commands, lowest = _toy_push(0, episode, sample=s)
+        dist = np.linalg.norm(cube - np.array(r["goal"]["position_m"][:2]))
+        assert dist <= pt.SUCCESS_TOL_M, (episode, dist)
+        assert expert.hover_err < 2e-3 and expert.phase == "hold", episode
+        assert (commands >= kin.lower - 1e-6).all() and (commands <= kin.upper + 1e-6).all()
+        assert np.abs(np.diff(commands, axis=0)).max() < 0.12, episode
+        assert lowest > -0.005, (episode, lowest)
+
+
 # ------------------------------------------------------------------- z1 import
 def _check_cylinder(link, radius, length, xyz, rpy):
     """The added collision on `link` must be the derived cylinder, not any shape."""
@@ -1104,12 +1327,12 @@ def test_z1_kinematics_match_the_urdf_chain():
 
 
 def _toy_push(seed: int, episode: int, frames: int = 120, slip: float = 0.0,
-              gripper: bool = False):
+              gripper: bool = False, sample: dict | None = None):
     """The expert against a perfectly tracking arm and a quasi-static cube
     (a disk the tool's disk shoves out of its way). `slip` turns that fraction
     of each shove sideways — a yawed cube sliding along its face normal."""
     kin = pt.Z1Kinematics(gripper=gripper)
-    r = dr.sample(seed, episode, task="push")
+    r = dr.sample(seed, episode, task="push") if sample is None else sample
     c0 = r["cubes"][0]
     cube = np.array(c0["position_xy_m"], dtype=float)
     expert = pt.PushExpert(kin, np.zeros(6), cube, c0["size_m"], r["goal"]["position_m"], frames, 30)

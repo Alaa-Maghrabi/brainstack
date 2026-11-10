@@ -11,6 +11,10 @@ on trust.
 Seeding is per-episode and derived from one run seed, so a whole batch is
 reproducible from a single number while no two episodes are alike.
 
+The same module defines the two EVAL splits (`sample_eval`): `id` inside the
+training ranges, `shift` outside them in lighting, friction and cube placement,
+both seeded from a namespace no harvest seed can reach. See "eval splits" below.
+
 **The run seed defaults to OS entropy, not to 0.** It used to default to 0, which
 made every run of the documented command byte-identical — the randomization
 varied across *episodes* and not at all across *runs*, which is not what domain
@@ -45,6 +49,55 @@ CUBE_Y_M = (-0.20, 0.20)
 # along +x from the spawn, capped inside the reach. See `sample(task=...)`.
 TASKS = ("push", "sweep")
 
+# ---------------------------------------------------------------- eval splits
+# `make isaac.eval` scores a policy on two splits. `id` draws every axis from
+# the training ranges above. `shift` draws lighting, friction and cube placement
+# from the bands below, each of which lies OUTSIDE the matching training range
+# (it may touch its bound, never overlap it); size, mass, colour, yaw and the
+# goal offset keep their training ranges, so the shift is in those three axes
+# and nothing else. An axis is a tuple of (low, high) bands, sampled uniformly
+# over their union.
+#
+# The placement bands are the near, lateral corners of the table: closer in x
+# and wider in y than any harvested cube. Farther or wider than this and
+# `push_task.sample_goal` cannot keep both its 0.10 m push and its 0.62 m reach
+# cap, so the split would test an unreachable goal instead of a new placement
+# (`test_shift_split_stays_a_solvable_push` pins that).
+EVAL_SPLITS = ("id", "shift")
+TRAIN_RANGES = {
+    "light_intensity_lux": (LIGHT_INTENSITY_LUX,),
+    "table_friction": (TABLE_FRICTION,),
+    "cube_x_m": (CUBE_X_M,),
+    "cube_y_m": (CUBE_Y_M,),
+}
+SHIFT_RANGES = {
+    "light_intensity_lux": ((150.0, 300.0), (3000.0, 6000.0)),   # dimmer / brighter
+    "table_friction": ((0.10, 0.20), (1.1, 1.5)),                # slicker / grippier
+    "cube_x_m": ((0.20, 0.25),),                                 # nearer the base
+    "cube_y_m": ((-0.30, -0.20), (0.20, 0.30)),                  # wider, both sides
+}
+SPLIT_RANGES = {"id": TRAIN_RANGES, "shift": SHIFT_RANGES}
+
+# Eval seeds live in their own namespace, disjoint from every harvest seed:
+#
+#   harvest run seed      in [0, 2**32)   entropy is `secrets.randbits(32)`, and
+#                                          `resolve_run_seed` refuses an explicit
+#                                          seed at or above EVAL_SEED_BASE
+#   eval run seed         = EVAL_SEED_BASE + index, index in [0, 2**32)
+#   harvest episode seed  in [0, 2**32)   one uint32 word of a SeedSequence
+#   eval episode seed     = EVAL_SEED_BASE + that word  -> [2**32, 2**33)
+#
+# So no eval run seed equals a harvest run seed and no eval episode's generator
+# is seeded with the integer a harvest episode's was — by range, not by luck.
+# (A negative harvest seed cannot exist either: SeedSequence rejects it.)
+EVAL_SEED_ENV = "Z1_EVAL_SEED"
+EVAL_SEED_BASE = 1 << 32
+EVAL_SEED_SPAN = 1 << 32
+# Unlike the harvest, an eval defaults to a FIXED index: two policies are only
+# comparable when they are scored on the same scenes, so the documented command
+# must replay them. Vary `Z1_EVAL_SEED` to draw another set.
+DEFAULT_EVAL_SEED_INDEX = 0
+
 
 def resolve_run_seed(environ: dict | None = None) -> tuple[int, str]:
     """`(seed, source)` for one harvest run.
@@ -60,17 +113,65 @@ def resolve_run_seed(environ: dict | None = None) -> tuple[int, str]:
     raw = (environ.get(SEED_ENV) or "").strip()
     if raw:
         try:
-            return int(raw), "env"
+            seed = int(raw)
         except ValueError as exc:
             # Silently falling back to entropy here would turn a typo into an
             # unreproducible run that still claims to be seeded.
             raise ValueError(f"{SEED_ENV}={raw!r} is not an integer") from exc
+        if seed >= EVAL_SEED_BASE:
+            # What makes "eval scenes were never harvested" a fact about the
+            # code rather than a convention about which numbers people type.
+            raise ValueError(
+                f"{SEED_ENV}={seed} is in the eval seed namespace "
+                f"(>= {EVAL_SEED_BASE}, reserved for `make isaac.eval`); "
+                f"use a harvest seed below {EVAL_SEED_BASE}")
+        return seed, "env"
     return secrets.randbits(32), "entropy"
 
 
 def episode_seed(run_seed: int, episode_index: int) -> int:
     """A distinct, reproducible seed per episode of a run."""
     return int(np.random.SeedSequence([run_seed, episode_index]).generate_state(1)[0])
+
+
+def is_eval_seed(seed: int) -> bool:
+    """True for a run seed in the eval namespace (never a harvest seed)."""
+    return EVAL_SEED_BASE <= int(seed) < EVAL_SEED_BASE + EVAL_SEED_SPAN
+
+
+def eval_run_seed(index: int = DEFAULT_EVAL_SEED_INDEX) -> int:
+    """The eval run seed for a small human-typed `index` (0, 1, 2, ...)."""
+    index = int(index)
+    if not 0 <= index < EVAL_SEED_SPAN:
+        raise ValueError(f"eval seed index {index} is outside [0, {EVAL_SEED_SPAN})")
+    return EVAL_SEED_BASE + index
+
+
+def resolve_eval_seed(environ: dict | None = None) -> tuple[int, str]:
+    """`(run seed, source)` for one eval run; `Z1_EVAL_SEED` is the INDEX.
+
+    The returned seed is always in the eval namespace, whatever was typed —
+    `Z1_EVAL_SEED=1` and `Z1_HARVEST_SEED=1` are different scenes.
+    """
+    environ = os.environ if environ is None else environ
+    raw = (environ.get(EVAL_SEED_ENV) or "").strip()
+    if not raw:
+        return eval_run_seed(), "default"
+    try:
+        index = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{EVAL_SEED_ENV}={raw!r} is not an integer") from exc
+    return eval_run_seed(index), "env"
+
+
+def eval_episode_seed(run_seed: int, episode_index: int) -> int:
+    """Per-episode seed of an eval run: in [2**32, 2**33), where no harvest
+    episode seed (one uint32) can be."""
+    if not is_eval_seed(run_seed):
+        raise ValueError(
+            f"run seed {run_seed} is not an eval seed; build one with "
+            f"eval_run_seed(index) (>= {EVAL_SEED_BASE})")
+    return EVAL_SEED_BASE + episode_seed(run_seed, episode_index)
 
 
 def sample(run_seed: int, episode_index: int, n_cubes: int = 2, task: str = "sweep") -> dict:
@@ -82,19 +183,59 @@ def sample(run_seed: int, episode_index: int, n_cubes: int = 2, task: str = "swe
     — and therefore a sweep harvest — are identical for a given seed whatever
     the task; `task="sweep"` returns exactly the dict it always did.
     """
+    return _draw(episode_seed(run_seed, episode_index), run_seed, episode_index,
+                 n_cubes, task, TRAIN_RANGES)
+
+
+def sample_eval(split: str, run_seed: int, episode_index: int, n_cubes: int = 2,
+                task: str = "push") -> dict:
+    """One EVAL episode's randomization: `sample`'s dict plus `split`.
+
+    `run_seed` must come from `eval_run_seed` / `resolve_eval_seed`; a harvest
+    seed is refused. Both splits consume the generator identically (one draw
+    per axis), so for one `(run_seed, episode_index)` the `id` and `shift`
+    episodes share cube size, mass, colour and yaw — a paired comparison. The
+    goal offset is the same draw scaled into whatever the reach cap leaves at
+    that placement, so it can differ.
+    """
+    if split not in EVAL_SPLITS:
+        raise ValueError(f"unknown split {split!r}; expected one of {EVAL_SPLITS}")
+    out = _draw(eval_episode_seed(run_seed, episode_index), run_seed, episode_index,
+                n_cubes, task, SPLIT_RANGES[split])
+    out["split"] = split
+    return out
+
+
+def _draw(seed: int, run_seed: int, episode_index: int, n_cubes: int, task: str,
+          ranges: dict) -> dict:
+    """The one sampling routine behind `sample` and `sample_eval`. With
+    TRAIN_RANGES it makes exactly the draws the harvest always made."""
     if task not in TASKS:
         raise ValueError(f"unknown task {task!r}; expected one of {TASKS}")
-    seed = episode_seed(run_seed, episode_index)
     rng = np.random.default_rng(seed)
 
     def uniform(bounds):
         return float(rng.uniform(*bounds))
 
+    def banded(axis):
+        # One generator draw whatever the band count: a point on the bands
+        # laid end to end. A single band is plain `rng.uniform(low, high)`.
+        bands = ranges[axis]
+        if len(bands) == 1:
+            return uniform(bands[0])
+        u = float(rng.uniform(0.0, sum(hi - lo for lo, hi in bands)))
+        for lo, hi in bands[:-1]:
+            if u < hi - lo:
+                return lo + u
+            u -= hi - lo
+        lo, hi = bands[-1]
+        return min(lo + u, hi)
+
     cubes = []
     for i in range(n_cubes):
         cubes.append({
             "name": f"cube_{i}",
-            "position_xy_m": [uniform(CUBE_X_M), uniform(CUBE_Y_M)],
+            "position_xy_m": [banded("cube_x_m"), banded("cube_y_m")],
             "yaw_rad": float(rng.uniform(-np.pi, np.pi)),
             "size_m": uniform(CUBE_SIZE_M),
             "mass_kg": uniform(CUBE_MASS_KG),
@@ -105,8 +246,8 @@ def sample(run_seed: int, episode_index: int, n_cubes: int = 2, task: str = "swe
         "episode_index": episode_index,
         "run_seed": int(run_seed),
         "episode_seed": seed,
-        "light_intensity_lux": uniform(LIGHT_INTENSITY_LUX),
-        "table_friction": uniform(TABLE_FRICTION),
+        "light_intensity_lux": banded("light_intensity_lux"),
+        "table_friction": banded("table_friction"),
         "cubes": cubes,
     }
     if task == "push":
@@ -162,4 +303,6 @@ def summarize(dr: dict) -> str:
     if "goal" in dr:
         gx, gy, _ = dr["goal"]["position_m"]
         line += f" goal@({gx:.3f},{gy:.3f})/+{dr['goal']['dx_m'] * 100:.1f}cm"
+    if "split" in dr:
+        line += f" split={dr['split']}"
     return line
