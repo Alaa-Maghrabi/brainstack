@@ -62,7 +62,6 @@ Exit 0 ok · 1 failed · 2 preconditions (missing plans/weights/assets, server n
 from __future__ import annotations
 
 import argparse
-import textwrap
 import hashlib
 import json
 import os
@@ -72,92 +71,32 @@ import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import subgoals as sg  # noqa: E402
+import subgoal_plan as sp  # noqa: E402
+# The switching rule, the plan lookup and the planner are shared with the Isaac
+# loop (isaac/brain_loop.py): they live in subgoal_plan.py, re-exported here.
+from subgoal_plan import (CAPTION_H, DEFAULT_REASONER_MODEL, LANGUAGE_KEY, MODEL_REVISION,  # noqa: E402,F401
+                          Planner, SubgoalSchedule, plan_subgoals, receipt_revision, subgoal_budget)
 
 # groot/ pieces (policy_client, groot_common) live here inside brainstack-groot.
 GROOT_DIR = os.environ.get("BRAINSTACK_GROOT_DIR", "/opt/brainstack")
 
-MODES = ("flat", "subgoal")
+MODES = sp.ARMS
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10", "libero_90")
 # Same per-suite budgets as groot/eval_libero.py (OpenVLA's LIBERO eval numbers).
 DEFAULT_MAX_STEPS = {"libero_spatial": 300, "libero_object": 300, "libero_goal": 300,
                      "libero_10": 520, "libero_90": 400}
-LANGUAGE_KEY = "annotation.human.action.task_description"
-DEFAULT_REASONER_MODEL = os.environ.get("REASONER_MODEL", "/models/cosmos-reason2-2b")
-MODEL_REVISION = "9ce19a195e423419c349abfc86fd07178b230561"  # models/manifest.yaml pin
 EXIT_PRECONDITION = 2
 
 
 # --------------------------------------------------------------------------- #
 # pure logic — unit-tested on the host by reasoner/test_loop_offline.py
 # --------------------------------------------------------------------------- #
-def subgoal_budget(n_subgoals: int, max_steps: int, n_action_steps: int,
-                   steps_per_subgoal: int | None = None) -> int:
-    """Env steps per subgoal: largest multiple of n_action_steps <= max_steps/n, min one chunk."""
-    if n_subgoals < 1:
-        raise ValueError("n_subgoals must be >= 1")
-    if n_action_steps < 1 or max_steps < 1:
-        raise ValueError("n_action_steps and max_steps must be >= 1")
-    if steps_per_subgoal is not None:
-        if steps_per_subgoal < 1:
-            raise ValueError("steps_per_subgoal must be >= 1")
-        return int(steps_per_subgoal)
-    chunks = (max_steps // n_subgoals) // n_action_steps
-    return max(1, chunks) * n_action_steps
-
-
-class SubgoalSchedule:
-    """Which subgoal is the instruction at env step `step` (fixed budget, last one open-ended)."""
-
-    def __init__(self, subgoals: list[str], max_steps: int, n_action_steps: int,
-                 steps_per_subgoal: int | None = None) -> None:
-        if not subgoals:
-            raise ValueError("a schedule needs at least one subgoal")
-        self.subgoals = list(subgoals)
-        self.max_steps = int(max_steps)
-        self.n_action_steps = int(n_action_steps)
-        self.budget = subgoal_budget(len(subgoals), max_steps, n_action_steps, steps_per_subgoal)
-        self.switch_steps = [i * self.budget for i in range(len(subgoals))]
-
-    def index_at(self, step: int) -> int:
-        if step < 0:
-            raise ValueError("step must be >= 0")
-        return min(step // self.budget, len(self.subgoals) - 1)
-
-    def instruction_at(self, step: int) -> str:
-        return self.subgoals[self.index_at(step)]
-
-    def reachable(self) -> int:
-        """How many subgoals an episode that runs to max_steps actually gets to."""
-        return self.index_at(self.max_steps - 1) + 1
-
-    def describe(self) -> dict:
-        return {"rule": "fixed step budget per subgoal; last subgoal keeps the remainder",
-                "budget_steps": self.budget, "n_subgoals": len(self.subgoals),
-                "switch_steps": self.switch_steps, "reachable_subgoals": self.reachable(),
-                "max_steps": self.max_steps, "n_action_steps": self.n_action_steps}
-
-
 def episode_seed(base_seed: int, task_id: int, episode: int) -> int:
     return int(base_seed) + 1000 * int(task_id) + int(episode)
 
 
 def plan_key(task_id: int, seed: int) -> str:
     return f"task{int(task_id):02d}_seed{int(seed)}"
-
-
-def plan_subgoals(plan: dict | None) -> list[str] | None:
-    """The subgoals to issue for a plan, or None when the reasoner's reply failed a check.
-
-    A failed plan (not JSON, wrong count, blank entry, echoed instruction) is not
-    rescued: the subgoal-mode episode falls back to the flat instruction and is
-    flagged `fallback_flat`, so the rate still counts it and the summary reports
-    `plan_failures`.
-    """
-    if not plan or not plan.get("valid"):
-        return None
-    subs = plan.get("subgoals") or []
-    return list(subs) if len(subs) >= 1 else None
 
 
 def frame_sha256(frame) -> str:
@@ -273,24 +212,11 @@ def build_observation(flat_obs: dict, instruction: str, *, video_keys: list[str]
                       language_key: str = LANGUAGE_KEY) -> dict:
     """LiberoEnv's flat obs ('video.image', 'state.x', ...) -> the server's batched (B=1, T=1) observation.
 
-    Same shapes groot/policy_client.make_observation produces — uint8 (1,1,H,W,3),
-    float32 (1,1,D), [[instruction]] — built here without that module so the
-    switching logic is testable on a host without msgpack.
+    Shapes and checks are subgoal_plan.batched_observation's (shared with the Isaac loop).
     """
-    import numpy as np
-
-    if not isinstance(instruction, str) or not instruction.strip():
-        raise ValueError("instruction must be a non-empty string")
-    video, state = {}, {}
-    for k in video_keys:
-        a = np.asarray(flat_obs[f"video.{k}"])
-        if a.dtype != np.uint8 or a.ndim != 3 or a.shape[-1] != 3:
-            raise ValueError(f"video.{k}: expected uint8 (H, W, 3), got {a.dtype} {a.shape}")
-        video[k] = np.ascontiguousarray(a[None, None])
-    for k in state_keys:
-        v = np.asarray(flat_obs[f"state.{k}"], dtype=np.float32).reshape(-1)
-        state[k] = np.ascontiguousarray(v[None, None])
-    return {"video": video, "state": state, "language": {language_key: [[instruction]]}}
+    return sp.batched_observation({k: flat_obs[f"video.{k}"] for k in video_keys},
+                                  {k: flat_obs[f"state.{k}"] for k in state_keys},
+                                  instruction, language_key=language_key)
 
 
 def env_action(action: dict, step_in_chunk: int, action_keys: list[str]) -> dict:
@@ -313,7 +239,6 @@ def env_action(action: dict, step_in_chunk: int, action_keys: list[str]) -> dict
 # wrapper uses it too), caption = PIL (already used by the plan phase). No new
 # dependency. One frame per env step: the observation the policy acted on.
 VIDEO_FPS = 20
-CAPTION_H = 48  # px strip under the camera view; even, so yuv420p is fine
 
 
 def video_name(task_id: int, seed: int, mode: str) -> str:
@@ -327,26 +252,13 @@ def video_path(video_dir: str, task_id: int, seed: int, mode: str) -> str:
 def compose_frame(obs: dict, caption: list[str]):
     """agentview | wrist (when the obs has it) over a caption strip -> (H, W, 3) uint8, even sides."""
     import numpy as np
-    from PIL import Image, ImageDraw
 
     views = [np.asarray(obs["video.image"], dtype=np.uint8)]
     if "video.wrist_image" in obs:
         views.append(np.asarray(obs["video.wrist_image"], dtype=np.uint8))
     h = views[0].shape[0]
     views = [v for v in views if v.shape[0] == h]
-    img = np.concatenate(views, axis=1)
-    w = img.shape[1]
-    strip = Image.new("RGB", (w, CAPTION_H), (16, 16, 16))
-    draw = ImageDraw.Draw(strip)
-    chars = max(8, w // 6)  # PIL's default bitmap font is ~6 px wide
-    lines: list[str] = []
-    for text in caption:
-        lines += textwrap.wrap(text, chars) or [""]
-    for i, line in enumerate(lines[:3]):
-        draw.text((3, 2 + 15 * i), line, fill=(255, 255, 255))
-    out = np.concatenate([img, np.asarray(strip)], axis=0)
-    ph, pw = out.shape[0] % 2, out.shape[1] % 2
-    return np.pad(out, ((0, ph), (0, pw), (0, 0)), mode="edge") if (ph or pw) else out
+    return sp.with_caption(np.concatenate(views, axis=1), caption)
 
 
 class EpisodeVideo:
@@ -383,10 +295,7 @@ class EpisodeVideo:
             self._container = None
 
 
-def _caption(mode: str, schedule, idx: int, text: str, step: int, max_steps: int) -> list[str]:
-    if schedule is not None:
-        return [f"subgoal {idx + 1}/{len(schedule.subgoals)}  step {step}/{max_steps}", text]
-    return [f"{mode}  step {step}/{max_steps}", text]
+_caption = sp.caption_lines
 
 
 def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str] | None, seed: int,
@@ -408,17 +317,7 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
     step, taken just before the step — so its frame count equals `steps`. In the
     subgoal arm the caption carries the active subgoal and the step counter.
     """
-    if mode not in MODES:
-        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    if n_action_steps < 1:
-        raise ValueError("n_action_steps must be >= 1")
-    schedule = None
-    fallback_flat = False
-    if mode == "subgoal":
-        if subgoals:
-            schedule = SubgoalSchedule(subgoals, max_steps, n_action_steps, steps_per_subgoal)
-        else:
-            fallback_flat = True  # no valid plan: the control instruction, flagged
+    feed = sp.InstructionFeed(mode, instruction, subgoals, max_steps, n_action_steps, steps_per_subgoal)
 
     t_start = time.perf_counter()
     obs, info = env.reset(seed=seed)
@@ -431,19 +330,11 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
     start_sha = frame_sha256(obs["video.image"])
     success = bool(info.get("success", False)) if isinstance(info, dict) else False
     success_step = 0 if success else None
-    step, current = 0, -1
-    switches: list[dict] = []
+    step = 0
     latencies: list[float] = []
     terminated_early = False
     while step < max_steps and not success:
-        if schedule is not None:
-            idx = schedule.index_at(step)
-            text = schedule.subgoals[idx]
-        else:
-            idx, text = 0, instruction
-        if idx != current:
-            switches.append({"step": step, "index": idx, "instruction": text})
-            current = idx
+        idx, text = feed.at(step)
         observation = build_observation(obs, text, video_keys=video_keys, state_keys=state_keys,
                                         language_key=language_key)
         t0 = time.perf_counter()
@@ -459,7 +350,7 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
             if step >= max_steps:
                 break
             if recorder is not None:
-                recorder.add(obs, _caption(mode, schedule, idx, text, step + 1, max_steps))
+                recorder.add(obs, feed.caption(idx, text, step + 1))
             obs, _reward, done, truncated, info = env.step(env_action(action, t, action_keys))
             step += 1
             if info.get("success", False):
@@ -471,15 +362,8 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
         if terminated_early:
             break
     return {
-        "mode": mode,
+        **feed.record(),
         "seed": int(seed),
-        "instruction": instruction,
-        "subgoals": list(subgoals) if (mode == "subgoal" and subgoals) else [],
-        "n_subgoals": len(subgoals) if (mode == "subgoal" and subgoals) else 0,
-        "fallback_flat": fallback_flat,
-        "schedule": schedule.describe() if schedule is not None else None,
-        "switches": switches,
-        "subgoals_issued": len(switches) if schedule is not None else 0,
         "success": bool(success),
         "success_step": success_step,
         "steps": int(step),
@@ -588,109 +472,10 @@ def make_env(task):
     return gym.make(f"libero_sim/{task.name}")
 
 
-def receipt_revision(model_dir: str) -> str | None:
-    try:
-        with open(os.path.join(model_dir, ".brainstack-receipt.json")) as fh:
-            return json.load(fh).get("revision")
-    except (OSError, ValueError):
-        return None
-
-
-class Planner:
-    """Cosmos-Reason2-2B through plain transformers, the reasoner smoke's recipe (bf16, sdpa, greedy)."""
-
-    def __init__(self, model_dir: str, device: str, max_new_tokens: int) -> None:
-        import torch
-        import transformers
-        from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
-
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        os.environ["TRANSFORMERS_OFFLINE"] = "1"
-        self.torch = torch
-        self.device = device
-        self.max_new_tokens = int(max_new_tokens)
-        self.model_dir = model_dir
-        self.revision = receipt_revision(model_dir)
-        if self.device == "cuda":
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-        t0 = time.perf_counter()
-        self.processor = AutoProcessor.from_pretrained(model_dir)
-        dtype = torch.bfloat16 if device == "cuda" else torch.float32
-        self.model = Qwen3VLForConditionalGeneration.from_pretrained(
-            model_dir, dtype=dtype, attn_implementation="sdpa").to(device).eval()
-        if self.device == "cuda":
-            torch.cuda.synchronize()
-        self.load_seconds = round(time.perf_counter() - t0, 1)
-        self.parameters_b = round(sum(p.numel() for p in self.model.parameters()) / 1e9, 3)
-        self.transformers = transformers.__version__
-        self.torch_version = torch.__version__
-
-    def plan(self, image, instruction: str) -> dict:
-        torch = self.torch
-        messages = sg.build_messages(instruction)
-        text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        inputs = self.processor(text=[text], images=[image], return_tensors="pt").to(self.device)
-        n_prompt = int(inputs["input_ids"].shape[-1])
-        t0 = time.perf_counter()
-        with torch.inference_mode():
-            out = self.model.generate(**inputs, max_new_tokens=self.max_new_tokens, do_sample=False,
-                                      temperature=None, top_p=None, top_k=None)
-        if self.device == "cuda":
-            torch.cuda.synchronize()
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        new = out[:, n_prompt:]
-        reply = self.processor.batch_decode(new, skip_special_tokens=True)[0]
-        subs, checks = sg.evaluate(reply, instruction)
-        return {
-            "instruction": instruction,
-            "raw_reply": reply,
-            "subgoals": subs,
-            "n_subgoals": len(subs),
-            "checks": [{"name": c.name, "ok": c.ok, "detail": c.detail} for c in checks],
-            "valid": all(c.ok for c in checks),
-            "latency_ms": round(latency_ms, 1),
-            "new_tokens": int(new.shape[-1]),
-            "prompt_tokens": n_prompt,
-            "truncated": int(new.shape[-1]) >= self.max_new_tokens,
-        }
-
-    def vram(self) -> dict:
-        torch = self.torch
-        if self.device != "cuda":
-            return {"measured": False, "device": "cpu"}
-        torch.cuda.synchronize()
-        free, total = torch.cuda.mem_get_info()
-        return {"measured": True, "device": torch.cuda.get_device_name(0),
-                "peak_allocated_gib": round(torch.cuda.max_memory_allocated() / 2**30, 3),
-                "peak_reserved_gib": round(torch.cuda.max_memory_reserved() / 2**30, 3),
-                "device_used_gib": round((total - free) / 2**30, 3)}
-
-    def close(self) -> dict:
-        """Free the reasoner before the policy is driven; returns the peak VRAM it used."""
-        import gc
-
-        vram = self.vram()
-        del self.model, self.processor
-        gc.collect()
-        if self.device == "cuda":
-            self.torch.cuda.empty_cache()
-        return vram
-
-
 def plan_phase(args, suite, task_ids: list[int], out_dir: str) -> dict:
     import numpy as np
-    import torch
     from PIL import Image
 
-    device = "cpu" if args.device == "cpu" else ("cuda" if torch.cuda.is_available() else "cpu")
-    if args.require_device == "cuda" and device != "cuda":
-        print("FAIL: --require-device cuda but no CUDA device is visible", file=sys.stderr)
-        raise SystemExit(1)
-    if not os.path.isfile(os.path.join(args.reasoner_model, "config.json")):
-        print(f"BLOCKED: reasoner weights missing at {args.reasoner_model} (manifest entry cosmos-reason2-2b, "
-              "GATED) — `HF_HUB_DISABLE_XET=1 make models.pull NAME=cosmos-reason2-2b`", file=sys.stderr)
-        raise SystemExit(EXIT_PRECONDITION)
     frames_dir = os.path.join(out_dir, "frames")
     os.makedirs(frames_dir, exist_ok=True)
 
@@ -724,51 +509,20 @@ def plan_phase(args, suite, task_ids: list[int], out_dir: str) -> dict:
         print(f"  frames: task {task_id:2d} x{args.episodes}  {task.language}", flush=True)
     frames_s = round(time.perf_counter() - t0, 1)
 
-    # 2. the reasoner, loaded once, then freed
-    print(f"reasoner: loading {args.reasoner_model} on {device} ...", flush=True)
-    planner = Planner(args.reasoner_model, device, args.max_new_tokens)
-    if planner.revision and planner.revision != MODEL_REVISION:
-        print(f"FAIL: receipt says revision {planner.revision[:12]}, manifest pins {MODEL_REVISION[:12]}",
-              file=sys.stderr)
-        raise SystemExit(1)
-    print(f"reasoner: {planner.parameters_b}B params in {planner.load_seconds}s, transformers {planner.transformers}",
-          flush=True)
-    plans = {}
-    n_valid = 0
-    for e in entries:
-        image = Image.open(e["start_frame"]).convert("RGB")
-        p = planner.plan(image, e["instruction"])
-        n_valid += int(p["valid"])
-        plans[e["key"]] = {**e, **p}
-        failed = [c["name"] for c in p["checks"] if not c["ok"]]
-        print(f"  plan {e['key']}: {p['n_subgoals']} subgoals, {p['latency_ms']:.0f} ms"
-              + (f"  FAILED {failed}" if failed else ""), flush=True)
-        for i, s in enumerate(p["subgoals"], 1):
-            print(f"        {i}. {s}")
-    vram = planner.close()
-    doc = {
-        "task_suite": args.task_suite, "task_ids": task_ids, "episodes_per_task": args.episodes, "seed": args.seed,
-        "seed_rule": "seed + 1000*task_id + episode",
-        "start_state_rule": "frames/<key>.state.npz = MuJoCo sim state + model body_pos/body_quat after the seeded "
-                            "reset; the run phase restores it for both modes and checks the frame sha256",
-        "reasoner": {"model": "Cosmos-Reason2-2B", "model_dir": args.reasoner_model, "revision": planner.revision,
-                     "device": device, "dtype": "bfloat16" if device == "cuda" else "float32", "attn": "sdpa",
-                     "max_new_tokens": args.max_new_tokens, "parameters_b": planner.parameters_b,
-                     "load_seconds": planner.load_seconds, "transformers": planner.transformers,
-                     "torch": planner.torch_version, "vram": vram, "image": "brainstack-groot (see README)"},
-        "plans": plans,
-        "n_plans": len(plans),
-        "n_valid": n_valid,
-        "reasoner_latency_ms": round(statistics.median([p["latency_ms"] for p in plans.values()]), 1) if plans else None,
-        "frames_seconds": frames_s,
-        "written_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-    }
-    path = os.path.join(out_dir, "plans.json")
-    with open(path, "w") as fh:
-        json.dump(doc, fh, indent=2)
-        fh.write("\n")
-    print(f"\nplans: {n_valid}/{len(plans)} valid, median reasoner latency {doc['reasoner_latency_ms']} ms, "
-          f"reasoner peak VRAM {vram.get('peak_allocated_gib')} GiB -> {path}")
+    # 2. the reasoner, loaded once, then freed (subgoal_plan: the Isaac loop plans the same way)
+    planner = sp.load_planner(args.reasoner_model, args.device, args.max_new_tokens, args.require_device,
+                              EXIT_PRECONDITION)
+    plans = sp.plan_entries(planner, entries, log=lambda line: print(line, flush=True))
+    reasoner = planner.describe()
+    reasoner.update({"vram": planner.close(), "image": "brainstack-groot (see README)"})
+    doc = sp.plans_document(
+        plans, reasoner,
+        task_suite=args.task_suite, task_ids=task_ids, episodes_per_task=args.episodes, seed=args.seed,
+        seed_rule="seed + 1000*task_id + episode",
+        start_state_rule="frames/<key>.state.npz = MuJoCo sim state + model body_pos/body_quat after the seeded "
+                         "reset; the run phase restores it for both modes and checks the frame sha256",
+        frames_seconds=frames_s)
+    sp.write_plans(os.path.join(out_dir, "plans.json"), doc)
     print("PLAN_OK")
     return doc
 

@@ -46,7 +46,8 @@ assert transformers.__version__ == "4.57.3", transformers.__version__
 print("ok: Qwen3-VL classes import")
 PY
 
-COPY subgoals.py smoke_reasoner.py test_subgoals_offline.py loop_libero.py test_loop_offline.py /opt/brainstack/
+COPY subgoals.py smoke_reasoner.py test_subgoals_offline.py loop_libero.py test_loop_offline.py \
+     subgoal_plan.py plan_frames.py /opt/brainstack/
 
 # The parser the smoke judges the model by is unit-tested at build time; a
 # broken parser would otherwise only surface as a failed GPU run. The M5 loop's

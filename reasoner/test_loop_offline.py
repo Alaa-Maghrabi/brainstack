@@ -136,6 +136,100 @@ class PlanHelpersTest(unittest.TestCase):
         self.assertEqual(ll.DEFAULT_MAX_STEPS["libero_10"], 520)
 
 
+class SharedPlanModuleTest(unittest.TestCase):
+    """The switching rule and the planner live in subgoal_plan.py, which the Isaac
+    loop (isaac/brain_loop.py) imports too: loop_libero only re-exports them."""
+
+    def test_loop_libero_re_exports_the_shared_objects(self):
+        import subgoal_plan as sp
+
+        self.assertIs(ll.sp, sp)
+        for name in ("SubgoalSchedule", "subgoal_budget", "plan_subgoals", "Planner", "receipt_revision"):
+            self.assertIs(getattr(ll, name), getattr(sp, name), name)
+        self.assertIs(ll._caption, sp.caption_lines)
+        self.assertEqual((ll.MODES, ll.LANGUAGE_KEY, ll.MODEL_REVISION, ll.CAPTION_H),
+                         (sp.ARMS, sp.LANGUAGE_KEY, sp.MODEL_REVISION, sp.CAPTION_H))
+        source = (HERE / "loop_libero.py").read_text()
+        for gone in ("class SubgoalSchedule", "def subgoal_budget", "def plan_subgoals", "class Planner"):
+            self.assertNotIn(gone, source)
+
+    def test_instruction_feed_is_the_flat_arm(self):
+        import subgoal_plan as sp
+
+        feed = sp.InstructionFeed("flat", INSTRUCTION, SUBGOALS, 48, 8)   # subgoals ignored in the flat arm
+        self.assertEqual([feed.at(s) for s in (0, 8, 40)], [(0, INSTRUCTION)] * 3)
+        rec = feed.record()
+        self.assertEqual(rec["switches"], [{"step": 0, "index": 0, "instruction": INSTRUCTION}])
+        self.assertEqual((rec["mode"], rec["subgoals"], rec["n_subgoals"], rec["subgoals_issued"]), ("flat", [], 0, 0))
+        self.assertIsNone(rec["schedule"])
+        self.assertFalse(rec["fallback_flat"])
+        self.assertEqual(feed.caption(0, INSTRUCTION, 5), ["flat  step 5/48", INSTRUCTION])
+
+    def test_instruction_feed_is_the_subgoal_arm_and_its_fallback(self):
+        import subgoal_plan as sp
+
+        feed = sp.InstructionFeed("subgoal", INSTRUCTION, SUBGOALS, 48, 8)
+        seen = [feed.at(s) for s in range(0, 48, 8)]
+        self.assertEqual([i for i, _ in seen], [0, 1, 2, 3, 4, 5])
+        self.assertEqual([t for _, t in seen], SUBGOALS)
+        rec = feed.record()
+        self.assertEqual([s["step"] for s in rec["switches"]], [0, 8, 16, 24, 32, 40])
+        self.assertEqual((rec["subgoals_issued"], rec["n_subgoals"], rec["fallback_flat"]), (6, 6, False))
+        self.assertEqual(rec["schedule"]["rule"], sp.SWITCH_RULE)
+        self.assertEqual(feed.caption(2, SUBGOALS[2], 17), ["subgoal 3/6  step 17/48", SUBGOALS[2]])
+        # reading the same step twice records one switch
+        again = sp.InstructionFeed("subgoal", INSTRUCTION, SUBGOALS, 48, 8)
+        again.at(0), again.at(0), again.at(7)
+        self.assertEqual(len(again.switches), 1)
+        for none in (None, []):
+            fb = sp.InstructionFeed("subgoal", INSTRUCTION, none, 48, 8)
+            self.assertTrue(fb.fallback_flat)
+            self.assertEqual(fb.at(30), (0, INSTRUCTION))
+            self.assertEqual(fb.record()["subgoals_issued"], 0)
+        with self.assertRaises(ValueError):
+            sp.InstructionFeed("both", INSTRUCTION, SUBGOALS, 48, 8)
+        with self.assertRaises(ValueError):
+            sp.InstructionFeed("flat", INSTRUCTION, None, 48, 0)
+
+    def test_plan_entries_judges_replies_and_skips_blank_frames(self):
+        import subgoal_plan as sp
+
+        if np is None:
+            self.skipTest("numpy not available")
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("PIL not available")
+        tmp = Path(tempfile.mkdtemp(prefix="plan_entries_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        Image.fromarray(np.zeros((8, 8, 3), dtype=np.uint8)).save(tmp / "a.png")
+
+        class Canned:
+            def __init__(self):
+                self.seen = []
+
+            def plan(self, image, instruction):
+                self.seen.append((image.size, instruction))
+                reply = json.dumps(SUBGOALS) if "bowl" in instruction else "no json here"
+                return {**sp.judge_reply(reply, instruction), "latency_ms": 12.0}
+
+        planner = Canned()
+        entries = [{"key": "a", "instruction": INSTRUCTION, "start_frame": str(tmp / "a.png")},
+                   {"key": "b", "instruction": "open the drawer", "start_frame": str(tmp / "a.png")},
+                   {"key": "c", "instruction": INSTRUCTION, "start_frame": None, "blank": True}]
+        plans = sp.plan_entries(planner, entries, log=lambda *_: None)
+        self.assertEqual(planner.seen, [((8, 8), INSTRUCTION), ((8, 8), "open the drawer")])
+        self.assertTrue(plans["a"]["valid"])
+        self.assertEqual(ll.plan_subgoals(plans["a"]), SUBGOALS)
+        self.assertFalse(plans["b"]["valid"])
+        self.assertIsNone(ll.plan_subgoals(plans["b"]))
+        self.assertFalse(plans["c"]["valid"])
+        self.assertEqual(plans["c"]["checks"][0]["name"], "start_frame")
+        doc = sp.plans_document(plans, {"model": "canned"}, task_suite="x")
+        self.assertEqual((doc["n_plans"], doc["n_valid"], doc["reasoner_latency_ms"], doc["task_suite"]),
+                         (3, 1, 12.0, "x"))
+
+
 # --------------------------------------------------------------------------- #
 class _Model:
     def __init__(self):
@@ -783,7 +877,7 @@ class WrapperTest(unittest.TestCase):
         (self.tmp / "models").mkdir()
         (self.tmp / "models" / "manifest.yaml").write_text(FAKE_MANIFEST)
         (self.tmp / "reasoner").mkdir()
-        for f in ("loop_libero.py", "subgoals.py"):
+        for f in ("loop_libero.py", "subgoal_plan.py", "subgoals.py"):
             (self.tmp / "reasoner" / f).write_text("# copy\n")
         shim = self.tmp / "shim"
         shim.mkdir()

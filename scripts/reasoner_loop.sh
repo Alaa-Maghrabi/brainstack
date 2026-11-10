@@ -134,7 +134,8 @@ docker image inspect "$IMAGE" >/dev/null 2>&1; check $? "image $IMAGE" "make gro
     "accept $request_url, HF_TOKEN in .env, HF_HUB_DISABLE_XET=1 make models.pull NAME=cosmos-reason2-2b"
 [[ -d "$NAS_CHECKPOINTS/models/libero-assets" ]]; check $? "LIBERO assets /models/libero-assets" "make models.pull NAME=libero-assets"
 [[ -f "$host_policy/config.json" ]]; check $? "policy $POLICY (config.json)" "a checkpoint-N dir written by make groot.train"
-[[ -f "$repo_root/reasoner/loop_libero.py" && -f "$repo_root/reasoner/subgoals.py" ]]; check $? "reasoner/loop_libero.py + subgoals.py" "git checkout"
+[[ -f "$repo_root/reasoner/loop_libero.py" && -f "$repo_root/reasoner/subgoal_plan.py" && -f "$repo_root/reasoner/subgoals.py" ]]
+check $? "reasoner/loop_libero.py + subgoal_plan.py + subgoals.py" "git checkout"
 if [[ "$OVERWRITE" -eq 0 && -f "$host_output/summary.json" ]]; then
     check 1 "output $OUTPUT has no summary.json yet" "pass --overwrite or --output <dir>"
 else
