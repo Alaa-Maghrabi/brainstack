@@ -241,7 +241,7 @@ isaac.build: ## Build brainstack's OWN Isaac Sim 6.0.1 image (python 3.12, isola
 isaac.check.own: ## Boot the headless scene INSIDE brainstack's own Isaac container (GPU)
 	@ISAAC_IMAGE=$(ISAAC_IMAGE) bash scripts/isaac_scene.sh $(ARGS)
 
-isaac.harvest: ## Harvest randomized Z1 sim episodes to NFS in LeRobot v3.0 (GPU)
+isaac.harvest: ## Harvest randomized Z1 sim episodes to NFS in LeRobot v3.0 (GPU); ARGS="--gripper" = 7-joint arm
 	@ISAAC_IMAGE=$(ISAAC_IMAGE) bash scripts/isaac_harvest.sh $(ARGS)
 
 isaac.test: ## Offline harvest checks (LeRobot schema + randomization) — no GPU

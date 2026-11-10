@@ -7,7 +7,7 @@
 #                            [--fps N] [--seed N] [--root PATH] [--timeout SEC] [--attempts N]
 #                            [--no-camera] [--camera-res WxH] [--mesh-root DIR]
 #                            [--physics-device cuda:0|cpu] [--image-res WxH]
-#                            [--probe-budget N]
+#                            [--probe-budget N] [--gripper]
 #
 #   --task push|sweep push (default): scripted push-to-goal expert with
 #                     next.reward/next.success/next.done; sweep: the old
@@ -24,6 +24,9 @@
 #                     (Z1_MESH_ROOT); unset -> primitive visuals
 #   --physics-device  PhysX device, default cuda:0 = GPU dynamics; cpu = old path
 #                     (Z1_HARVEST_PHYSICS_DEVICE)
+#   --gripper         build the arm WITH Unitree's gripper (Z1_GRIPPER=1; default
+#                     off = the 6-DoF arm, schema unchanged): 7 joints, action and
+#                     observation.state (7,), default --root .../z1_sim_<task>_gripper_v0
 #
 # Episodes land on NFS in LeRobot v3.0 format (see isaac/README.md).
 # Exit codes: 0 harvested · 1 the harvest failed · 2 preconditions.
@@ -61,6 +64,8 @@ MESH_ROOT="${Z1_MESH_ROOT:-}"
 PHYSICS_DEVICE="${Z1_HARVEST_PHYSICS_DEVICE:-}"
 IMAGE_RES="${Z1_HARVEST_IMAGE_RES:-}"
 PROBE_BUDGET="${Z1_HARVEST_PROBE_BUDGET:-}"
+# Off unless asked for: without it the harvest is the 6-DoF arm it always was.
+GRIPPER="${Z1_GRIPPER:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -78,10 +83,14 @@ while [[ $# -gt 0 ]]; do
         --physics-device) PHYSICS_DEVICE="${2:-}"; shift 2 ;;
         --image-res)  IMAGE_RES="${2:-}"; shift 2 ;;
         --probe-budget) PROBE_BUDGET="${2:-}"; shift 2 ;;
-        -h|--help)  sed -n '2,29p' "$0"; exit 0 ;;
+        --gripper)    GRIPPER=1; shift ;;
+        -h|--help)  sed -n '2,32p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+# Same reading as push_task.resolve_gripper: anything but these is "on".
+case "${GRIPPER,,}" in ""|0|false|no|off) GRIPPER="" ;; *) GRIPPER=1 ;; esac
 
 case "${TASK:-push}" in
     push|sweep) ;;
@@ -133,6 +142,7 @@ args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g --name "$name"
 [[ -n "$PHYSICS_DEVICE" ]] && args+=(-e "Z1_HARVEST_PHYSICS_DEVICE=$PHYSICS_DEVICE")
 [[ -n "$IMAGE_RES" ]] && args+=(-e "Z1_HARVEST_IMAGE_RES=$IMAGE_RES")
 [[ -n "$PROBE_BUDGET" ]] && args+=(-e "Z1_HARVEST_PROBE_BUDGET=$PROBE_BUDGET")
+[[ -n "$GRIPPER" ]] && args+=(-e "Z1_GRIPPER=$GRIPPER")
 # The host dir is bound read-only at a fixed path; the container only sees /meshes.
 if [[ -n "$MESH_ROOT" ]]; then
     [[ -d "$MESH_ROOT" ]] || { echo "--mesh-root $MESH_ROOT is not a directory." >&2; exit 2; }
@@ -145,17 +155,20 @@ mkdir -p logs
 # overwrite each other's evidence.
 # An explicit --task is in the name, so a push and a sweep run with the same seed
 # keep separate evidence.
-tag="${TASK:+${TASK}_}"
+# So is --gripper: its dataset has a different schema.
+tag="${TASK:+${TASK}_}${GRIPPER:+gripper_}"
 if [[ -n "$SEED" ]]; then
     log="logs/isaac_harvest_${tag}seed${SEED}.log"
 else
     log="logs/isaac_harvest_${tag}$(date +%Y%m%dT%H%M%S).log"
 fi
-root_txt="${ROOT:-<task default: /data/lerobot/brainstack/z1_sim_${TASK:-push}_v0>}"
+root_txt="${ROOT:-<task default: /data/lerobot/brainstack/z1_sim_${TASK:-push}${GRIPPER:+_gripper}_v0>}"
 echo "harvest: task=${TASK:-push} episodes=$EPISODES frames=${FRAMES:-<task default>} fps=$FPS root=$root_txt"
 case "$CAMERA" in 0|false|no) cam_txt=off ;; *) cam_txt="on ${CAMERA_RES:-512x512}, dataset images ${IMAGE_RES:-256x256}" ;; esac
 echo "camera:  $cam_txt   meshes: ${MESH_ROOT:-<none - primitive visuals>}"
 echo "physics: ${PHYSICS_DEVICE:-cuda:0 (default, GPU dynamics)}"
+if [[ -n "$GRIPPER" ]]; then gripper_txt="on - 7 joints, action/state (7,)"; else gripper_txt="off (6-DoF arm)"; fi
+echo "gripper: $gripper_txt"
 echo "seed:    ${SEED:-<unset — drawn from OS entropy, printed by the run below>}"
 echo "log:     $log"
 echo "attempts: up to $ATTEMPTS (Kit segfaults in the RTX stack on some runs — see below)"

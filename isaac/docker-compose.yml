@@ -108,6 +108,9 @@ services:
       # Container-side path; bind the host dir at /meshes yourself (the make
       # wrapper's --mesh-root does). Empty = primitive visuals.
       Z1_MESH_ROOT: ${Z1_MESH_ROOT:-}
+      # 1 = the arm WITH Unitree's gripper: 7 joints, action/observation.state (7,),
+      # default root .../z1_sim_<task>_gripper_v0. 0 = the 6-DoF arm, schema unchanged.
+      Z1_GRIPPER: ${Z1_GRIPPER:-0}
     restart: "no"
 
   # Long-lived, for phase-3 scene work. Started on demand:
