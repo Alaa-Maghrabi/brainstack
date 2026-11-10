@@ -60,12 +60,18 @@ def joint_names(gripper: bool = False) -> list[str]:
     return JOINT_NAMES + [GRIPPER_JOINT_NAME] if gripper else list(JOINT_NAMES)
 
 
-def joint_limits(urdf_path: str | Path = VENDORED_URDF) -> dict[str, tuple[float, float]]:
+def joint_limits(urdf_path: str | Path = VENDORED_URDF,
+                 gripper: bool = False) -> dict[str, tuple[float, float]]:
     """`{joint: (lower, upper)}` read from the URDF — never hardcoded here, so a
-    different Z1 revision cannot silently disagree with the harvest's policy."""
+    different Z1 revision cannot silently disagree with the harvest's policy.
+    `gripper=True` adds the gripper joint's limits, read from the fragment."""
     root = ET.parse(urdf_path).getroot()
+    joints = root.findall("joint")
+    if gripper:
+        joints += ET.fromstring(
+            f"<fragment>{GRIPPER_FRAGMENT.read_text()}</fragment>").findall("joint")
     limits = {}
-    for joint in root.findall("joint"):
+    for joint in joints:
         if joint.get("type") != "revolute":
             continue
         limit = joint.find("limit")

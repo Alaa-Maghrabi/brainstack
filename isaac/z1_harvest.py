@@ -55,6 +55,15 @@ Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
                              0 forces the state-only path, for testing it)
     Z1_HARVEST_PHYSICS_DEVICE  PhysX device: cuda:0 (GPU dynamics + GPU
                                broadphase, default) or cpu (the old path)
+    Z1_GRIPPER           1 = build the arm WITH Unitree's gripper (default 0:
+                         the bare 6-DoF arm, schema unchanged). Then the
+                         articulation has 7 joints (`jointGripper` = index 6,
+                         with its own position drive), `action` and
+                         `observation.state` are (7,) (state = measured
+                         positions; velocities move to `observation.velocity`),
+                         the expert opens and re-closes the jaws during the
+                         approach, and the default root is
+                         .../z1_sim_<task>_gripper_v0
 """
 
 from __future__ import annotations
@@ -83,6 +92,10 @@ from lerobot_writer import LeRobotV3Writer, image_feature  # noqa: E402
 
 # Z1_HARVEST_TASK picks the expert; the default root follows it (Z1_HARVEST_ROOT wins).
 TASK_KIND, ROOT = pt.resolve_task(os.environ)
+# Off by default: the 6-DoF schema stays what every earlier harvest wrote.
+GRIPPER = pt.resolve_gripper(os.environ)
+# The actuated joints, in the order `action` and `observation.state` record them.
+JOINTS = z1_urdf.joint_names(GRIPPER)
 EPISODES = int(os.environ.get("Z1_HARVEST_EPISODES", "5"))
 # Default follows the task: 180 for push (room for a re-approach), 120 for sweep.
 FRAMES = int(os.environ.get("Z1_HARVEST_FRAMES") or pt.DEFAULT_FRAMES[TASK_KIND])
@@ -108,7 +121,8 @@ GOAL_MARKER_M = (2 * pt.SUCCESS_TOL_M, 2 * pt.SUCCESS_TOL_M, 0.002)  # the toler
 def waypoint_policy(limits: dict[str, tuple[float, float]], seed: int,
                     frames: int, n_waypoints: int = 3) -> np.ndarray:
     """`(frames, 6)` of commanded joint positions: smooth sweeps between
-    randomly drawn in-limit waypoints.
+    randomly drawn in-limit waypoints — `(frames, 7)` with the gripper, whose
+    joint is swept between waypoints like the others.
 
     Waypoints are pulled to 60 % of each joint's range around its midpoint so
     the arm never parks on a limit stop, where a position drive would grind and
@@ -116,7 +130,7 @@ def waypoint_policy(limits: dict[str, tuple[float, float]], seed: int,
     keeps velocity continuous at the waypoints.
     """
     rng = np.random.default_rng(seed)
-    names = z1_urdf.JOINT_NAMES
+    names = JOINTS
     lo = np.array([limits[n][0] for n in names])
     hi = np.array([limits[n][1] for n in names])
     mid, half = (lo + hi) / 2.0, (hi - lo) / 2.0 * 0.6
@@ -248,6 +262,30 @@ def home_arm(z1, home) -> None:
     z1.apply_action(ArticulationAction(joint_positions=home))
 
 
+def set_gripper_drive(z1) -> tuple[float, float]:
+    """Give `jointGripper` its own position-drive gains and return what PhysX
+    then reports for it `(stiffness, damping)`.
+
+    The importer hands every joint the arm's gains (`z1_urdf.USD_STIFFNESS` /
+    `USD_DAMPING`); the jaw is a far lighter body, so it gets
+    `pt.GRIPPER_STIFFNESS` / `pt.GRIPPER_DAMPING` instead (chosen, not
+    identified). Written through the physics view, in N·m/rad, and therefore
+    called after EVERY `world.reset()`: the stop/play in between re-parses the
+    USD, which still holds the importer's values.
+    """
+    view = z1._articulation_view
+    gains = np.array([[pt.GRIPPER_STIFFNESS, pt.GRIPPER_DAMPING]], dtype=np.float32)
+    if PHYSICS_BACKEND == "torch":
+        import torch
+
+        gains = torch.as_tensor(gains, device=PHYSICS_DEVICE)
+    view.set_gains(kps=gains[:, :1], kds=gains[:, 1:],
+                   joint_names=[z1_urdf.GRIPPER_JOINT_NAME])
+    index = JOINTS.index(z1_urdf.GRIPPER_JOINT_NAME)
+    kps, kds = view.get_gains()
+    return float(as_float32(kps)[0, index]), float(as_float32(kds)[0, index])
+
+
 def add_camera(world):
     """One fixed RGB camera looking back at the arm, or None if disabled.
 
@@ -369,6 +407,13 @@ def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
     frame (closed loop), and environment_state is cube_0 + cube_1 + goal (17).
     Either way `action` is the commanded joint positions.
 
+    Bare arm: `action` (6,), `observation.state` (12,) = positions then
+    velocities. With the gripper (`GRIPPER`): `action` (7,) with `jointGripper`
+    last — the sweep plan already carries it, the push appends
+    `pt.gripper_gesture` to the expert's six arm joints — and the measurement
+    is split into `observation.state` (7,) positions and `observation.velocity`
+    (7,).
+
     With a camera, the LAST physics step of each recorded frame renders
     (`render=True`) and that image becomes the frame's
     `observation.images.harvest_camera`, so image and state describe the same
@@ -382,8 +427,9 @@ def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
     stream = (FrameStream(frames, IMAGE_RES[0], IMAGE_RES[1], fallback=rest_frame)
               if camera is not None else None)
 
-    action = np.empty((frames, 6), dtype=np.float32)
-    state = np.empty((frames, 12), dtype=np.float32)
+    n = len(JOINTS)
+    action = np.empty((frames, n), dtype=np.float32)
+    state = np.empty((frames, 2 * n), dtype=np.float32)  # positions, then velocities
     env_state = np.empty((frames, 7 if expert is None else 17), dtype=np.float32)
 
     # The torch backend (GPU PhysX) moves actions with `.to(device)`, so a numpy
@@ -405,11 +451,17 @@ def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
             z1.apply_action(ArticulationAction(joint_positions=commanded[i]))
             action[i] = targets[i]
         else:
-            action[i] = expert.step(i, cube_xy, q_measured)
+            arm = expert.step(i, cube_xy, q_measured)
+            velocity = expert.velocity
+            if GRIPPER:
+                jaw, jaw_rate = pt.gripper_gesture(i, FPS)
+                arm, velocity = np.append(arm, jaw), np.append(velocity, jaw_rate)
+            action[i] = arm
             # Velocity feedforward so the drives track the moving target
             # (see PushExpert.velocity); the recorded action is the position.
-            z1.apply_action(ArticulationAction(joint_positions=to_device(action[i]),
-                                               joint_velocities=to_device(expert.velocity)))
+            z1.apply_action(ArticulationAction(
+                joint_positions=to_device(action[i]),
+                joint_velocities=to_device(velocity.astype(np.float32))))
         for step in range(steps_per_frame):
             world.step(render=stream is not None and step == steps_per_frame - 1)
         if stream is not None:
@@ -417,8 +469,8 @@ def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
 
         # On the GPU pipeline every getter returns a CUDA torch tensor;
         # as_float32 brings it back to the float32 numpy the writer expects.
-        positions = as_float32(z1.get_joint_positions())[:6]
-        velocities = as_float32(z1.get_joint_velocities())[:6]
+        positions = as_float32(z1.get_joint_positions())[:n]
+        velocities = as_float32(z1.get_joint_velocities())[:n]
         state[i] = np.concatenate([positions, velocities])
         if expert is None:
             cube_pos, cube_rot = cube.get_world_pose()
@@ -430,6 +482,9 @@ def record_episode(world, z1, cubes, targets: np.ndarray | None, frames: int,
                                            np.asarray(goal, dtype=np.float32)])
     data = {"action": action, "observation.state": state,
             "observation.environment_state": env_state}
+    if GRIPPER:
+        data["observation.state"] = state[:, :n]
+        data["observation.velocity"] = state[:, n:]
     if expert is not None:
         data.update(pt.episode_labels(env_state, goal))
     if stream is not None:
@@ -467,6 +522,9 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"isaac sim: version unavailable ({type(exc).__name__})")
     print(f"config: task={TASK_KIND} root={ROOT} episodes={EPISODES} frames={FRAMES} fps={FPS}")
+    if GRIPPER:
+        print(f"gripper: ON (Z1_GRIPPER) — {len(JOINTS)} joints {JOINTS}; action and "
+              f"observation.state are ({len(JOINTS)},), velocities in observation.velocity")
     print(f"task: {TASK!r}" + (f" (success = cube_0 within {pt.SUCCESS_TOL_M:.2f} m of the goal "
                                "at the last frame)" if TASK_KIND == "push" else " (no task labels)"))
     if SEED_SOURCE == "entropy":
@@ -476,15 +534,17 @@ def main() -> int:
     else:
         print(f"run seed: {SEED} (from Z1_HARVEST_SEED — this run is a deliberate replay)")
 
-    limits = z1_urdf.joint_limits()
-    z1_usd, gaps = z1_urdf.ensure_z1_usd(ASSET_CACHE, mesh_root=Path(MESH_ROOT) if MESH_ROOT else None)
+    limits = z1_urdf.joint_limits(gripper=GRIPPER)
+    z1_usd, gaps = z1_urdf.ensure_z1_usd(ASSET_CACHE, mesh_root=Path(MESH_ROOT) if MESH_ROOT else None,
+                                         gripper=GRIPPER)
     print(f"z1 usd: {z1_usd} (cached={gaps['cached']})")
     print(f"z1 fidelity gaps: {json.dumps({k: v for k, v in gaps.items() if k != 'source'})}")
 
     # Sweep = the schema every earlier harvest wrote; push = a strict superset
     # (environment_state 7 -> 17, plus next.reward / next.success / next.done).
-    features = pt.harvest_features(TASK_KIND, z1_urdf.JOINT_NAMES)
-    kinematics = pt.Z1Kinematics() if TASK_KIND == "push" else None
+    # The gripper flag swaps in the 7-joint layout; off, nothing changes.
+    features = pt.harvest_features(TASK_KIND, JOINTS, gripper=GRIPPER)
+    kinematics = pt.Z1Kinematics(gripper=GRIPPER) if TASK_KIND == "push" else None
     successes, final_distances = 0, []
     steps_per_frame = max(PHYSICS_HZ // FPS, 1)
     randomizations = []
@@ -517,6 +577,27 @@ def main() -> int:
         print(f"HARVEST_FAIL: the Z1 articulation has {z1.num_dof} dof, expected >= 6 "
               "— the URDF import did not produce a driveable arm")
         return 1
+    if GRIPPER:
+        # Every command and readback below is indexed by JOINTS, so the import
+        # must have produced exactly those dofs in that order.
+        if list(z1.dof_names) != JOINTS:
+            print(f"HARVEST_FAIL: Z1_GRIPPER=1 expects the dofs {JOINTS}, the imported "
+                  f"articulation has {list(z1.dof_names)}")
+            return 1
+        try:  # where the fixed gripperStator ended up (merge_fixed_joints) — diagnostic
+            links = list(z1._articulation_view._physics_view.shared_metatype.link_names)
+            print(f"articulation links: {links}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"articulation links: unavailable ({type(exc).__name__}: {exc})")
+        stiffness, damping = set_gripper_drive(z1)
+        print(f"gripper drive: {z1_urdf.GRIPPER_JOINT_NAME} position drive, stiffness "
+              f"{stiffness:g} N·m/rad, damping {damping:g} N·m·s/rad as PhysX reports them "
+              f"(set {pt.GRIPPER_STIFFNESS:g} / {pt.GRIPPER_DAMPING:g}; arm joints keep "
+              f"{z1_urdf.USD_STIFFNESS:g} / {z1_urdf.USD_DAMPING:g})")
+        if abs(stiffness - pt.GRIPPER_STIFFNESS) > 1e-3 or abs(damping - pt.GRIPPER_DAMPING) > 1e-3:
+            print("HARVEST_FAIL: the gripper drive gains did not take — the jaw would run "
+                  "on the arm's gains while the dataset claims its own drive")
+            return 1
     # The rest pose PhysX parsed from the USD; every episode starts from it.
     home = z1.get_joint_positions()
     home = home.clone() if hasattr(home, "clone") else np.array(home, copy=True)
@@ -546,6 +627,8 @@ def main() -> int:
         episode_t0 = time.perf_counter()
         apply_randomization(world, randomization, cubes, ground_material, light, marker)
         world.reset()
+        if GRIPPER:
+            set_gripper_drive(z1)  # the reset re-parsed the USD's importer gains
         home_arm(z1, home)
 
         # Captured BEFORE the sweep, so the frame shows the randomized scene at
@@ -587,10 +670,20 @@ def main() -> int:
             print("HARVEST_FAIL: the arm did not move — the drives are not tracking the "
                   "commanded positions, so these episodes would record nothing")
             return 1
+        if GRIPPER:
+            jaw = data["observation.state"][:, JOINTS.index(z1_urdf.GRIPPER_JOINT_NAME)]
+            jaw_range = float(jaw.max() - jaw.min())
+            print(f"  gripper ep{episode}: measured {z1_urdf.GRIPPER_JOINT_NAME} "
+                  f"{jaw.min():.3f}..{jaw.max():.3f} rad (range {jaw_range:.3f}), commanded "
+                  f"{data['action'][:, -1].min():.3f}..{data['action'][:, -1].max():.3f}")
+            if jaw_range < 1e-2:
+                print("HARVEST_FAIL: the gripper joint did not move — its drive is not "
+                      "tracking the commanded jaw positions")
+                return 1
         if TASK_KIND == "push":
             line, ok, final = pt.summarize_episode(episode, data["observation.environment_state"], goal)
             print(line)
-            track = np.abs(data["action"] - data["observation.state"][:, :6]).max(axis=0)
+            track = np.abs(data["action"][:, :6] - data["observation.state"][:, :6]).max(axis=0)
             print(f"  push ep{episode}: hover IK error {expert.hover_err * 1000:.1f} mm, "
                   f"re-approaches {expert.reapproaches}, "
                   f"final phase {expert.phase}, max |command - measured| per joint "

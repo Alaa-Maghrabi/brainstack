@@ -246,7 +246,15 @@ class LeRobotV3Writer:
         for key, value in data.items():
             ft = self.features[key]
             if ft["dtype"] != "image":
-                frame[key] = np.asarray(value, dtype=ft["dtype"])
+                array = np.asarray(value, dtype=ft["dtype"])
+                # A (T, 6) arm episode offered to a (7,) gripper schema (or the
+                # reverse) would otherwise be written as-is, under an info.json
+                # that states the other width.
+                scalar_ok = ft["shape"] == (1,) and array.ndim == 1
+                if not scalar_ok and array.shape[1:] != ft["shape"]:
+                    raise ValueError(f"{key}: expected (T, {ft['shape'][0]}) for the declared "
+                                     f"shape {ft['shape']}, got {array.shape}")
+                frame[key] = array
                 continue
             pixels = np.asarray(value)
             if pixels.dtype != np.uint8 or pixels.shape[1:] != ft["shape"]:

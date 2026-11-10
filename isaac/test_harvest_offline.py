@@ -1103,11 +1103,12 @@ def test_z1_kinematics_match_the_urdf_chain():
         assert np.allclose((kin.tool(q + dq)[0] - tip) / 1e-6, J[:3, i], atol=1e-4)
 
 
-def _toy_push(seed: int, episode: int, frames: int = 120, slip: float = 0.0):
+def _toy_push(seed: int, episode: int, frames: int = 120, slip: float = 0.0,
+              gripper: bool = False):
     """The expert against a perfectly tracking arm and a quasi-static cube
     (a disk the tool's disk shoves out of its way). `slip` turns that fraction
     of each shove sideways — a yawed cube sliding along its face normal."""
-    kin = pt.Z1Kinematics()
+    kin = pt.Z1Kinematics(gripper=gripper)
     r = dr.sample(seed, episode, task="push")
     c0 = r["cubes"][0]
     cube = np.array(c0["position_xy_m"], dtype=float)
@@ -1118,7 +1119,7 @@ def _toy_push(seed: int, episode: int, frames: int = 120, slip: float = 0.0):
         commands.append(q)
         tip, axis = kin.tool(q)
         # Lowest point of the tool's end face: its rim, r * sin(tilt) below the tip.
-        rim = tip[2] - kin.tool_radius * math.sqrt(max(1.0 - axis[2] ** 2, 0.0))
+        rim = tip[2] - kin.tool_envelope_radius * math.sqrt(max(1.0 - axis[2] ** 2, 0.0))
         lowest = min(lowest, rim, *[T[2, 3] for T in kin.frames(q)])
         reach = expert.contact(tip[:2])  # the expert's own contact model
         if tip[2] < c0["size_m"]:
@@ -1167,6 +1168,210 @@ def test_push_expert_solves_the_kinematic_toy():
         assert (commands >= kin.lower - 1e-6).all() and (commands <= kin.upper + 1e-6).all()
         assert np.abs(np.diff(commands, axis=0)).max() < 0.12  # rad per 1/30 s frame
         assert lowest > -0.005, (seed, episode, lowest)
+
+
+# ------------------------------------------------------------------- gripper
+GRIPPER_JOINTS = z1_urdf.JOINT_NAMES + ["jointGripper"]
+
+
+def _gripper_episode(seed: int, frames: int = FRAMES) -> dict[str, np.ndarray]:
+    """A 7-joint push episode whose jaw (index 6) opens and closes."""
+    rng = np.random.default_rng(seed)
+    data = _push_episode(seed, frames)
+    jaw = np.array([pt.gripper_gesture(i, FPS)[0] for i in range(frames)], dtype=np.float32)
+    data["action"] = np.column_stack([data["action"], jaw])
+    data["observation.state"] = np.column_stack(
+        [rng.normal(size=(frames, 6)).astype(np.float32), jaw * 0.9])
+    data["observation.velocity"] = rng.normal(size=(frames, 7)).astype(np.float32)
+    return data
+
+
+def test_gripper_flag_is_off_by_default_and_gets_its_own_root():
+    """Z1_GRIPPER unset/0 must leave the task, the root and therefore every
+    in-flight 6-DoF dataset alone; on, the default root is a different dataset
+    (a 7-joint schema must never be written over z1_sim_push_v0)."""
+    for off in ({}, {"Z1_GRIPPER": ""}, {"Z1_GRIPPER": "0"}, {"Z1_GRIPPER": "false"},
+                {"Z1_GRIPPER": "no"}, {"Z1_GRIPPER": "off"}):
+        assert pt.resolve_gripper(off) is False, off
+        assert pt.resolve_task(off) == ("push", "/data/lerobot/brainstack/z1_sim_push_v0")
+    for on in ({"Z1_GRIPPER": "1"}, {"Z1_GRIPPER": "true"}, {"Z1_GRIPPER": "YES"}):
+        assert pt.resolve_gripper(on) is True, on
+    assert pt.resolve_task({"Z1_GRIPPER": "1"}) == (
+        "push", "/data/lerobot/brainstack/z1_sim_push_gripper_v0")
+    assert pt.resolve_task({"Z1_GRIPPER": "1", "Z1_HARVEST_TASK": "sweep"}) == (
+        "sweep", "/data/lerobot/brainstack/z1_sim_sweep_gripper_v0")
+    assert pt.resolve_task({"Z1_GRIPPER": "1", "Z1_HARVEST_ROOT": "/data/x"}) == ("push", "/data/x")
+    assert not set(pt.GRIPPER_ROOTS.values()) & set(pt.DEFAULT_ROOTS.values())
+    # The harvest must actually route the flag to the URDF, the schema and the expert.
+    source = (Path(__file__).parent / "z1_harvest.py").read_text()
+    for wired in ("GRIPPER = pt.resolve_gripper(os.environ)",
+                  "JOINTS = z1_urdf.joint_names(GRIPPER)",
+                  "gripper=GRIPPER)",                                  # ensure_z1_usd
+                  "pt.harvest_features(TASK_KIND, JOINTS, gripper=GRIPPER)",
+                  "pt.Z1Kinematics(gripper=GRIPPER)",
+                  "z1_urdf.joint_limits(gripper=GRIPPER)",
+                  "pt.gripper_gesture(i, FPS)",
+                  "set_gripper_drive(z1)"):
+        assert wired in source, wired
+
+
+def test_schema_without_gripper_is_the_six_dof_one():
+    """The no-flag features, spelled out: any drift here is a schema change for
+    every dataset already harvested."""
+    names = z1_urdf.JOINT_NAMES
+    for task in ("push", "sweep"):
+        features = pt.harvest_features(task, names)
+        assert features == pt.harvest_features(task, names, gripper=False)
+        assert features["action"] == {"dtype": "float32", "shape": (6,), "names": names}
+        assert features["observation.state"] == {
+            "dtype": "float32", "shape": (12,),
+            "names": [f"{n}.pos" for n in names] + [f"{n}.vel" for n in names]}
+        assert "observation.velocity" not in features
+    assert list(pt.harvest_features("push")) == [
+        "action", "observation.state", "observation.environment_state",
+        "next.reward", "next.success", "next.done"]
+
+
+def test_gripper_schema_is_seven_dim_with_named_joints():
+    """With the gripper: action and observation.state are both (7,), joint for
+    joint, `jointGripper` at index 6; velocities move to observation.velocity;
+    everything else (environment_state, labels) is the 6-DoF push schema."""
+    assert z1_urdf.joint_names(True) == GRIPPER_JOINTS
+    for task in ("push", "sweep"):
+        base = pt.harvest_features(task)
+        features = pt.harvest_features(task, z1_urdf.joint_names(True), gripper=True)
+        assert features == pt.harvest_features(task, gripper=True)  # names default to the arm's
+        assert features["action"] == {"dtype": "float32", "shape": (7,), "names": GRIPPER_JOINTS}
+        assert features["observation.state"] == {
+            "dtype": "float32", "shape": (7,), "names": [f"{n}.pos" for n in GRIPPER_JOINTS]}
+        assert features["observation.velocity"] == {
+            "dtype": "float32", "shape": (7,), "names": [f"{n}.vel" for n in GRIPPER_JOINTS]}
+        assert features["action"]["names"][6] == z1_urdf.GRIPPER_JOINT_NAME
+        assert set(features) - set(base) == {"observation.velocity"}
+        for key in set(base) - {"action", "observation.state"}:
+            assert features[key] == base[key], key
+
+
+def test_six_and_seven_dim_datasets_write_their_own_shapes():
+    """The writer end to end, both schemas: info.json states the shape and the
+    joint names, the parquet list columns have that length, the stats too, and
+    the jaw column of the 7-dim dataset really varies."""
+    import pyarrow.parquet as pq
+
+    def write(root, features, episode):
+        writer = LeRobotV3Writer(root=root, fps=FPS, robot_type="unitree_z1_sim",
+                                 features=features, task=pt.TASK_PUSH)
+        data = [episode(200 + i) for i in range(2)]
+        for ep in data:
+            writer.add_episode(ep)
+        info = writer.finalize()
+        assert info == json.loads((root / "meta" / "info.json").read_text())
+        table = pq.read_table(root / "data" / "chunk-000" / "file-000.parquet")
+        stats = json.loads((root / "meta" / "stats.json").read_text())
+        return info["features"], table, stats, data
+
+    with tempfile.TemporaryDirectory() as tmp:
+        six, table, stats, _ = write(Path(tmp) / "six", pt.harvest_features("push"), _push_episode)
+        assert six["action"] == {"dtype": "float32", "shape": [6], "names": z1_urdf.JOINT_NAMES}
+        assert six["observation.state"]["shape"] == [12]
+        assert "observation.velocity" not in six and "observation.velocity" not in table.column_names
+        assert {len(row) for row in table.column("action").to_pylist()} == {6}
+        assert {len(row) for row in table.column("observation.state").to_pylist()} == {12}
+        assert len(stats["action"]["mean"]) == 6 and len(stats["observation.state"]["mean"]) == 12
+
+        seven, table, stats, data = write(Path(tmp) / "seven",
+                                          pt.harvest_features("push", gripper=True), _gripper_episode)
+        assert seven["action"] == {"dtype": "float32", "shape": [7], "names": GRIPPER_JOINTS}
+        assert seven["observation.state"] == {
+            "dtype": "float32", "shape": [7], "names": [f"{n}.pos" for n in GRIPPER_JOINTS]}
+        assert seven["observation.velocity"]["shape"] == [7]
+        assert seven["observation.environment_state"]["shape"] == [17]
+        for key in ("action", "observation.state", "observation.velocity"):
+            assert {len(row) for row in table.column(key).to_pylist()} == {7}, key
+            assert len(stats[key]["min"]) == 7 and stats[key]["count"] == [2 * FRAMES]
+        state = np.array(table.column("observation.state").to_pylist(), dtype=np.float32)
+        assert np.allclose(state, np.concatenate([ep["observation.state"] for ep in data]))
+        assert state[:, 6].max() - state[:, 6].min() > 0.5
+        assert stats["observation.state"]["max"][6] - stats["observation.state"]["min"][6] > 0.5
+
+        # An episode without the velocity key is refused by the 7-dim schema.
+        writer = LeRobotV3Writer(root=Path(tmp) / "bad", fps=FPS, robot_type="unitree_z1_sim",
+                                 features=pt.harvest_features("push", gripper=True),
+                                 task=pt.TASK_PUSH)
+        try:
+            writer.add_episode(_push_episode(1))
+        except ValueError as exc:
+            assert "observation.velocity" in str(exc)
+        else:
+            raise AssertionError("an episode without observation.velocity must be rejected")
+        # ... and so is a 6-wide action or state: never padded, never truncated.
+        for key in ("action", "observation.state"):
+            try:
+                writer.add_episode({**_gripper_episode(1), key: _gripper_episode(1)[key][:, :6]})
+            except ValueError as exc:
+                assert key in str(exc) and "(7,)" in str(exc), exc
+            else:
+                raise AssertionError(f"a (T, 6) {key} must be rejected by the (7,) schema")
+
+
+def test_gripper_gesture_opens_and_closes_within_the_joint_limits():
+    """The scripted jaw command: closed at the start, opens to GRIPPER_OPEN_RAD
+    mid-approach, closed again before the tool descends and for the rest of the
+    episode; inside the URDF limits and no faster than the joint allows."""
+    fps = 30
+    approach = int(round(pt.APPROACH_S * fps))
+    lower, upper = z1_urdf.joint_limits(gripper=True)[z1_urdf.GRIPPER_JOINT_NAME]
+    assert (lower, upper) == (-math.pi / 2, 0.0)
+    assert list(z1_urdf.joint_limits()) == z1_urdf.JOINT_NAMES      # default: the arm only
+    assert list(z1_urdf.joint_limits(gripper=True)) == GRIPPER_JOINTS
+    pos = np.array([pt.gripper_gesture(i, fps)[0] for i in range(pt.DEFAULT_FRAMES["push"])])
+    rate = np.array([pt.gripper_gesture(i, fps)[1] for i in range(pt.DEFAULT_FRAMES["push"])])
+    assert lower < pt.GRIPPER_OPEN_RAD < -0.5
+    assert (pos >= lower).all() and (pos <= upper).all()
+    assert abs(pos[0]) < 0.02 and np.isclose(pos.min(), pt.GRIPPER_OPEN_RAD, atol=0.01)
+    assert int(pos.argmin()) in (approach // 2 - 1, approach // 2)
+    assert (pos[approach - 1:] == 0.0).all() and (rate[approach:] == 0.0).all()
+    assert np.allclose(np.diff(pos) * fps, rate[1:])               # rate = the command's own slope
+    assert np.abs(rate).max() < 3.1415                              # the URDF velocity limit
+    assert pt.GRIPPER_STIFFNESS > 0 and pt.GRIPPER_DAMPING > 0
+    assert (pt.GRIPPER_STIFFNESS, pt.GRIPPER_DAMPING) != (z1_urdf.USD_STIFFNESS, z1_urdf.USD_DAMPING)
+
+
+def test_gripper_moves_the_tool_point_to_the_closed_jaw_tips():
+    """Arm FK is untouched; the tool point is the far end of the jaws (mount
+    0.051 + stator box end 0.149 = hinge 0.100 + mover box end 0.100 = 0.200 m
+    along link06 x), with radii from the measured tip boxes."""
+    arm, kin = pt.Z1Kinematics(), pt.Z1Kinematics(gripper=True)
+    q = np.array([0.3, 1.5, -1.0, 0.2, -0.4, 0.7])
+    assert np.allclose(kin.link06_position(q), arm.link06_position(q))
+    assert arm.tool_envelope_radius == arm.tool_radius == 0.0325
+    tip_x, contact, envelope = pt.gripper_tool_geometry()
+    assert np.isclose(tip_x, 0.200) and np.isclose(contact, 0.02725)
+    assert np.isclose(envelope, math.hypot(0.0366, 0.03395)) and contact < envelope
+    tip, axis = kin.tool(np.zeros(6))
+    assert np.allclose(tip, kin.link06_position(np.zeros(6)) + [0.200, 0, 0])
+    assert np.allclose(axis, [1, 0, 0])
+    J, tip, _ = kin.jacobian(q)
+    for i in range(6):
+        dq = np.zeros(6)
+        dq[i] = 1e-6
+        assert np.allclose((kin.tool(q + dq)[0] - tip) / 1e-6, J[:3, i], atol=1e-4)
+
+
+def test_push_expert_with_the_gripper_solves_the_kinematic_toy():
+    """Same toy as the bare arm, with the tool point at the jaw tips: the cube
+    still ends inside the tolerance and neither the jaw envelope nor any link
+    frame goes under the table."""
+    kin = pt.Z1Kinematics(gripper=True)
+    for seed, episode in [(1, e) for e in range(5)] + [(7, 0), (7, 3), (19, 2)]:
+        expert, cube, r, commands, lowest = _toy_push(seed, episode, gripper=True)
+        dist = np.linalg.norm(cube - np.array(r["goal"]["position_m"][:2]))
+        assert dist <= pt.SUCCESS_TOL_M, (seed, episode, dist)
+        assert expert.hover_err < 2e-3 and expert.phase == "hold", (seed, episode, expert.hover_err)
+        assert commands.shape == (120, 6)   # the expert stays the 6 arm joints
+        assert (commands >= kin.lower - 1e-6).all() and (commands <= kin.upper + 1e-6).all()
+        assert np.abs(np.diff(commands, axis=0)).max() < 0.12
+        assert lowest > 0.0, (seed, episode, lowest)
 
 
 def test_loads_with_real_lerobot_if_available():

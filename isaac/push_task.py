@@ -22,15 +22,28 @@ URDF tool position once per run, so a mismatch would be visible, not silent.
 
 The recorded `action` stays the COMMANDED joint positions (6,), exactly as in
 the sweep, so a push dataset is a schema superset of a sweep dataset.
+
+WITH THE GRIPPER (`Z1_GRIPPER=1`, off by default) the arm carries Unitree's
+gripper beyond link06, so three things change and nothing else does:
+`Z1Kinematics(gripper=True)` moves the tool point to the tip of the CLOSED jaws
+(read from the vendored fragment + measured boxes, not hardcoded); the push is
+done with the jaws closed, after `gripper_gesture` has opened and re-closed
+them in the air during the approach (a commanded gesture, NOT a grasp — it is
+what makes the 7th dimension carry motion); and `harvest_features(gripper=True)`
+is the 7-joint schema: `action` (7,), `observation.state` (7,) = measured joint
+positions, `observation.velocity` (7,) = measured joint velocities.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
+
+import z1_urdf
 
 HERE = Path(__file__).resolve().parent
 VENDORED_URDF = HERE / "assets" / "z1" / "z1.urdf"
@@ -106,17 +119,56 @@ TASK_TEXT = {"push": TASK_PUSH, "sweep": TASK_SWEEP}
 DEFAULT_FRAMES = {"push": 180, "sweep": 120}
 DEFAULT_ROOTS = {"push": "/data/lerobot/brainstack/z1_sim_push_v0",
                  "sweep": "/data/lerobot/brainstack/z1_sim_sweep_v0"}
+# A gripper harvest has a different schema (7 joints), so it never shares a
+# default root with the 6-DoF dataset of the same task.
+GRIPPER_ROOTS = {"push": "/data/lerobot/brainstack/z1_sim_push_gripper_v0",
+                 "sweep": "/data/lerobot/brainstack/z1_sim_sweep_gripper_v0"}
+
+# -- the gripper (Z1_GRIPPER) ---------------------------------------------------
+GRIPPER_ENV = "Z1_GRIPPER"
+# How far the scripted gesture opens the jaws: jointGripper runs 0 (closed) to
+# -pi/2 (fully open); half-way is plenty to be unmistakable in the data and
+# keeps the drive off its limit stop.
+GRIPPER_OPEN_RAD = -0.8
+# The gripper joint's OWN position drive, set by the harvest after every reset.
+# CHOSEN, NOT IDENTIFIED: the arm's importer default (400 / 40) on a jaw whose
+# inertia about its hinge is ~1e-3 kg m^2 is needlessly stiff; these keep it
+# overdamped with half the arm's lag (damping/stiffness = 0.05 s). The real
+# gripper's controller gains are unknown — see isaac/README.md.
+GRIPPER_STIFFNESS = 80.0      # N m / rad
+GRIPPER_DAMPING = 4.0         # N m s / rad
+
+
+def resolve_gripper(environ) -> bool:
+    """Z1_GRIPPER: unset, empty, 0, false, no, off -> the bare 6-DoF arm."""
+    return (environ.get(GRIPPER_ENV) or "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
 def resolve_task(environ) -> tuple[str, str]:
     """`(task, dataset root)` from Z1_HARVEST_TASK / Z1_HARVEST_ROOT. The root
-    follows the task unless set explicitly (an empty value counts as unset,
-    which is what compose passes when nothing is chosen)."""
+    follows the task (and Z1_GRIPPER) unless set explicitly (an empty value
+    counts as unset, which is what compose passes when nothing is chosen)."""
     task = (environ.get(TASK_ENV) or DEFAULT_TASK).strip().lower()
     if task not in TASK_TEXT:
         raise ValueError(f"{TASK_ENV}={task!r}: expected one of {sorted(TASK_TEXT)}")
-    root = (environ.get("Z1_HARVEST_ROOT") or "").strip() or DEFAULT_ROOTS[task]
+    roots = GRIPPER_ROOTS if resolve_gripper(environ) else DEFAULT_ROOTS
+    root = (environ.get("Z1_HARVEST_ROOT") or "").strip() or roots[task]
     return task, root
+
+
+def gripper_gesture(i: int, fps: int) -> tuple[float, float]:
+    """`(commanded jointGripper position, its rate)` at frame `i`: the jaws
+    open to GRIPPER_OPEN_RAD and close again over the approach (APPROACH_S),
+    then stay closed — the push itself is done with a closed gripper. The whole
+    gesture happens in the air, before the tool descends behind the cube, so it
+    cannot disturb the task. The rate is the drive's velocity feedforward, the
+    same convention as `PushExpert.velocity`."""
+    n = max(int(round(APPROACH_S * fps)), 1)
+
+    def position(k: int) -> float:
+        return GRIPPER_OPEN_RAD * math.sin(math.pi * k / n) ** 2 if 0 < k < n else 0.0
+
+    return position(i + 1), (position(i + 1) - position(i)) * fps
 
 
 def sample_goal(rng: np.random.Generator, cube_xy, cube_size: float) -> dict:
@@ -163,20 +215,33 @@ ENV_STATE_NAMES_PUSH = (
 )
 
 
-def harvest_features(task: str, joint_names=JOINT_NAMES) -> dict:
+def harvest_features(task: str, joint_names=JOINT_NAMES, gripper: bool = False) -> dict:
     """The LeRobot features a harvest of `task` writes (images added later,
     once the camera probe has run). Sweep is the schema every earlier harvest
     had; push is a strict superset: same action/state, environment_state
-    widened from cube_0 (7) to cube_0 + cube_1 + goal (17), plus labels."""
+    widened from cube_0 (7) to cube_0 + cube_1 + goal (17), plus labels.
+
+    `gripper=True` is the 7-joint arm (the six arm joints + `jointGripper`,
+    index 6): `action` (7,) commanded positions, `observation.state` (7,)
+    MEASURED POSITIONS ONLY, and the measured velocities in their own
+    `observation.velocity` (7,) — so action and state line up joint for joint,
+    which the 6-DoF layout (state = 6 positions then 6 velocities) does not.
+    Without it the features are exactly what they were."""
     names = list(joint_names)
-    features = {
-        "action": {"dtype": "float32", "shape": (6,), "names": names},
-        "observation.state": {"dtype": "float32", "shape": (12,),
-                              "names": [f"{n}.pos" for n in names]
-                                       + [f"{n}.vel" for n in names]},
-        "observation.environment_state": {"dtype": "float32", "shape": (7,),
-                                          "names": ENV_STATE_NAMES_PUSH[:7]},
-    }
+    if not gripper:
+        state = {"dtype": "float32", "shape": (12,),
+                 "names": [f"{n}.pos" for n in names] + [f"{n}.vel" for n in names]}
+        features = {"action": {"dtype": "float32", "shape": (6,), "names": names},
+                    "observation.state": state}
+    else:
+        if z1_urdf.GRIPPER_JOINT_NAME not in names:
+            names.append(z1_urdf.GRIPPER_JOINT_NAME)
+        vector = {"dtype": "float32", "shape": (len(names),)}
+        features = {"action": {**vector, "names": names},
+                    "observation.state": {**vector, "names": [f"{n}.pos" for n in names]},
+                    "observation.velocity": {**vector, "names": [f"{n}.vel" for n in names]}}
+    features["observation.environment_state"] = {"dtype": "float32", "shape": (7,),
+                                                 "names": ENV_STATE_NAMES_PUSH[:7]}
     if task == "push":
         features["observation.environment_state"] = {
             "dtype": "float32", "shape": (len(ENV_STATE_NAMES_PUSH),),
@@ -216,11 +281,48 @@ def _axis_angle(axis: np.ndarray, angle: float) -> np.ndarray:
                      [z * x * C - y * s, z * y * C + x * s, c + z * z * C]])
 
 
+def gripper_tool_geometry() -> tuple[float, float, float]:
+    """`(tip x, contact radius, envelope radius)` of the CLOSED gripper in
+    link06's frame, from the vendored fragment (mount + hinge offsets) and the
+    boxes measured off Unitree's STLs — the same shapes PhysX collides with.
+
+    tip x: the far end of the jaws along link06's x (the tool axis). The jaw
+    tips are the last box of each gripper link; around the tool axis they span
+    a rectangle. Contact radius = half its SHORTER side (the least the tool can
+    stick out toward the cube — the expert must not stop short of contact);
+    envelope radius = its far corner (the most it can, at any wrist roll — used
+    for ground clearance and the stand-off behind the cube)."""
+    joints = {e.get("name"): e for e in ET.fromstring(
+        f"<fragment>{z1_urdf.GRIPPER_FRAGMENT.read_text()}</fragment>") if e.tag == "joint"}
+    boxes = json.loads(z1_urdf.GRIPPER_COLLISION.read_text())["links"]
+
+    def offset(joint: str) -> np.ndarray:
+        return np.array([float(v) for v in joints[joint].find("origin").get("xyz").split()])
+
+    stator = offset("gripperStator")
+    origins = {"gripperStator": stator,
+               "gripperMover": stator + offset(z1_urdf.GRIPPER_JOINT_NAME)}
+    tip_x, lo, hi = 0.0, np.full(2, np.inf), np.full(2, -np.inf)
+    for link, origin in origins.items():
+        for box in boxes[link]["boxes"]:
+            centre, half = origin + np.array(box["xyz"]), np.array(box["size"]) / 2.0
+            tip_x = max(tip_x, float(centre[0] + half[0]))
+        # `box` is now the link's last one: its jaw tip.
+        lo, hi = np.minimum(lo, (centre - half)[1:]), np.maximum(hi, (centre + half)[1:])
+    contact = float(((hi - lo) / 2.0).min())
+    envelope = float(np.linalg.norm(np.maximum(np.abs(lo), np.abs(hi))))
+    return tip_x, contact, envelope
+
+
 class Z1Kinematics:
     """Serial-chain FK + tool-point Jacobian for joint1..joint6, read from the
-    URDF (origins, axes, limits, and link06's collision cylinder = the tool)."""
+    URDF (origins, axes, limits, and link06's collision cylinder = the tool).
 
-    def __init__(self, urdf_path: str | Path = VENDORED_URDF) -> None:
+    `gripper=True`: the arm carries the gripper, so the tool point is the tip
+    of the closed jaws further along link06's x (`gripper_tool_geometry`). The
+    six arm joints and their FK are the same either way."""
+
+    def __init__(self, urdf_path: str | Path = VENDORED_URDF, gripper: bool = False) -> None:
         root = ET.parse(urdf_path).getroot()
         joints = {j.get("name"): j for j in root.findall("joint")}
         self.origins, self.axes, lo, hi = [], [], [], []
@@ -263,6 +365,12 @@ class Z1Kinematics:
         self.tool_axis_local = cyl_axis / np.linalg.norm(cyl_axis)
         # The tool point is the centre of the cylinder's far end face.
         self.tool_tip_local = cxyz + self.tool_axis_local * float(cyl.get("length")) / 2.0
+        # How far the tool can reach sideways at any roll about its axis: the
+        # cylinder's own radius, so the bare arm's numbers are what they were.
+        self.tool_envelope_radius = self.tool_radius
+        if gripper:
+            tip_x, self.tool_radius, self.tool_envelope_radius = gripper_tool_geometry()
+            self.tool_tip_local = self.tool_axis_local * tip_x
 
     def frames(self, q) -> list[np.ndarray]:
         """World transform of each joint's child link (link01..link06)."""
@@ -371,7 +479,7 @@ class PushExpert:
         self.frames, self.fps, self.dt = int(frames), int(fps), 1.0 / float(fps)
         self.approach = max(int(round(APPROACH_S * fps)), 1)
         # Hover/descend point: cube half-diagonal (any yaw) + tool radius + clearance.
-        self.standoff = self.half * math.sqrt(2.0) + kin.tool_radius + CLEARANCE_M
+        self.standoff = self.half * math.sqrt(2.0) + kin.tool_envelope_radius + CLEARANCE_M
         cube = np.asarray(cube_xy, dtype=np.float64)[:2]
         self._set_line(cube)
         self.hover = np.array([*self.down[:2], APPROACH_Z_M])
@@ -398,7 +506,7 @@ class PushExpert:
         self.normal = np.array([-self.line[1], self.line[0]])   # left-hand normal
         self.direction = self.line.copy()
         start_xy = cube - self.line * self.standoff
-        _, z_push = tool_pose_for(float(np.linalg.norm(start_xy)), self.kin.tool_radius)
+        _, z_push = tool_pose_for(float(np.linalg.norm(start_xy)), self.kin.tool_envelope_radius)
         self.down = np.array([*start_xy, z_push])
 
     def contact(self, xy) -> float:
@@ -478,7 +586,7 @@ class PushExpert:
         if n > cap:
             step *= cap / n
         xy = prev[:2] + step
-        _, z = tool_pose_for(float(np.linalg.norm(xy)), self.kin.tool_radius)
+        _, z = tool_pose_for(float(np.linalg.norm(xy)), self.kin.tool_envelope_radius)
         return np.array([*xy, z])
 
     def step(self, i: int, cube_xy, q_measured=None) -> np.ndarray:
