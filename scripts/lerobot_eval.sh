@@ -144,6 +144,7 @@ args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
       -e HF_LEROBOT_HOME=/data/lerobot
       -e HF_HOME=/checkpoints/hf
       -e HF_HUB_DISABLE_TELEMETRY=1
+      -e TORCH_HOME=/checkpoints/torch
       -e MUJOCO_GL="$MUJOCO_GL")
 [[ "$MUJOCO_GL" == osmesa ]] && args+=(-e PYOPENGL_PLATFORM=osmesa)
 

@@ -308,8 +308,8 @@ lerobot.eval: ## Closed-loop LIBERO eval of SmolVLA (GPU) -> success rate + trac
 	@LEROBOT_IMAGE=$(LEROBOT_IMAGE) $(TRACKING_URI_PASS) \
 		bash scripts/lerobot_eval.sh $(ARGS)
 
-lerobot.train: ## Fine-tune SmolVLA (GPU) -> checkpoint + tracking; default lerobot/libero, --dataset-root + --dataset-features = a Z1 harvest
-	@LEROBOT_IMAGE=$(LEROBOT_IMAGE) $(TRACKING_URI_PASS) \
+lerobot.train: ## Train a LeRobot policy (GPU) -> checkpoint + tracking. Default: fine-tune SmolVLA on lerobot/libero (--dataset-root + --dataset-features = a Z1 harvest). POLICY=act: ACT from scratch on ONE suite (no language input; default --suite libero_spatial) -> /checkpoints/phase0-lerobot/act-libero; ARGS="--resume" continues a run
+	@LEROBOT_IMAGE=$(LEROBOT_IMAGE) $(TRACKING_URI_PASS) $(if $(POLICY),TRAIN_POLICY_TYPE=$(POLICY)) \
 		bash scripts/lerobot_train.sh $(ARGS)
 
 wm.rollout.sim: ## World-model rollout conditioned on a HARVESTED SIM FRAME (GPU)
