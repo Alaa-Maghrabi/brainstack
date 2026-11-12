@@ -22,7 +22,12 @@
 #               LeRobot-v3 bridge the fine-tune reads the NFS dataset through) and
 #               groot/test_policy_client_offline.py inside brainstack-groot on the
 #               TREE copy (the 8604 policy-server protocol: client framing, server
-#               loop over a stub policy, real-observation loader)
+#               loop over a stub policy, real-observation loader, and the edge
+#               paths over real ZMQ: edge block, OOM under the cap, remote eval shim)
+#   edge        make edge.test (host python3, stdlib): groot/test_edge_offline.py —
+#               the Jetson cap + OOM path on a fake torch.cuda, recorder maths,
+#               tegrastats fixtures, bind refusal — and the EdgeWrapperTest cases of
+#               scripts/test_groot_wrappers.py
 #
 # Each check prints exactly one PASS/FAIL line, or SKIP when its container
 # image has not been built yet — a skip is not a failure. The script exits
@@ -155,6 +160,20 @@ if gw_out="$(timeout 300 python3 scripts/test_groot_wrappers.py 2>&1)"; then
 else
     fail "groot: test_groot_wrappers.py failed"
     printf '%s\n' "$gw_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 6b. edge (host) — the edge-measurement harness (make edge.test): the Jetson
+#     memory cap and its OOM -> fits_jetson_budget=false path on a fake
+#     torch.cuda, the recorder's p50/p99/Hz maths, the tegrastats parser on
+#     fixtures, the 0.0.0.0 bind refusal, and --edge-budget / --bind / --host
+#     through the groot wrappers. stdlib only, so it never SKIPs.
+# --------------------------------------------------------------------------- #
+if ed_out="$(timeout 300 make edge.test 2>&1)"; then
+    pass "edge: edge.test ok — $(printf '%s\n' "$ed_out" | grep -oE 'Ran [0-9]+ tests' | tr '\n' ' ')"
+else
+    fail "edge: edge.test failed"
+    printf '%s\n' "$ed_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #

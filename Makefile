@@ -46,7 +46,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell wm.rollout.sim \
         openvla.build openvla.smoke openvla.shell \
         groot.build groot.smoke groot.shell groot.train groot.finetune_z1 groot.eval groot.test \
-        groot.serve groot.serve.check \
+        groot.serve groot.serve.check edge.test \
         reasoner.build reasoner.smoke reasoner.test reasoner.shell reasoner.loop reasoner.recover \
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.eval isaac.brain isaac.test \
@@ -160,7 +160,7 @@ groot.finetune_z1: ## Fine-tune GR00T N1.7 on the Z1 pick-and-place harvest as a
 groot.eval: ## Closed-loop LIBERO eval of a GR00T checkpoint (GPU) -> success rate + tracking
 	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_eval.sh $(ARGS)
 
-groot.serve: ## GR00T policy server on 127.0.0.1:8604 (GPU, ZMQ REQ/REP) — ARGS="--policy <ckpt> [--port N] [--detach]"
+groot.serve: ## GR00T policy server on 127.0.0.1:8604 (GPU, ZMQ REQ/REP) — ARGS="--policy <ckpt> [--port N] [--detach] [--bind <LAN/tailnet addr>] [--edge-budget]"
 	@GROOT_IMAGE=$(GROOT_IMAGE) bash scripts/groot_serve.sh $(ARGS)
 
 groot.serve.check: ## Start the server, send one real LIBERO obs, assert the chunk shape, stop it -> tracking (GPU)
@@ -174,6 +174,10 @@ groot.test: ## Offline: v3 bridge + policy-server protocol + Z1 embodiment (in-i
 	docker run --rm --platform linux/amd64 -v $(CURDIR)/groot:/opt/brainstack-tree:ro $(GROOT_IMAGE) \
 		python /opt/brainstack-tree/test_z1_v3_offline.py
 	@python3 scripts/test_groot_wrappers.py
+
+edge.test: ## Offline: edge-measurement harness — Jetson cap/OOM path (fake torch.cuda), p50/p99/Hz maths, tegrastats fixtures, bind refusal, --edge-budget/--bind/--host through the wrappers — host python3, no GPU
+	@python3 groot/test_edge_offline.py
+	@python3 scripts/test_groot_wrappers.py EdgeWrapperTest
 
 groot.shell: ## Interactive shell in the GR00T image, NFS mounted
 	docker run --rm -it --platform linux/amd64 --gpus all \
