@@ -19,8 +19,11 @@ scripted policy client shaped like groot/policy_client.PolicyClient, and
 * the per-episode JSON, the mp4 with the instruction overlay, summary.json
   (flat vs subgoal per instruction, latency, VRAM from measurements only);
 * the replay policy (`replay:<dataset root>`, replay_policy.py): a harvest's
-  recorded actions stepped position-only in chunks, its scenes, the per-joint
-  tracking error against the recorded states, the dataset loader;
+  recorded actions stepped in chunks, its scenes, the per-joint tracking error
+  against the recorded states, the dataset loader;
+* the drive: every command carries a velocity target (the client's own, else
+  the difference of consecutive chunk rows), `Z1_BRAIN_FEEDFORWARD=none` is the
+  old position-only path, and why it matters on a PD drive;
 * the `--dry-run` CLI; the Kit-side file, Dockerfile and Makefile as text.
 
 THIS IS NOT A PHYSICS OR A MODEL RESULT: the fake scene has no contact forces
@@ -1008,7 +1011,7 @@ def test_replay_policy_is_configured_by_its_prefix_and_runs_the_flat_arm_only():
 
 
 def test_replay_feeds_the_recorded_actions_position_only_in_chunks():
-    dataset, cfg = _harvest(), _replay_cfg()
+    dataset, cfg = _harvest(), _replay_cfg(feedforward="none")
     env = SpyEnv(cfg.camera_res)
     record, client = _replay_episode(cfg, dataset, env)
     episode = dataset.episodes[0]
@@ -1022,8 +1025,9 @@ def test_replay_feeds_the_recorded_actions_position_only_in_chunks():
     assert len(env.commands) == 300
     assert np.allclose(np.stack(env.commands), np.clip(episode.action, lower, upper), atol=1e-7)
     assert np.ptp(episode.action[:, 6]) > 0.1, "the jaw command is part of what is replayed"
-    # ... and NONE carried a velocity: the path a served checkpoint takes
+    # ... and with Z1_BRAIN_FEEDFORWARD=none NONE carried a velocity (the drive before t_f1165fcc)
     assert env.velocities == [None] * 300
+    assert record["feedforward"] == "none" and record["feedforward_peak_rad_s"] is None
     assert record["steps"] == 300 and record["chunk_requests"] == math.ceil(300 / 8) == client.requests
     # the same commands in the same (kinematic) scene: the expert's result and states come back
     assert record["outcome"] == loop.SUCCESS and episode.expert_success
@@ -1031,6 +1035,182 @@ def test_replay_feeds_the_recorded_actions_position_only_in_chunks():
     assert track["dataset_episode_index"] == episode.dataset_index and track["frames_compared"] == 300
     assert track["joints"] == z1_urdf.joint_names(True) and len(track["tracking_error_max_rad"]) == 7
     assert track["tracking_error_max_rad_all"] < 1e-6 and track["cube_error_max_m"] < 1e-6
+    # the whole per-frame trace is in the record, frames x joints
+    trace = np.asarray(track["tracking_error_by_frame_rad"])
+    assert trace.shape == (300, 7) and float(trace.max()) == round(track["tracking_error_max_rad_all"], 4)
+
+
+# ------------------------------------------------ the drive: velocity feedforward
+class RateSpy(SpyEnv):
+    """Also remembers the velocity the HARVEST sent (fake_harvest steps this env too)."""
+
+
+def _harvest_with_rates(episodes=1):
+    env = RateSpy(RES)
+    dataset = rp.fake_harvest(episodes, 300, 30, env=env)
+    first = dataset.episodes[0].dataset_index
+    return dataset, np.stack(env.velocities[first * 300:(first + 1) * 300]).astype(np.float64)
+
+
+def test_difference_rates_is_the_backward_difference_capped_and_chunk_aware():
+    rows = np.array([[0.0, 1.0], [0.1, 1.0], [0.3, 0.9]])
+    rates = el.difference_rates(rows, 10)
+    assert rates.dtype == np.float32 and rates.shape == rows.shape
+    assert np.allclose(rates[1:], [[1.0, 0.0], [2.0, -1.0]], atol=1e-6)
+    assert np.allclose(rates[0], rates[1]), "row 0 takes the chunk's own first difference, not a jump from the last chunk"
+    assert np.allclose(el.difference_rates(rows, 10, previous=[9.0, 9.0])[0], rates[1])
+    # one row: the difference to the last command applied, or nothing to difference
+    assert np.allclose(el.difference_rates(rows[:1], 10, previous=[-0.1, 1.0]), [[1.0, 0.0]], atol=1e-6)
+    assert np.array_equal(el.difference_rates(rows[:1], 10), np.zeros((1, 2), np.float32))
+    # capped at the URDF's joint velocity limit, and a non-finite row never sets a rate
+    wild = el.difference_rates(np.array([[0.0], [5.0], [np.nan], [0.0]]), 30)
+    assert wild.max() == np.float32(el.FEEDFORWARD_MAX_RAD_S) and np.isfinite(wild).all()
+    assert wild[2, 0] == 0.0 and wild[3, 0] == 0.0
+    limits = [float(j.find("limit").get("velocity")) for j in
+              __import__("xml.etree.ElementTree", fromlist=["x"]).parse(HERE / "assets" / "z1" / "z1.urdf").iter("joint")
+              if j.find("limit") is not None and j.find("limit").get("velocity")]
+    assert limits and min(limits) == el.FEEDFORWARD_MAX_RAD_S, "the cap is the URDF's velocity limit"
+    assert el.resolve_feedforward("X", None) == el.resolve_feedforward("X", " Difference ") == "difference"
+    assert el.resolve_feedforward("X", "none") == "none" and _raises(ValueError, el.resolve_feedforward, "X", "pid")
+
+
+def test_feedforward_is_configured_and_defaults_to_the_difference():
+    assert loop.resolve_config({}).feedforward == "difference" == loop.BrainConfig().feedforward
+    assert loop.resolve_config({"Z1_BRAIN_FEEDFORWARD": "none"}).feedforward == "none"
+    assert _raises(ValueError, loop.resolve_config, {"Z1_BRAIN_FEEDFORWARD": "velocity"})
+    for cfg, word in ((_replay_cfg(), "difference of consecutive chunk rows"),
+                      (_replay_cfg(feedforward="none"), "position-only"),
+                      (loop.resolve_config({}), "expert's own velocity feedforward")):
+        said: list[str] = []
+        loop.describe(cfg, log=said.append, replay=_harvest() if cfg.policy_kind == "replay" else None)
+        assert any(x.startswith("drive:") and word in x for x in said), (word, said)
+
+
+def test_replay_sends_the_harvests_velocity_feedforward_rebuilt_from_the_chunks():
+    """The fix for REPLAY-FAILS (t_917e27b0): the harvest sent position + the
+    reference's rate and recorded the position; the runner now rebuilds the rate
+    from consecutive rows, so the drives are handed what the harvest handed them."""
+    dataset, sent = _harvest_with_rates()
+    cfg = _replay_cfg()
+    env = SpyEnv(cfg.camera_res)
+    record, _ = _replay_episode(cfg, dataset, env)
+    episode = dataset.episodes[0]
+    assert record["feedforward"] == "difference" and record["outcome"] == loop.SUCCESS
+    assert all(v is not None and np.asarray(v).shape == (7,) for v in env.velocities) and len(env.velocities) == 300
+    rebuilt = np.stack(env.velocities).astype(np.float64)
+    # exactly the backward difference of the commands inside a chunk ...
+    lower, upper = (np.asarray(x, dtype=np.float32) for x in loop.joint_limits())
+    commands = np.clip(episode.action, lower, upper).astype(np.float64)
+    inside = np.arange(300) % cfg.n_action_steps != 0
+    assert np.allclose(rebuilt[inside], ((commands[1:] - commands[:-1]) * cfg.fps)[inside[1:]], atol=1e-4)
+    # ... the chunk's first row repeats its second (no cross-chunk difference)
+    assert np.allclose(rebuilt[~inside], rebuilt[np.flatnonzero(~inside) + 1], atol=1e-6)
+    # ... and that IS the harvest's feedforward wherever the expert moved fast (its joint
+    # integral is frozen there, so command rate == reference rate); the jaw has no integral.
+    # (The integral reads the PREVIOUS frame's rate, so "fast" is this frame and the one before.)
+    speedy = np.abs(sent[:, :6]).max(axis=1) > ppt.JOINT_I_MAX_RATE_RAD_S
+    fast = speedy & np.roll(speedy, 1) & inside
+    assert fast.sum() > 20, fast.sum()
+    assert np.abs(rebuilt[fast] - sent[fast]).max() < 1e-4, np.abs(rebuilt[fast] - sent[fast]).max()
+    assert np.abs(rebuilt[inside, 6] - sent[inside, 6]).max() < 1e-3
+    # everywhere else the two differ only by the integral's own (slow) rate
+    assert np.abs(rebuilt[inside] - sent[inside]).max() <= pt.JOINT_I_GAIN * pt.JOINT_I_MAX_RAD * cfg.fps
+    assert np.abs(sent).max() > 0.5, "the harvest's feedforward is not a rounding term"
+    assert record["feedforward_peak_rad_s"] == round(float(np.abs(rebuilt).max()), 4) <= el.FEEDFORWARD_MAX_RAD_S
+
+
+def test_expert_clients_own_velocity_is_passed_through_untouched():
+    cfg = _cfg(policy="expert", label="expert", arms=("flat",), frames=300, video=False)
+    env = SpyEnv(cfg.camera_res)
+    client = loop.ExpertClient(env, cfg)
+    randomization = loop.sample(cfg, 0)
+    seen: list = []
+    real = client.get_action
+
+    def get_action(observation):
+        action, meta = real(observation)
+        seen.extend(meta["velocity"][:cfg.n_action_steps])
+        return action, meta
+
+    client.get_action = get_action
+    for mode in ("difference", "none"):
+        cfg.feedforward = mode
+        seen.clear(), env.velocities.clear()
+        record = loop.run_episode(env, client, loop.resolve_modality(client.info(), cfg), randomization, cfg, 0,
+                                  "flat", None, loop.joint_limits())
+        assert record["feedforward"] == "policy", mode
+        assert np.array_equal(np.stack(env.velocities), np.stack(seen[:300])), mode
+
+
+class RowsClient(ScriptedClient):
+    """A served policy whose chunks are consecutive slices of one table of joint commands."""
+
+    def __init__(self, rows, width: int) -> None:
+        super().__init__(horizon=width, state_keys=("joints",), action_keys=("joints",))
+        self.rows, self.width = np.asarray(rows, dtype=np.float32), width
+
+    def get_action(self, observation: dict):
+        n = len(self.requests)
+        self.requests.append({})
+        return {"joints": self.rows[n * self.width:(n + 1) * self.width][None]}, {}
+
+
+def test_a_served_chunk_gets_rates_from_its_own_rows_and_a_single_row_from_the_last_command():
+    cfg = _cfg(arms=("flat",), frames=16, n_action_steps=8, video=False)
+    ramp = np.zeros((16, 7), dtype=np.float32)
+    ramp[:, 1] = 0.5 + 0.02 * np.arange(16)             # joint2 moving 0.6 rad/s, inside its limits
+    record, env, _ = _episode(cfg, SpyEnv(cfg.camera_res), RowsClient(ramp, 8))
+    assert record["feedforward"] == "difference" and record["steps"] == 16 and record["actions_clipped"] == 0
+    rates = np.stack(env.velocities)
+    assert np.allclose(rates[:, 1], 0.6, atol=1e-4) and np.allclose(np.delete(rates, 1, axis=1), 0.0)
+    assert abs(record["feedforward_peak_rad_s"] - 0.6) < 1e-3
+    # a jump between two chunks is a position step, never a velocity spike
+    jumpy = ramp.copy()
+    jumpy[8:, 1] += 0.3
+    _, env, _ = _episode(cfg, SpyEnv(cfg.camera_res), RowsClient(jumpy, 8))
+    assert np.allclose(np.stack(env.velocities)[:, 1], 0.6, atol=1e-4)
+    # one action per request: the difference to the last command applied, zero on the first
+    one = _cfg(arms=("flat",), frames=6, n_action_steps=1, video=False)
+    _, env, _ = _episode(one, SpyEnv(one.camera_res), RowsClient(ramp, 1))
+    rates = np.stack(env.velocities)
+    assert np.allclose(rates[0], 0.0) and np.allclose(rates[1:, 1], 0.6, atol=1e-4)
+    # the same chunks with Z1_BRAIN_FEEDFORWARD=none: the old position-only drive
+    off = _cfg(arms=("flat",), frames=16, n_action_steps=8, video=False, feedforward="none")
+    alone, env, _ = _episode(off, SpyEnv(off.camera_res), RowsClient(ramp, 8))
+    assert env.velocities == [None] * 16 and alone["feedforward"] == "none"
+    # summary and tracking say which drive scored the run
+    block = el.feedforward_block(cfg, [record])
+    assert block["mode"] == "difference" and block["used"] == ["difference"] and abs(block["peak_rad_s"] - 0.6) < 1e-3
+    assert el.feedforward_block(off, [alone]) == {**block, "mode": "none", "used": ["none"], "peak_rad_s": None}
+
+
+def _pd_lag(rate_rad_s: float, feedforward: bool, stiffness=400.0, damping=40.0, inertia=1.0,
+            fps=30, substeps=4, frames=40) -> float:
+    """Worst |command - joint| of ONE joint on a PD drive (the importer's default
+    gains) following a ramp, torque = k (q* - q) + d (v* - v); semi-implicit Euler."""
+    dt, q, v, worst = 1.0 / (fps * substeps), 0.0, 0.0, 0.0
+    commands = rate_rad_s / fps * np.arange(1, frames + 1)
+    rates = el.difference_rates(commands[:, None], fps)[:, 0] if feedforward else np.zeros(frames)
+    for i, (target, rate) in enumerate(zip(commands, rates)):
+        for _ in range(substeps):
+            v += dt * (stiffness * (target - q) + damping * (float(rate) - v)) / inertia
+            q += dt * v
+        if i >= frames // 2:        # past the start-up transient: the lag the drive settles to
+            worst = max(worst, abs(target - q))
+    return worst
+
+
+def test_position_only_lags_a_moving_command_on_a_pd_drive_and_the_feedforward_removes_it():
+    """Why the fix: with no velocity target the drive's damping fights the motion
+    and the joint trails the command by ~damping/stiffness x rate (0.2 rad at the
+    2 rad/s of the expert's initial swing; 0.5-0.64 rad measured in Isaac with
+    the arm's real inertia). What is left with the feedforward is the half frame a
+    held command leads a moving joint by (rate / fps / 2 = 0.033 rad) — the
+    0.035-0.041 rad lead the harvest itself recorded on joint2. A toy joint, not
+    the Z1 — the mechanism only."""
+    alone, fed = _pd_lag(2.0, False), _pd_lag(2.0, True)
+    assert 0.15 < alone < 0.25, alone
+    assert fed < 0.05 and fed < 0.3 * alone, (fed, alone)
 
 
 def test_replay_reports_the_tracking_error_per_joint_against_the_recorded_states():
@@ -1107,7 +1287,10 @@ def test_replay_run_tracks_success_and_tracking_error():
         assert f"{loop.METRIC}_flat" in metrics and f"{loop.METRIC}_subgoal" not in metrics
         assert metrics["replay_episodes_tracked"] == 2 and metrics["replay_expert_success_rate"] == 1.0
         assert payload["tags"]["policy_kind"] == "replay" and payload["tags"]["arms"] == "flat"
-        assert payload["params"]["replay_dataset"] == REPLAY_ROOT and payload["params"]["drive"] == "position-only"
+        assert payload["params"]["replay_dataset"] == REPLAY_ROOT
+        assert payload["params"]["drive"] == "position+velocity-difference" and payload["params"]["feedforward"] == "difference"
+        assert loop.tracking_payload(_replay_cfg(tmp, feedforward="none"), summary)["params"]["drive"] == "position-only"
+        assert summary["feedforward"]["used"] == ["difference"]
         assert all(isinstance(v, (int, float)) for v in metrics.values())
         said: list[str] = []
         assert loop.report(summary, log=said.append)
@@ -1221,7 +1404,7 @@ def test_replay_dry_run_replays_a_fake_harvest_and_never_reads_the_dataset():
         assert not (Path(tmp) / "fake" / "frames.json").exists(), "nothing is planned for a replay"
         described: list[str] = []
         loop.describe(cfg, log=described.append)
-        assert any("position-only" in x for x in described) and not any("eval seed" in x for x in described)
+        assert any("velocity feedforward" in x for x in described) and not any("eval seed" in x for x in described)
 
 
 # --------------------------------------------------- the Kit side, as text
@@ -1275,6 +1458,7 @@ def test_image_make_and_wrapper_carry_the_runner():
     wrapper = (REPO / "scripts" / "isaac_brain.sh").read_text()
     for needle in ("/opt/brainstack-reasoner:ro", "/opt/brainstack-groot:ro", "plan_frames.py", "groot_serve.sh",
                    "Z1_BRAIN_PHASE=frames", "Z1_BRAIN_PHASE=run", "BRAIN_TRACKING", "replay:",
+                   "--feedforward", "Z1_BRAIN_FEEDFORWARD=",
                    "replay_tracking_error_max_rad"):
         assert needle in wrapper, needle
     assert "replay:" in makefile

@@ -333,6 +333,96 @@ def test_expert_with_the_gripper_commands_seven_joints():
     assert commands[:, 6].min() < -0.5 and commands[-1, 6] == 0.0   # the jaw gesture
 
 
+# ------------------------------------------------- the drive: velocity feedforward
+class RateEnv(ToyEnv):
+    """The toy scene, remembering the velocity target each step was handed."""
+
+    def __init__(self, **kw) -> None:
+        super().__init__(**kw)
+        self.velocities = []
+
+    def step(self, positions, velocities):
+        self.velocities.append(None if velocities is None else np.asarray(velocities).copy())
+        return super().step(positions, velocities)
+
+
+class RampPolicy(HoldPolicy):
+    """A checkpoint-shaped policy: joint2 ramps `step` rad per frame, no velocity returned."""
+
+    def __init__(self, step: float = 0.02, jump_at: int | None = None) -> None:
+        super().__init__()
+        self.step, self.jump_at = step, jump_at
+
+    def act(self, i, obs):
+        action = np.zeros(self.n, dtype=np.float32)
+        action[1] = 0.5 + self.step * i + (9.0 if self.jump_at is not None and i >= self.jump_at else 0.0)
+        return action, None
+
+
+def test_feedforward_knob_defaults_to_the_difference():
+    assert loop.resolve_config({}).feedforward == "difference" == loop.EvalConfig().feedforward
+    assert loop.resolve_config({"Z1_EVAL_FEEDFORWARD": "NONE"}).feedforward == "none"
+    try:
+        loop.resolve_config({"Z1_EVAL_FEEDFORWARD": "velocity"})
+    except ValueError as exc:
+        assert "Z1_EVAL_FEEDFORWARD" in str(exc)
+    else:
+        raise AssertionError("an unknown feedforward mode must be rejected")
+
+
+def test_checkpoint_commands_carry_the_difference_to_the_previous_command():
+    """A served checkpoint returns positions only (`RemotePolicy.act` -> velocity
+    None). The harvest it was trained on drove position + the reference's rate, so
+    the loop sends the command's own rate: (command[t] - command[t-1]) * fps."""
+    cfg = _cfg()
+    env = RateEnv()
+    record = loop.run_episode(env, RampPolicy(), _sample(), cfg, 0, False, _limits())
+    rates = np.stack(env.velocities)
+    assert rates.shape == (FRAMES, 6) and rates.dtype == np.float32
+    assert np.allclose(rates[0], 0.0), "nothing to difference on the first frame"
+    assert np.allclose(rates[1:, 1], 0.02 * cfg.fps, atol=1e-4) and np.allclose(np.delete(rates, 1, axis=1), 0.0)
+    assert record["feedforward"] == "difference" and abs(record["feedforward_peak_rad_s"] - 0.6) < 1e-3
+    # the rate is of what was COMMANDED (clipped), and never above the joint velocity limit
+    env = RateEnv()
+    loop.run_episode(env, RampPolicy(jump_at=5), _sample(), cfg, 0, False, _limits())
+    rates, commands = np.stack(env.velocities), np.stack(env.commands)
+    assert np.allclose(rates[1:, 1], np.clip((commands[1:, 1] - commands[:-1, 1]) * cfg.fps,
+                                             -loop.FEEDFORWARD_MAX_RAD_S, loop.FEEDFORWARD_MAX_RAD_S), atol=1e-4)
+    assert rates.max() == np.float32(loop.FEEDFORWARD_MAX_RAD_S) and np.allclose(rates[7:], 0.0)
+    # Z1_EVAL_FEEDFORWARD=none: the position-only drive, as before
+    off = _cfg(feedforward="none")
+    env = RateEnv()
+    record = loop.run_episode(env, RampPolicy(), _sample(), off, 0, False, _limits())
+    assert env.velocities == [None] * FRAMES
+    assert record["feedforward"] == "none" and record["feedforward_peak_rad_s"] is None
+
+
+def test_expert_keeps_its_own_velocity_whatever_the_knob_says():
+    """`make isaac.eval --policy expert` is driven exactly as before: the expert's
+    own feedforward reaches the drives untouched, in both modes."""
+    runs = {}
+    for mode in ("difference", "none"):
+        cfg = _cfg(feedforward=mode)
+        env, policy = RateEnv(), loop.ExpertPolicy(False, cfg.frames, cfg.fps)
+        sent = []
+        act = policy.act
+
+        def spy(i, obs, act=act, sent=sent):
+            action, velocity = act(i, obs)
+            sent.append(velocity.copy())
+            return action, velocity
+
+        policy.act = spy
+        record = loop.run_episode(env, policy, _sample(), cfg, 0, False, _limits())
+        assert record["feedforward"] == "policy" and record["outcome"] == loop.SUCCESS, mode
+        assert np.array_equal(np.stack(env.velocities), np.stack(sent)), mode
+        runs[mode] = (np.stack(env.commands), np.stack(env.velocities), record["final_goal_distance_m"])
+    for a, b in zip(runs["difference"], runs["none"]):
+        assert np.array_equal(a, b), "the expert's run does not depend on the knob"
+    summary = loop.summarize(_cfg(), [record], gripper=False)
+    assert summary["feedforward"]["mode"] == "difference" and summary["feedforward"]["used"] == ["policy"]
+
+
 # ------------------------------------------------------------------ scoring
 def test_success_is_the_last_frame_within_push_tasks_tolerance():
     tol = pt.SUCCESS_TOL_M
@@ -472,7 +562,9 @@ def test_tracking_payload_schema_and_tags():
                             "sim_push_policy_failures": 0, "sim_push_harness_failures": 1,
                             "sim_push_mean_final_distance_m": 0.01}
     assert set(t["params"]) == {"policy_path", "episodes", "frames", "fps", "eval_seed_index",
-                                "run_seed", "gripper", "success_tol_m", "output", "closed_loop"}
+                                "run_seed", "gripper", "success_tol_m", "output", "closed_loop",
+                                "feedforward"}
+    assert t["params"]["feedforward"] == "difference"
     assert t["params"]["policy_path"] == cfg.policy and t["params"]["gripper"] == "false"
     assert all(isinstance(v, (int, float)) for v in t["metrics"].values())
 

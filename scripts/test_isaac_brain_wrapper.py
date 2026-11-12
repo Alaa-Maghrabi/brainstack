@@ -226,6 +226,7 @@ class WrapperTest(unittest.TestCase):
             "--output", "/checkpoints/isaac/brain/mine", "--overwrite", "--label", "mine", "--no-video",
             "--camera-res", "640x480", "--image-res", "224x224", "--physics-device", "cpu",
             "--inject-blank", "1:20", "--start-frame-tol", "4", "--max-new-tokens", "256",
+            "--feedforward", "none",
             "--run-name", "my-run", FAKE_TRACKING=payload(split="shift", policy="mine"))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         want = {"Z1_BRAIN_SPLIT": "shift", "Z1_BRAIN_EPISODES": "3", "Z1_BRAIN_SEED": "2",
@@ -234,7 +235,8 @@ class WrapperTest(unittest.TestCase):
                 "Z1_BRAIN_OUTPUT": "/checkpoints/isaac/brain/mine", "Z1_BRAIN_OVERWRITE": "1",
                 "Z1_BRAIN_POLICY_LABEL": "mine", "Z1_BRAIN_VIDEO": "0", "Z1_BRAIN_CAMERA_RES": "640x480",
                 "Z1_BRAIN_IMAGE_RES": "224x224", "Z1_BRAIN_PHYSICS_DEVICE": "cpu",
-                "Z1_BRAIN_INJECT_BLANK": "1:20", "Z1_BRAIN_START_FRAME_TOL": "4"}
+                "Z1_BRAIN_INJECT_BLANK": "1:20", "Z1_BRAIN_START_FRAME_TOL": "4",
+                "Z1_BRAIN_FEEDFORWARD": "none"}
         for phase in ("frames", "run"):
             envs = self.envs(phase)
             for k, v in want.items():

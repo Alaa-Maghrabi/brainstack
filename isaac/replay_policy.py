@@ -8,14 +8,18 @@ resets the scene to the randomization the harvest stored for it
 (`meta/brainstack_domain_randomization.jsonl`, the dict the harvest applied) and
 asks this client for chunks exactly as it asks GR00T: the reply is the next
 `n_action_steps` recorded `action` rows and NO velocity, so every row goes
-through `brain_loop.run_episode`'s `env.step(clipped, None)` — position-only.
+through `brain_loop.run_episode` as a served checkpoint's does — with the
+runner's own velocity feedforward (the difference of consecutive rows,
+`Z1_BRAIN_FEEDFORWARD=difference`, the default) or position-only (`none`).
 
 Why it exists: the harvest drove the joints with the expert's position command
 PLUS a velocity feedforward and recorded only the position
-(`z1_harvest.record_episode`); a served policy is stepped position-only. If the
+(`z1_harvest.record_episode`); a served policy returns positions. If the
 recorded commands do not reproduce the recorded states (and the expert's
 success) through this path, the harness is where a learned policy loses, not
-the policy. Two numbers answer it, both tracked:
+the policy. Position-only it did not: 9/12 placed, joint2 0.64 rad behind at
+frame 26 (t_917e27b0) — which is why the runner now rebuilds the feedforward.
+Two numbers answer it, both tracked:
 
 * the success rate of the replay, over episodes the expert itself placed;
 * per joint, |measured position after frame t - recorded `observation.state[t]`|
@@ -23,6 +27,8 @@ the policy. Two numbers answer it, both tracked:
   `action[t]`, and so does the runner.
 
 This is a measurement tool: it changes nothing about how the joints are driven.
+The per-frame error of every episode is in its record
+(`policy_info.tracking_error_by_frame_rad`, frames x joints).
 
 Isaac-free. Reading a dataset from disk needs pyarrow (in the Isaac image);
 `fake_harvest` builds one in memory from the kinematic fake scene for the dry
@@ -192,7 +198,7 @@ class ReplayClient:
     `observe(step, measurement)` (the scene after each applied action).
 
     A chunk is the next `n_action_steps` recorded rows; its meta carries no
-    velocity, so the runner steps it position-only like a served checkpoint's.
+    velocity, so the runner drives it exactly as it drives a served checkpoint's.
     """
 
     def __init__(self, dataset: ReplayDataset, n_action_steps: int, language_key: str) -> None:
@@ -263,6 +269,9 @@ class ReplayClient:
             tracking_error_max_rad_all=float(errors.max()),
             tracking_error_mean_rad_all=float(errors.mean()),
             worst_frame=int(np.argmax(errors.max(axis=1))),
+            # The whole trace, frames x joints: where along the episode the
+            # replay left the recording, not only by how much.
+            tracking_error_by_frame_rad=np.round(errors, 4).tolist(),
             # |command - measured|: how far the drives sat off their targets in
             # the replay, beside the same figure from the recorded episode.
             command_error_mean_rad=[float(v) for v in commands.mean(axis=0)],

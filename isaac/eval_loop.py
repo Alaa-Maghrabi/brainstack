@@ -69,6 +69,58 @@ DEFAULT_OUTPUT_ROOT = "/checkpoints/isaac/eval"
 RESET_FRAME = -1   # `blank_frame_at` when the frame after the reset was the blank one
 
 
+# -- velocity feedforward -------------------------------------------------------
+# The harvest drives every frame with the expert's position command PLUS the
+# reference's rate as the drive's velocity target, and records the position only
+# (z1_harvest.record_episode). A policy trained on those actions returns
+# positions; stepped with no velocity target the default drives (stiffness 400,
+# damping 40) lag a moving command by ~damping/stiffness x rate — 0.5-0.64 rad
+# on joint2 in the measured replay (t_917e27b0, MLflow f836da5b). So the runner
+# rebuilds the rate from the commands themselves: `difference` (default) or
+# `none` (the old position-only drive, kept for comparison).
+FEEDFORWARD_DIFFERENCE, FEEDFORWARD_NONE, FEEDFORWARD_POLICY = "difference", "none", "policy"
+FEEDFORWARD_MODES = (FEEDFORWARD_DIFFERENCE, FEEDFORWARD_NONE)
+# The Z1 URDF's joint velocity limit: one bad command (a jump between two
+# chunks) cannot ask the drives for more than the joints may do.
+FEEDFORWARD_MAX_RAD_S = 3.1415
+
+
+def resolve_feedforward(name: str, text: str | None) -> str:
+    """`Z1_*_FEEDFORWARD` -> a mode; ValueError on anything else."""
+    mode = (text or "").strip().lower() or FEEDFORWARD_DIFFERENCE
+    if mode not in FEEDFORWARD_MODES:
+        raise ValueError(f"{name}={mode!r}: expected one of {FEEDFORWARD_MODES}")
+    return mode
+
+
+def difference_rates(rows, fps: int, previous=None, limit: float = FEEDFORWARD_MAX_RAD_S) -> np.ndarray:
+    """Joint rates (rad/s) for a run of consecutive position commands
+    `rows` (k, n), one per frame at `fps`: the backward difference
+    `(rows[t] - rows[t-1]) * fps`, which is what the experts send as
+    `velocity` (`(q_ref - ref_prev) / dt`).
+
+    Row 0 has no earlier row in the chunk: it takes the chunk's own first
+    difference (so a jump between two predicted chunks is not turned into a
+    velocity spike), or, for a single row, the difference to `previous` (the
+    last command applied), or zero at the start of an episode. Clipped to
+    +-`limit`."""
+    rows = np.asarray(rows, dtype=np.float64)
+    rates = np.zeros_like(rows)
+    if len(rows) > 1:
+        rates[1:] = (rows[1:] - rows[:-1]) * float(fps)
+        rates[0] = rates[1]
+    elif len(rows) == 1 and previous is not None:
+        rates[0] = (rows[0] - np.asarray(previous, dtype=np.float64)) * float(fps)
+    rates[~np.isfinite(rates)] = 0.0   # a non-finite command ends the episode; it never sets a rate
+    return np.clip(rates, -limit, limit).astype(np.float32)
+
+
+def feedforward_source(mode: str, given: bool) -> str:
+    """Where an episode's velocity targets came from: the policy's own
+    (`policy`, the scripted experts), the commands' difference, or none."""
+    return FEEDFORWARD_POLICY if given else mode
+
+
 class PolicyUnavailable(RuntimeError):
     """The policy could not be asked (server down, timeout, refused observation).
     The harness's fault, not the policy's: the episode is a harness failure."""
@@ -98,6 +150,7 @@ class EvalConfig:
     inject_blank: dict = field(default_factory=dict)   # {episode: frame} — fault injection
     camera_res: tuple = (512, 512)
     image_res: tuple = (256, 256)
+    feedforward: str = FEEDFORWARD_DIFFERENCE   # velocity target for a policy that returns none
 
     @property
     def policy_kind(self) -> str:
@@ -190,6 +243,7 @@ def resolve_config(environ=None) -> EvalConfig:
         inject_blank=parse_inject_blank(environ.get("Z1_EVAL_INJECT_BLANK")),
         camera_res=parse_res(get("Z1_EVAL_CAMERA_RES", "512x512")),
         image_res=parse_res(get("Z1_EVAL_IMAGE_RES", "256x256")),
+        feedforward=resolve_feedforward("Z1_EVAL_FEEDFORWARD", environ.get("Z1_EVAL_FEEDFORWARD")),
     )
     cfg.output = get("Z1_EVAL_OUTPUT") or default_output(cfg)
     return cfg
@@ -396,6 +450,10 @@ def run_episode(env, policy, randomization: dict, cfg: EvalConfig, episode: int,
     succeeds when cube_0 is within `SUCCESS_TOL_M` of the goal at the LAST one
     (`next.success` on the final frame). A blank camera frame ends it at once
     as a harness failure — the policy never sees a frame that is not the scene.
+
+    The drives get a velocity target with every position command, as in the
+    harvest: the policy's own when it returns one (the expert), else the
+    difference to the previous command (`cfg.feedforward`, `difference_rates`).
     """
     goal = randomization["goal"]["position_m"]
     n = 7 if gripper else 6
@@ -408,9 +466,11 @@ def run_episode(env, policy, randomization: dict, cfg: EvalConfig, episode: int,
         "min_goal_distance_m": None, "ever_within_tolerance": False,
         "video": None, "video_frames": 0, "video_codec": None,
         "policy_ms_mean": None, "policy_ms_max": None, "policy_info": {},
+        "feedforward": None, "feedforward_peak_rad_s": None,
         "randomization": randomization,
     }
     env_states, latencies = [], []
+    previous, peak_rate = None, 0.0   # last command applied; largest velocity target sent
     t0 = time.perf_counter()
 
     def finish(outcome: str, reason: str | None = None, detail: str | None = None) -> dict:
@@ -472,6 +532,13 @@ def run_episode(env, policy, randomization: dict, cfg: EvalConfig, episode: int,
             return finish(POLICY_FAILURE, INVALID_ACTION, f"frame {i}: non-finite action")
         clipped = np.clip(action, lower, upper)
         record["actions_clipped"] += int(not np.array_equal(clipped, action))
+        record["feedforward"] = feedforward_source(cfg.feedforward, velocity is not None)
+        if velocity is None and cfg.feedforward == FEEDFORWARD_DIFFERENCE:
+            velocity = difference_rates(clipped[None], cfg.fps, previous)[0]
+        previous = clipped
+        if velocity is not None:
+            peak_rate = max(peak_rate, float(np.abs(velocity).max()))
+            record["feedforward_peak_rad_s"] = round(peak_rate, 4)
 
         frame, measurement = env.step(clipped, velocity)
         env_states.append(environment_state(measurement, goal))
@@ -511,6 +578,7 @@ def summarize(cfg: EvalConfig, records: list, gripper: bool, wall_s: float = 0.0
         "fps": cfg.fps,
         "gripper": bool(gripper),
         "success_tol_m": pt.SUCCESS_TOL_M,
+        "feedforward": feedforward_block(cfg, records),
         "counts": {**counts, "scored": scored},
         METRIC: (counts[SUCCESS] / scored) if scored else None,
         "mean_final_goal_distance_m": float(np.mean(finals)) if finals else None,
@@ -526,6 +594,18 @@ def summarize(cfg: EvalConfig, records: list, gripper: bool, wall_s: float = 0.0
     }
     summary["tracking"] = tracking_payload(cfg, summary)
     return summary
+
+
+def feedforward_block(cfg, records: list) -> dict:
+    """How the drives' velocity targets were made in this run: the configured
+    mode and what the episodes actually used (`policy` when the policy sent its
+    own, as the scripted experts do)."""
+    used = sorted({r["feedforward"] for r in records if r.get("feedforward")})
+    peaks = [r["feedforward_peak_rad_s"] for r in records if r.get("feedforward_peak_rad_s") is not None]
+    return {"mode": cfg.feedforward, "used": used, "max_rad_s": FEEDFORWARD_MAX_RAD_S,
+            "peak_rad_s": max(peaks) if peaks else None,
+            "rule": "velocity target = the policy's own, else (command[t] - command[t-1]) * fps "
+                    "clipped to max_rad_s (difference), else none (position-only)"}
 
 
 def tracking_payload(cfg: EvalConfig, summary: dict) -> dict:
@@ -552,7 +632,7 @@ def tracking_payload(cfg: EvalConfig, summary: dict) -> dict:
                    "frames": cfg.frames, "fps": cfg.fps, "eval_seed_index": cfg.seed_index,
                    "run_seed": cfg.run_seed, "gripper": str(bool(summary["gripper"])).lower(),
                    "success_tol_m": pt.SUCCESS_TOL_M, "output": cfg.output,
-                   "closed_loop": "true"},
+                   "closed_loop": "true", "feedforward": cfg.feedforward},
     }
 
 
@@ -644,9 +724,13 @@ def describe(cfg: EvalConfig, log=print) -> None:
         f"Z1_EVAL_SEED, namespace >= {dr.EVAL_SEED_BASE}, never a harvest seed)")
     if cfg.policy_kind == EXPERT:
         log("policy: the scripted PushExpert, in-process (the harness check)")
+        log("drive: position + the expert's own velocity feedforward (Z1_EVAL_FEEDFORWARD does not apply)")
     else:
         log(f"policy: LeRobot checkpoint served at {cfg.policy_host}:{cfg.policy_port} "
             "(smolvla_server.py in the lerobot image)")
+        log("drive: position + velocity feedforward from consecutive commands (Z1_EVAL_FEEDFORWARD=difference)"
+            if cfg.feedforward == FEEDFORWARD_DIFFERENCE else
+            "drive: position-only, no velocity feedforward (Z1_EVAL_FEEDFORWARD=none)")
     log(f"gripper: {'on (Z1_GRIPPER)' if cfg.gripper_flag else 'off unless the checkpoint state dim is 7'}")
     log(f"camera: {cfg.camera_res[0]}x{cfg.camera_res[1]} render, policy image "
         f"{cfg.image_res[0]}x{cfg.image_res[1]}, mp4 per episode: {'yes' if cfg.video else 'no'}")

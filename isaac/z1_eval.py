@@ -49,6 +49,9 @@ Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
                             aborts the episode (2)
     Z1_EVAL_INJECT_BLANK    "EPISODE:FRAME,..." — replace that readback with a black
                             frame, to exercise the harness-failure path (-1 = the reset)
+    Z1_EVAL_FEEDFORWARD     difference | none: the drives' velocity target for a checkpoint's
+                            position commands (default difference = command[t] - command[t-1]
+                            times fps, as the harvest sent the expert's rate; none = position-only)
     Z1_EVAL_CAMERA_RES      render + mp4 size, WxH (default 512x512)
     Z1_EVAL_IMAGE_RES       policy image size, WxH (default 256x256, the harvest's)
     Z1_EVAL_PHYSICS_DEVICE  cuda:0 (default) | cpu

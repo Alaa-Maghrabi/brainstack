@@ -26,6 +26,7 @@
 #                          [--no-video] [--camera-res WxH] [--image-res WxH]
 #                          [--physics-device cuda:0|cpu] [--mesh-root DIR]
 #                          [--inject-blank EP:FRAME,...] [--port 8604]
+#                          [--feedforward difference|none]
 #                          [--phase frames|plan|run|all] [--timeout SEC] [--attempts N]
 #                          [--dry-run]
 #
@@ -33,11 +34,15 @@
 #   no GR00T server, the harness check. A checkpoint path is served by step 3.
 # --policy replay:<dataset root> (a container path under /data, e.g.
 #   replay:/data/lerobot/brainstack/z1_sim_pickplace_v0) feeds a pick-and-place
-#   harvest's OWN recorded actions back through the runner, position-only and in
-#   chunks, exactly as a served checkpoint's are: the first --episodes N (default
+#   harvest's OWN recorded actions back through the runner, in chunks, exactly as
+#   a served checkpoint's are: the first --episodes N (default
 #   10) episodes the expert placed, each reset to its stored randomization. Flat
 #   arm only, no plan, no server. Tracked: sim_pick_place_success_rate_flat and
 #   replay_tracking_error_{max,mean}_rad (+ per joint) against the recorded states.
+# --feedforward difference (default) sends every position command with a velocity
+#   target = the difference of consecutive chunk rows x fps, as the harvest sent
+#   the expert's reference rate; none = position-only (the drive before t_f1165fcc:
+#   it lags a moving command, replay 9/12). The expert stub sends its own.
 # --per-instruction N (default 5) runs the first seeded episodes that hold at least
 #   N of EVERY instruction (the instruction is part of each episode's seeded draw,
 #   so the total is a little over 2N); --episodes N runs exactly N instead.
@@ -90,6 +95,7 @@ IMAGE_RES="${Z1_BRAIN_IMAGE_RES:-}"
 PHYSICS_DEVICE="${Z1_BRAIN_PHYSICS_DEVICE:-}"
 INJECT_BLANK="${Z1_BRAIN_INJECT_BLANK:-}"
 START_FRAME_TOL="${Z1_BRAIN_START_FRAME_TOL:-}"
+FEEDFORWARD="${Z1_BRAIN_FEEDFORWARD:-}"
 MESH_ROOT="${Z1_MESH_ROOT:-}"
 MAX_NEW_TOKENS="${Z1_BRAIN_MAX_NEW_TOKENS:-512}"
 RUN_NAME="${Z1_BRAIN_RUN_NAME:-}"
@@ -128,17 +134,19 @@ while [[ $# -gt 0 ]]; do
         --mesh-root)  MESH_ROOT="${2:-}"; shift 2 ;;
         --inject-blank) INJECT_BLANK="${2:-}"; shift 2 ;;
         --start-frame-tol) START_FRAME_TOL="${2:-}"; shift 2 ;;
+        --feedforward) FEEDFORWARD="${2:-}"; [[ -n "$FEEDFORWARD" ]] || FEEDFORWARD=invalid; shift 2 ;;
         --port)       PORT="${2:-}"; shift 2 ;;
         --phase)      PHASE="${2:-}"; shift 2 ;;
         --timeout)    TIMEOUT="${2:-}"; shift 2 ;;
         --attempts)   ATTEMPTS="${2:-}"; shift 2 ;;
         --dry-run)    DRY_RUN=1; shift ;;
-        -h|--help)    sed -n '2,56p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,61p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
 case "$SPLIT" in id|shift) ;; *) echo "--split must be id or shift, got '$SPLIT'" >&2; exit 2 ;; esac
+case "$FEEDFORWARD" in ""|difference|none) ;; *) echo "--feedforward must be difference or none, got '$FEEDFORWARD'" >&2; exit 2 ;; esac
 case "$PHASE" in frames|plan|run|all) ;; *) echo "--phase must be frames, plan, run or all, got '$PHASE'" >&2; exit 2 ;; esac
 [[ -n "$POLICY" ]] || { echo "--policy needs 'expert', a checkpoint path or replay:<dataset root>" >&2; exit 2; }
 case "$POLICY" in expert) kind=expert ;; replay:*) kind=replay ;; *) kind=checkpoint ;; esac
@@ -236,6 +244,7 @@ envs=("Z1_BRAIN_POLICY=$POLICY" "Z1_BRAIN_POLICY_LABEL=$LABEL" "Z1_BRAIN_ARMS=$A
 [[ -n "$PHYSICS_DEVICE" ]] && envs+=("Z1_BRAIN_PHYSICS_DEVICE=$PHYSICS_DEVICE")
 [[ -n "$INJECT_BLANK" ]] && envs+=("Z1_BRAIN_INJECT_BLANK=$INJECT_BLANK")
 [[ -n "$START_FRAME_TOL" ]] && envs+=("Z1_BRAIN_START_FRAME_TOL=$START_FRAME_TOL")
+[[ -n "$FEEDFORWARD" ]] && envs+=("Z1_BRAIN_FEEDFORWARD=$FEEDFORWARD")
 [[ "$kind" == checkpoint ]] && envs+=("Z1_BRAIN_POLICY_HOST=127.0.0.1" "Z1_BRAIN_POLICY_PORT=$PORT"
                                        "Z1_BRAIN_POLICY_WAIT=$READY_TIMEOUT")
 
@@ -298,6 +307,7 @@ server_log="${log%.log}_server.log"
 echo "brain:   policy=$POLICY ($kind) arms=$ARMS split=$SPLIT $count_say frames=${FRAMES:-<300>} seed index=$SEED"
 echo "output:  $OUTPUT  (frames.json, plans.json, episodes/, videos/, summary.json)"
 echo "phase:   $PHASE"
+[[ "$kind" != expert ]] && echo "drive:   position + velocity feedforward '${FEEDFORWARD:-difference}' (--feedforward difference|none)"
 case "$VIDEO" in 0|false|no|off) echo "videos:  off (--no-video)" ;; *) echo "videos:  one mp4 per episode and arm, ${CAMERA_RES:-512x512} + caption strip" ;; esac
 [[ -n "$INJECT_BLANK" ]] && echo "inject:  blank frame at (episode:frame) $INJECT_BLANK — those episodes are harness failures by design"
 echo "log:     $log"
@@ -571,7 +581,7 @@ mapfile -t metric_args < <(grep -E '^--(metric|tag|param)=' <<<"$track_args")
 
 echo
 echo "closed-loop result: sim_pick_place_success_rate flat=$flat subgoal=$subgoal (split $SPLIT, policy $POLICY, models' peak VRAM $vram GiB)"
-[[ "$kind" == replay ]] && echo "replay result:      recorded actions stepped position-only — success $flat, joint tracking error vs the recorded states max $track_max rad, mean $track_mean rad"
+[[ "$kind" == replay ]] && echo "replay result:      recorded actions, feedforward ${FEEDFORWARD:-difference} — success $flat, joint tracking error vs the recorded states max $track_max rad, mean $track_mean rad"
 [[ "$harness" != 0 ]] && echo "                    $harness episode(s) were HARNESS failures (blank frame / policy server) — in neither rate"
 if [[ "$mismatches" != 0 ]]; then
     echo "WARNING: start_frame_mismatches=$mismatches — that many episodes did not start on the planned frame; the rates include them" >&2

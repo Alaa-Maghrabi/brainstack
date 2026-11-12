@@ -28,6 +28,10 @@
 #   --no-video        no per-episode mp4
 #   --inject-blank    replace the camera readback of EPISODE at FRAME with a black frame
 #                     (-1 = right after the reset): exercises the harness-failure path
+#   --feedforward     difference (default): a checkpoint's position commands go to the
+#                     drives with a velocity target = the difference to the previous
+#                     command x fps, as the harvest sent the expert's rate; none =
+#                     position-only. The expert sends its own either way.
 #   --dry-run         print the plan (config, per-episode scenes, commands); run nothing
 #
 # A blank camera frame aborts its episode as a HARNESS failure: reported, logged as
@@ -62,6 +66,7 @@ CAMERA_RES="${Z1_EVAL_CAMERA_RES:-}"
 IMAGE_RES="${Z1_EVAL_IMAGE_RES:-}"
 PHYSICS_DEVICE="${Z1_EVAL_PHYSICS_DEVICE:-}"
 INJECT_BLANK="${Z1_EVAL_INJECT_BLANK:-}"
+FEEDFORWARD="${Z1_EVAL_FEEDFORWARD:-}"
 WARMUP_BUDGET="${Z1_EVAL_WARMUP_BUDGET:-}"
 RENDER_RETRIES="${Z1_EVAL_RENDER_RETRIES:-}"
 POLICY_TIMEOUT="${Z1_EVAL_POLICY_TIMEOUT:-}"
@@ -95,11 +100,12 @@ while [[ $# -gt 0 ]]; do
         --physics-device) PHYSICS_DEVICE="${2:-}"; shift 2 ;;
         --mesh-root)  MESH_ROOT="${2:-}"; shift 2 ;;
         --inject-blank) INJECT_BLANK="${2:-}"; shift 2 ;;
+        --feedforward) FEEDFORWARD="${2:-}"; [[ -n "$FEEDFORWARD" ]] || FEEDFORWARD=invalid; shift 2 ;;
         --port)       PORT="${2:-}"; shift 2 ;;
         --timeout)    TIMEOUT="${2:-}"; shift 2 ;;
         --attempts)   ATTEMPTS="${2:-}"; shift 2 ;;
         --dry-run)    DRY_RUN=1; shift ;;
-        -h|--help)    sed -n '2,39p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,43p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -109,6 +115,7 @@ case "$SPLIT" in
     id|shift) ;;
     *) echo "--split must be id or shift, got '$SPLIT'" >&2; exit 2 ;;
 esac
+case "$FEEDFORWARD" in ""|difference|none) ;; *) echo "--feedforward must be difference or none, got '$FEEDFORWARD'" >&2; exit 2 ;; esac
 [[ -n "$POLICY" ]] || { echo "--policy needs 'expert' or a checkpoint path" >&2; exit 2; }
 [[ "$EPISODES" =~ ^[1-9][0-9]*$ ]] || { echo "--episodes must be a positive integer, got '$EPISODES'" >&2; exit 2; }
 if [[ "$POLICY" == expert ]]; then kind=expert; else kind=checkpoint; fi
@@ -130,6 +137,7 @@ envs=("Z1_EVAL_POLICY=$POLICY" "Z1_EVAL_EPISODES=$EPISODES" "Z1_EVAL_SPLIT=$SPLI
 [[ -n "$IMAGE_RES" ]] && envs+=("Z1_EVAL_IMAGE_RES=$IMAGE_RES")
 [[ -n "$PHYSICS_DEVICE" ]] && envs+=("Z1_EVAL_PHYSICS_DEVICE=$PHYSICS_DEVICE")
 [[ -n "$INJECT_BLANK" ]] && envs+=("Z1_EVAL_INJECT_BLANK=$INJECT_BLANK")
+[[ -n "$FEEDFORWARD" ]] && envs+=("Z1_EVAL_FEEDFORWARD=$FEEDFORWARD")
 [[ -n "$WARMUP_BUDGET" ]] && envs+=("Z1_EVAL_WARMUP_BUDGET=$WARMUP_BUDGET")
 [[ -n "$RENDER_RETRIES" ]] && envs+=("Z1_EVAL_RENDER_RETRIES=$RENDER_RETRIES")
 [[ -n "$POLICY_TIMEOUT" ]] && envs+=("Z1_EVAL_POLICY_TIMEOUT=$POLICY_TIMEOUT")

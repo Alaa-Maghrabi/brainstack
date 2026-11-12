@@ -36,7 +36,7 @@ Policies (Z1_BRAIN_POLICY):
 * `replay:<dataset root>` — a pick-and-place harvest's own recorded actions
   (replay_policy.py): each of the first Z1_BRAIN_EPISODES expert-successful
   episodes is reset to the randomization the harvest stored for it and its
-  `action` rows are stepped position-only, in chunks, as a checkpoint's are.
+  `action` rows are stepped in chunks, as a checkpoint's are (Z1_BRAIN_FEEDFORWARD).
   Flat arm only, no server, no plan. Reports success and the per-joint tracking
   error against the recorded `observation.state`.
 
@@ -66,6 +66,9 @@ Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
                           one key (7), two (6 + 1) or seven (1 each)
     Z1_BRAIN_START_FRAME_TOL  mean |pixel| a start frame may differ from the planned one (10)
     Z1_BRAIN_WARMUP_BUDGET / _RENDER_RETRIES / _INJECT_BLANK   as the eval's
+    Z1_BRAIN_FEEDFORWARD  difference | none: the drives' velocity target for a chunk that
+                          brings none (default difference = consecutive rows x fps, as the
+                          harvest sent the expert's rate; none = position-only)
     Z1_BRAIN_CAMERA_RES   viewer render + mp4 size, WxH   (default 512x512)
     Z1_BRAIN_IMAGE_RES    policy image size, WxH          (default 256x256, the harvest's)
     Z1_BRAIN_PHYSICS_DEVICE   cuda:0 (default) | cpu

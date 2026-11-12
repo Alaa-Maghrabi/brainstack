@@ -139,7 +139,8 @@ class WrapperTest(unittest.TestCase):
             "0", "--split", "shift", "--episodes", "4", "--seed", "2", "--frames", "90", "--fps", "15",
             "--output", "/checkpoints/isaac/eval/mine", "--overwrite", "--label", "mine", "--no-video",
             "--gripper", "--camera-res", "256x256", "--image-res", "128x128",
-            "--physics-device", "cpu", "--inject-blank", "1:5", FAKE_TRACKING=payload(split="shift"))
+            "--physics-device", "cpu", "--inject-blank", "1:5", "--feedforward", "none",
+            FAKE_TRACKING=payload(split="shift"))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         envs = self.envs()
         expected = {
@@ -147,7 +148,7 @@ class WrapperTest(unittest.TestCase):
             "Z1_EVAL_FRAMES": "90", "Z1_EVAL_FPS": "15", "Z1_EVAL_OUTPUT": "/checkpoints/isaac/eval/mine",
             "Z1_EVAL_OVERWRITE": "1", "Z1_EVAL_POLICY_LABEL": "mine", "Z1_EVAL_VIDEO": "0",
             "Z1_GRIPPER": "1", "Z1_EVAL_CAMERA_RES": "256x256", "Z1_EVAL_IMAGE_RES": "128x128",
-            "Z1_EVAL_PHYSICS_DEVICE": "cpu", "Z1_EVAL_INJECT_BLANK": "1:5"}
+            "Z1_EVAL_PHYSICS_DEVICE": "cpu", "Z1_EVAL_INJECT_BLANK": "1:5", "Z1_EVAL_FEEDFORWARD": "none"}
         for key, value in expected.items():
             self.assertEqual(envs.get(key), value, key)
         self.assertIn("--tag=split=shift", self.read("track.args").splitlines())

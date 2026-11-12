@@ -152,6 +152,8 @@ services:
       Z1_EVAL_RENDER_RETRIES: ${Z1_EVAL_RENDER_RETRIES:-2}
       # "EPISODE:FRAME,..." forces a blank frame there (a harness failure), for testing.
       Z1_EVAL_INJECT_BLANK: ${Z1_EVAL_INJECT_BLANK:-}
+      # Velocity target for a checkpoint's position commands: difference | none.
+      Z1_EVAL_FEEDFORWARD: ${Z1_EVAL_FEEDFORWARD:-difference}
       Z1_EVAL_PHYSICS_DEVICE: ${Z1_EVAL_PHYSICS_DEVICE:-cuda:0}
       Z1_MESH_ROOT: ${Z1_MESH_ROOT:-}
       Z1_GRIPPER: ${Z1_GRIPPER:-0}

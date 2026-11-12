@@ -16,7 +16,9 @@ MEANS is here, where the offline suite runs it on fakes:
   frame saved as a PNG for the reasoner, `frames.json`;
 * the episode loop (`run_episode`): camera frame + measured joints + the
   current instruction -> the policy client -> a chunk of joint commands
-  (gripper included), `n_action_steps` of it applied, one sim frame each;
+  (gripper included), `n_action_steps` of it applied, one sim frame each,
+  every command with a velocity target for the drives as in the harvest (the
+  client's own, else the difference of consecutive commands — `Z1_BRAIN_FEEDFORWARD`);
 * scoring: the scene's own detector, `pick_place_task.placed` at the LAST
   frame (cube_0 on the pad and resting) — the harvest's `next.success`;
 * outcomes: a blank camera frame, an unreachable policy or a wrongly shaped
@@ -165,6 +167,7 @@ class BrainConfig:
     state_layout: tuple = ()        # ((key, dim), ...) — only when the server's keys are ambiguous
     start_frame_tol: float = 10.0   # mean |pixel| a start frame may differ from the planned one
     start_state_tol_m: float = 0.005
+    feedforward: str = el.FEEDFORWARD_DIFFERENCE   # velocity target for a chunk that carries none
 
     @property
     def policy_kind(self) -> str:
@@ -306,6 +309,7 @@ def resolve_config(environ=None) -> BrainConfig:
         image_res=parse_res(get("Z1_BRAIN_IMAGE_RES", "256x256")),
         state_layout=parse_layout(environ.get("Z1_BRAIN_STATE_LAYOUT")),
         start_frame_tol=number("Z1_BRAIN_START_FRAME_TOL", 10.0),
+        feedforward=el.resolve_feedforward("Z1_BRAIN_FEEDFORWARD", environ.get("Z1_BRAIN_FEEDFORWARD")),
     )
     cfg.output = get("Z1_BRAIN_OUTPUT") or default_output(cfg)
     cfg.plans = get("Z1_BRAIN_PLANS")
@@ -645,6 +649,11 @@ def run_episode(env, client, modality: Modality, randomization: dict, cfg: Brain
     applied, one sim frame each. A blank camera frame ends the episode at once
     as a harness failure — the policy never sees a frame that is not the scene.
 
+    Every command goes to the drives with a velocity target, as the harvest's
+    did: the client's own (`meta["velocity"]`, the expert stub), else the
+    difference of consecutive chunk rows (`el.difference_rates`), else none
+    (`cfg.feedforward == "none"`, position-only).
+
     `plan` (the reasoner's entry for this episode) and `planned_frame` (the PNG
     it planned from) are what the start is checked against: the record carries
     the pixel and cube-pose distance to the planned start and
@@ -670,9 +679,11 @@ def run_episode(env, client, modality: Modality, randomization: dict, cfg: Brain
         "start_frame_sha256": None, "planned_frame_sha256": (plan or {}).get("start_frame_sha256"),
         "start_frame_delta": None, "start_state_delta_m": None, "start_frame_match": None,
         "video": None, "video_frames": 0, "video_codec": None, "policy_info": {},
+        "feedforward": None, "feedforward_peak_rad_s": None,
         "randomization": randomization,
     }
     env_states, latencies = [], []
+    previous, peak_rate = None, 0.0   # last command applied; largest velocity target sent
     t0 = time.perf_counter()
 
     def finish(outcome: str, reason: str | None = None, detail: str | None = None) -> dict:
@@ -757,6 +768,9 @@ def run_episode(env, client, modality: Modality, randomization: dict, cfg: Brain
         except ValueError as exc:
             return finish(HARNESS_FAILURE, ACTION_SHAPE, f"frame {step}: {exc}")
         rates = meta.get("velocity") if isinstance(meta, dict) else None
+        record["feedforward"] = el.feedforward_source(cfg.feedforward, rates is not None)
+        if rates is None and cfg.feedforward == el.FEEDFORWARD_DIFFERENCE:
+            rates = el.difference_rates(np.clip(chunk, lower, upper), cfg.fps, previous)
 
         for t in range(cfg.n_action_steps):
             if step >= cfg.frames:
@@ -766,7 +780,12 @@ def run_episode(env, client, modality: Modality, randomization: dict, cfg: Brain
                 return finish(POLICY_FAILURE, INVALID_ACTION, f"frame {step}: non-finite action")
             clipped = np.clip(command, lower, upper)
             record["actions_clipped"] += int(not np.array_equal(clipped, command))
-            frame, measurement = env.step(clipped, None if rates is None else rates[t])
+            rate = None if rates is None else rates[t]
+            if rate is not None:
+                peak_rate = max(peak_rate, float(np.abs(rate).max()))
+                record["feedforward_peak_rad_s"] = round(peak_rate, 4)
+            frame, measurement = env.step(clipped, rate)
+            previous = clipped
             env_states.append(el.environment_state(measurement, goal))
             if observe is not None:
                 observe(step, measurement)
@@ -838,6 +857,7 @@ def summarize(cfg: BrainConfig, records: list, plans_doc: dict | None = None, wa
         "per_instruction_min": cfg.per_instruction,
         "episodes": len(records),
         "frames": cfg.frames, "fps": cfg.fps, "n_action_steps": cfg.n_action_steps,
+        "feedforward": el.feedforward_block(cfg, records),
         "steps_per_subgoal_override": cfg.steps_per_subgoal,
         "switching_rule": sp.SWITCH_RULE,
         "success_rule": f"cube_0 within {ppt.PLACE_TOL_M:.2f} m (xy) of the pad centre and within "
@@ -933,8 +953,10 @@ def tracking_payload(cfg: BrainConfig, summary: dict) -> dict:
                                                   else f"={cfg.steps_per_subgoal}"),
                    "eval_seed_index": cfg.seed_index, "run_seed": cfg.run_seed,
                    "reasoner": (summary.get("reasoner") or {}).get("model_dir"),
-                   "output": cfg.output, "closed_loop": "true",
-                   **({"replay_dataset": cfg.replay_root, "drive": "position-only"}
+                   "output": cfg.output, "closed_loop": "true", "feedforward": cfg.feedforward,
+                   **({"replay_dataset": cfg.replay_root,
+                       "drive": ("position-only" if cfg.feedforward == el.FEEDFORWARD_NONE
+                                 else "position+velocity-difference")}
                       if cfg.policy_kind == REPLAY else {})},
     }
 
@@ -1152,7 +1174,8 @@ def report(summary: dict, log=print) -> bool:
     replay = summary.get("replay")
     if replay:
         log(f"  replay: {replay['dataset']} episodes {replay['episodes']} (expert success "
-            f"{replay['expert_success_rate']}), actions stepped position-only")
+            f"{replay['expert_success_rate']}), actions stepped with feedforward "
+            f"'{(summary.get('feedforward') or {}).get('mode')}'")
         if replay["tracking_error_max_rad"] is None:
             log("  replay tracking error: none (no frame was compared)")
         else:
@@ -1239,14 +1262,23 @@ def describe(cfg: BrainConfig, log=print, replay=None) -> None:
             f"Z1_BRAIN_SEED, the eval namespace >= {dr.EVAL_SEED_BASE}, never a harvest seed)")
     if cfg.policy_kind == REPLAY:
         log("policy: the dataset's recorded `action` rows, the first expert-successful episodes, in chunks "
-            f"of {cfg.n_action_steps} through env.step(clipped, None) — position-only, the path a served "
-            "checkpoint takes; tracking error = |measured joints - recorded observation.state|")
+            f"of {cfg.n_action_steps} through the path a served checkpoint takes; tracking error = "
+            "|measured joints - recorded observation.state|")
     elif cfg.policy_kind == EXPERT:
         log("policy: the scripted PickPlaceExpert as an in-process stub (harness check; it reads the "
             "cube pose and ignores the instruction)")
     else:
         log(f"policy: GR00T served at {cfg.policy_host}:{cfg.policy_port} (groot/serve_policy.py), "
             "through groot/policy_client.py")
+    if cfg.policy_kind == EXPERT:
+        log("drive: position + the expert's own velocity feedforward (Z1_BRAIN_FEEDFORWARD does not apply)")
+    elif cfg.feedforward == el.FEEDFORWARD_DIFFERENCE:
+        log("drive: position + velocity feedforward = the difference of consecutive chunk rows x fps, capped "
+            f"at {el.FEEDFORWARD_MAX_RAD_S} rad/s (Z1_BRAIN_FEEDFORWARD=difference; the harvest sent the "
+            "expert's reference rate)")
+    else:
+        log("drive: position-only, no velocity feedforward (Z1_BRAIN_FEEDFORWARD=none; lags a moving "
+            "command, see isaac/README.md)")
     example = sp.SubgoalSchedule([f"subgoal {i}" for i in range(6)], cfg.frames, cfg.n_action_steps,
                                  cfg.steps_per_subgoal).describe()
     log(f"switching: {sp.SWITCH_RULE}; e.g. 6 subgoals -> {example['budget_steps']} frames each, "
