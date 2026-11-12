@@ -94,6 +94,28 @@ entries:
       throwaway layer, so it re-downloads every run. phase0-lerobot points
       LIBERO's `assets` key at this NFS copy instead.
 
+  - name: resnet18-imagenet
+    repo: timm/resnet18.tv_in1k
+    repo_type: model
+    revision: bbd144b3e5565108aad885f145491d11bc6ce807
+    gated: false           # VERIFIED ungated 2026-11-12 (model_info.gated == False)
+    default: false         # only the ACT baseline needs it
+    phase: "E0(d) — ACT baseline vision backbone"
+    approx_size_gib: 0.05
+    allow_patterns: ["model.safetensors", "config.json", "README.md"]
+    license:
+      id: bsd-3-clause
+      url: https://huggingface.co/timm/resnet18.tv_in1k
+    note: >-
+      torchvision's ResNet-18 ImageNet-1k weights (`ResNet18_Weights.IMAGENET1K_V1`),
+      republished by timm with torchvision's own state-dict keys. LeRobot's ACT
+      builds its backbone from exactly those weights and torchvision would fetch
+      resnet18-f37072fd.pth from download.pytorch.org at train AND at load time.
+      `make lerobot.train POLICY=act` instead rewrites this safetensors once into
+      /checkpoints/torch/hub/checkpoints/resnet18-f37072fd.pth
+      (phase0-lerobot/act_prep.py backbone, strict load into torchvision's
+      resnet18) and runs with TORCH_HOME=/checkpoints/torch.
+
   - name: openvla-7b
     repo: openvla/openvla-7b
     repo_type: model
