@@ -47,7 +47,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         openvla.build openvla.smoke openvla.shell \
         groot.build groot.smoke groot.shell groot.train groot.finetune_z1 groot.eval groot.test \
         groot.serve groot.serve.check edge.test \
-        reasoner.build reasoner.smoke reasoner.test reasoner.shell reasoner.loop reasoner.recover \
+        reasoner.build reasoner.smoke reasoner.test reasoner.shell reasoner.loop reasoner.recover reasoner.edge \
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.eval isaac.brain isaac.test \
         tracking.build tracking.up tracking.down tracking.ping \
@@ -204,12 +204,16 @@ reasoner.test: ## Offline: subgoal parser/validator + the M5 loop logic and wrap
 	@python3 reasoner/test_subgoals_offline.py
 	@python3 reasoner/test_loop_offline.py
 	@python3 reasoner/test_recover_offline.py
+	@python3 reasoner/test_edge_s2_offline.py
 
 reasoner.loop: ## M5 loop (GPU job): reasoner subgoals -> served GR00T on LIBERO vs flat control -> NFS + tracking — ARGS="[--policy <ckpt>] [--episodes 5] [--dry-run]"
 	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/reasoner_loop.sh $(ARGS)
 
 reasoner.recover: ## M5 criterion 3 (GPU job): induced failure + success judge + re-plan arms on LIBERO -> NFS + tracking — ARGS="[--episodes 5] [--tasks 0,3] [--arms ...] [--inject teleport|gripper_open] [--judge-every 4] [--dry-run]"
 	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/reasoner_loop.sh --recover $(ARGS)
+
+reasoner.edge: ## E0(b') (GPU job): judge + re-plan under the Jetson cap on saved recover frames, confusion matrix, co-residency with the capped GR00T server -> NFS + tracking — ARGS="[--limit N] [--no-coresidency] [--overwrite]"
+	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/reasoner_edge.sh $(ARGS)
 
 reasoner.shell: ## Interactive shell in the reasoner image, NFS mounted
 	docker run --rm -it --platform linux/amd64 --gpus all \

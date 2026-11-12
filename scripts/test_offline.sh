@@ -16,7 +16,9 @@
 #               through the real ZMQ protocol to a stub policy) and
 #               reasoner/test_recover_offline.py (M5 criterion 3 — host: failure
 #               injector, judge + re-plan flow, summary, wrapper --recover; in
-#               brainstack-groot: the injector and the arms on the real LiberoEnv)
+#               brainstack-groot: the injector and the arms on the real LiberoEnv) and
+#               reasoner/test_edge_s2_offline.py (E0(b') — host: judge frames, confusion
+#               matrix, cap probe, co-residency report)
 #   groot       scripts/test_groot_wrappers.py (host, shimmed docker),
 #               groot/test_libero_v3_offline.py inside brainstack-groot (the
 #               LeRobot-v3 bridge the fine-tune reads the NFS dataset through) and
@@ -149,6 +151,18 @@ if rr_out="$(timeout 300 python3 reasoner/test_recover_offline.py 2>&1)"; then
 else
     fail "reasoner: test_recover_offline.py failed"
     printf '%s\n' "$rr_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 5d. reasoner under the edge budget (host) — E0(b'): judge-call -> video-frame
+#     mapping, confusion matrix, latency/token maths, the cap probe on a fake
+#     torch, the nvidia-smi log parser and the co-residency report. Never SKIPs.
+# --------------------------------------------------------------------------- #
+if re_out="$(timeout 120 python3 reasoner/test_edge_s2_offline.py 2>&1)"; then
+    pass "reasoner: test_edge_s2_offline.py ok — $(printf '%s\n' "$re_out" | grep -oE 'Ran [0-9]+ tests')"
+else
+    fail "reasoner: test_edge_s2_offline.py failed"
+    printf '%s\n' "$re_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #
