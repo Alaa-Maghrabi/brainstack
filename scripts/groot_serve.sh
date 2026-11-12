@@ -4,6 +4,17 @@
 #
 #   scripts/groot_serve.sh --policy PATH [--port 8604] [--embodiment LIBERO_PANDA]
 #                          [--name brainstack-groot-serve] [--detach]
+#                          [--bind 127.0.0.1] [--allow-any-interface]
+#                          [--edge-budget] [--edge-record FILE]
+#
+# --bind ADDR is the HOST address the port is published on (default 127.0.0.1).
+# To be driven from another machine give this machine's LAN or tailnet address
+# (192.168.8.x / 100.x.y.z); 0.0.0.0 / * / :: are refused unless
+# --allow-any-interface is given. Never publish the port through Tailscale Funnel.
+# --edge-budget (env BRAINSTACK_EDGE_BUDGET=1) caps the server's GPU memory at the
+# Jetson budget (set_per_process_memory_fraction(12.5/32)) before the load, batch 1,
+# one request at a time; a load that OOMs under the cap writes --edge-record
+# (fits_jetson_budget=false) and the container exits 3 — the cap is never raised.
 #
 # Loads the checkpoint ONCE and answers {images, state, instruction} -> action
 # chunk over ZeroMQ REQ/REP (upstream Isaac-GR00T's PolicyServer; client in
@@ -23,7 +34,8 @@
 # a missing one is a BLOCKED precondition (exit 2) that prints the manifest's
 # request_url. Nothing here downloads anything.
 #
-# Exit codes: 0 the server ran (foreground) / was started (--detach) · 1 failed · 2 preconditions.
+# Exit codes: 0 the server ran (foreground) / was started (--detach) · 1 failed · 2 preconditions
+#             · 3 (foreground, --edge-budget) the checkpoint does not fit the Jetson budget.
 
 set -uo pipefail
 
@@ -37,6 +49,11 @@ POLICY="${GROOT_SERVE_POLICY:-}"
 PORT="${GROOT_SERVE_PORT:-8604}"
 EMBODIMENT="${GROOT_SERVE_EMBODIMENT:-LIBERO_PANDA}"
 NAME="${GROOT_SERVE_NAME:-brainstack-groot-serve}"
+BIND="${GROOT_SERVE_BIND:-127.0.0.1}"
+ALLOW_ANY=0
+EDGE_BUDGET=0
+case "${BRAINSTACK_EDGE_BUDGET:-}" in 1|true|yes|on) EDGE_BUDGET=1 ;; esac
+EDGE_RECORD="${GROOT_SERVE_EDGE_RECORD:-}"
 DETACH=0
 
 while [[ $# -gt 0 ]]; do
@@ -46,13 +63,28 @@ while [[ $# -gt 0 ]]; do
         --embodiment) EMBODIMENT="${2:-}"; shift 2 ;;
         --name)       NAME="${2:-}"; shift 2 ;;
         --detach)     DETACH=1; shift ;;
-        -h|--help)    sed -n '2,26p' "$0"; exit 0 ;;
+        --bind)       BIND="${2:-}"; shift 2 ;;
+        --allow-any-interface) ALLOW_ANY=1; shift ;;
+        --edge-budget) EDGE_BUDGET=1; shift ;;
+        --edge-record) EDGE_RECORD="${2:-}"; shift 2 ;;
+        -h|--help)    sed -n '2,38p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 [[ -n "$POLICY" ]] || { echo "--policy <checkpoint dir> is required (a checkpoint-N dir written by make groot.train)" >&2; exit 2; }
 [[ "$PORT" =~ ^[1-9][0-9]*$ && "$PORT" -le 65535 ]] || { echo "--port must be a TCP port (got '$PORT')" >&2; exit 2; }
 [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "--name must be a docker container name (got '$NAME')" >&2; exit 2; }
+case "$BIND" in
+    0.0.0.0|"*"|::|"[::]"|"")
+        if [[ $ALLOW_ANY -ne 1 ]]; then
+            echo "REFUSED: --bind '$BIND' publishes the policy server on EVERY interface." >&2
+            echo "  Bind 127.0.0.1 (default) or this machine's LAN / tailnet address (192.168.8.x / 100.x.y.z);" >&2
+            echo "  never Tailscale Funnel. --allow-any-interface overrides." >&2
+            exit 2
+        fi
+        [[ -z "$BIND" || "$BIND" == "*" ]] && BIND=0.0.0.0 ;;
+    *[!0-9A-Fa-f.:\[\]]*) echo "--bind must be an IP address (got '$BIND')" >&2; exit 2 ;;
+esac
 
 request_url="$(python3 - "$repo_root/models/manifest.yaml" cosmos-reason2-2b <<'PY'
 import re, sys
@@ -91,14 +123,16 @@ host_policy="${host_policy/#\/checkpoints/$NAS_CHECKPOINTS}"
 
 # The host port must be free: a second server would fail at publish time with a
 # docker error that reads like a broken image. Check it before paying the load.
-if ! python3 - "$PORT" <<'PY'
+if ! python3 - "$PORT" "$BIND" <<'PY'
 import socket, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+addr = sys.argv[2].strip("[]")
+s = socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET, socket.SOCK_STREAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 try:
-    s.bind(("127.0.0.1", int(sys.argv[1])))
+    s.bind((addr, int(sys.argv[1])))
 except OSError as exc:
-    print(f"127.0.0.1:{sys.argv[1]} is already in use ({exc.strerror}) — another server? pick --port", file=sys.stderr)
+    print(f"{sys.argv[2]}:{sys.argv[1]} cannot be bound ({exc.strerror}) — another server on the port (pick --port), "
+          "or --bind is not an address of this machine", file=sys.stderr)
     sys.exit(1)
 finally:
     s.close()
@@ -118,7 +152,7 @@ fi
 echo "GPU: attaching (--gpus all)"
 
 args=(run --platform linux/amd64 --gpus all --shm-size 16g --name "$NAME"
-      -p "127.0.0.1:$PORT:8604"
+      -p "$BIND:$PORT:8604"
       -v "$NAS_CHECKPOINTS:/checkpoints"
       -v "$NAS_CHECKPOINTS/models:/models:ro"
       -e HF_HOME=/checkpoints/hf
@@ -127,11 +161,19 @@ args=(run --platform linux/amd64 --gpus all --shm-size 16g --name "$NAME"
       -e WANDB_MODE=disabled
       -e GROOT_BACKBONE="$BACKBONE"
       -e GROOT_BACKBONE_REQUEST_URL="$request_url")
+# Inside the container the server binds every interface OF ITS OWN NAMESPACE; what the
+# host exposes is the one address in -p above.
 serve_args=(--policy "$POLICY" --embodiment "$EMBODIMENT" --backbone "$BACKBONE"
-            --host 0.0.0.0 --port 8604 --require-device cuda)
+            --bind 0.0.0.0 --allow-any-interface --port 8604 --require-device cuda)
+if [[ $EDGE_BUDGET -eq 1 ]]; then
+    serve_args+=(--edge-budget)
+    [[ -n "$EDGE_RECORD" ]] && serve_args+=(--edge-record "$EDGE_RECORD")
+fi
 
 echo "policy:   $POLICY  (embodiment $EMBODIMENT)"
-echo "listen:   tcp://127.0.0.1:$PORT on the host (container $NAME binds 0.0.0.0:8604 in its own namespace)"
+echo "listen:   tcp://$BIND:$PORT on the host (container $NAME binds 0.0.0.0:8604 in its own namespace)"
+[[ "$BIND" != 127.0.0.1 ]] && echo "          reachable from other machines on that network — LAN/tailnet only, never Funnel"
+[[ $EDGE_BUDGET -eq 1 ]] && echo "budget:   --edge-budget: Jetson cap 12.5/32 of the GPU before the load, batch 1, one request at a time${EDGE_RECORD:+ (record: $EDGE_RECORD)}"
 echo "client:   python groot/policy_client.py --port $PORT info   (pyzmq + msgpack + msgpack-numpy + numpy)"
 if [[ $DETACH -eq 1 ]]; then
     if ! docker "${args[@]}" -d "$IMAGE" python /opt/brainstack/serve_policy.py "${serve_args[@]}" >/dev/null; then
@@ -139,7 +181,7 @@ if [[ $DETACH -eq 1 ]]; then
         exit 1
     fi
     echo "started:  $NAME (detached) — logs: docker logs -f $NAME · stop: docker stop $NAME && docker rm $NAME"
-    echo "SERVE_STARTED $NAME 127.0.0.1:$PORT"
+    echo "SERVE_STARTED $NAME $BIND:$PORT"
     exit 0
 fi
 [[ -t 1 ]] && args+=(-t)
@@ -148,6 +190,9 @@ rc=$?
 if [[ $rc -eq 2 ]]; then
     echo "groot serve: BLOCKED/precondition (exit 2) — see above." >&2
     exit 2
+elif [[ $rc -eq 3 && $EDGE_BUDGET -eq 1 ]]; then
+    echo "groot serve: DOES NOT FIT the Jetson budget (exit 3) — fits_jetson_budget=false recorded, cap not raised." >&2
+    exit 3
 elif [[ $rc -ne 0 ]]; then
     echo "groot serve: exited $rc" >&2
     exit 1

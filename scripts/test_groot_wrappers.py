@@ -84,6 +84,7 @@ EOF
         ;;
     *"eval_libero.py"*)
         mkdir -p "$host_out"
+        if [[ -n "${FAKE_JSON:-}" ]]; then cp "$FAKE_JSON" "$host_out/eval_info.json"; exit "${FAKE_JSON_RC:-0}"; fi
         cat > "$host_out/eval_info.json" <<EOF
 {"per_task": [{}, {}, {}, {}, {}, {}, {}, {}, {}, {}],
  "overall": {"pc_success": 40.0, "n_episodes": 50, "n_tasks": 10, "eval_s": 612.3},
@@ -95,6 +96,7 @@ EOF
         ;;
     *"serve_check.py"*)
         mkdir -p "$(dirname "$host_out")"
+        if [[ -n "${FAKE_JSON:-}" ]]; then cp "$FAKE_JSON" "$host_out"; exit "${FAKE_JSON_RC:-0}"; fi
         cat > "$host_out" <<EOF
 {"chunk_shape": [1, 16, 7], "action_horizon": ${FAKE_HORIZON:-16}, "action_keys": ["x","y","z","roll","pitch","yaw","gripper"],
  "latency_ms": 143.2, "latency_ms_min": 120.0, "latency_ms_max": 180.5, "server_latency_ms": 121.0,
@@ -138,6 +140,9 @@ class _Base(unittest.TestCase):
         for s in ("groot_train.sh", "groot_eval.sh", "groot_serve.sh", "groot_serve_check.sh"):
             shutil.copy(HERE / s, scripts / s)
         _exe(scripts / "track.sh", FAKE_TRACK)
+        # the wrappers read a summary's edge block through groot/edge_recorder.py (stdlib)
+        (self.tmp / "groot").mkdir()
+        shutil.copy(HERE.parent / "groot" / "edge_recorder.py", self.tmp / "groot" / "edge_recorder.py")
         (self.tmp / "models").mkdir()
         (self.tmp / "models" / "manifest.yaml").write_text(FAKE_MANIFEST)
         shim = self.tmp / "shim"
@@ -166,6 +171,8 @@ class _Base(unittest.TestCase):
             "FAKE_TRACK": str(self.track_file),
         }
         for k in ("FAKE_RC", "FAKE_STALE", "FAKE_VRAM", "FAKE_SERVE_RC", "FAKE_CONTAINER_EXISTS", "FAKE_HORIZON",
+                  "FAKE_JSON", "FAKE_JSON_RC", "BRAINSTACK_EDGE_BUDGET", "GROOT_SERVE_BIND", "GROOT_SERVE_EDGE_RECORD",
+                  "GROOT_EVAL_HOST", "GROOT_EVAL_PORT", "GROOT_SERVE_CHECK_HOST",
                   "GROOT_TRAIN_RECIPE", "GROOT_TRAIN_OUTPUT", "GROOT_TRAIN_RUN_NAME", "GROOT_Z1_DATASET", "GROOT_Z1_VIEW"):
             self.env.pop(k, None)
 
@@ -624,7 +631,9 @@ class ServeTest(_Base):
         argv = self.serve_argv()
         self.assertIn("/opt/brainstack/serve_policy.py", argv)
         self.assertIn(f"127.0.0.1:{TEST_PORT}:8604", argv)       # host side: loopback only
-        self.assertEqual(self.flag(argv, "--host"), "0.0.0.0")  # container side: its own namespace
+        self.assertEqual(self.flag(argv, "--bind"), "0.0.0.0")  # container side: its own namespace
+        self.assertIn("--allow-any-interface", argv)             # ... which serve_policy.py refuses otherwise
+        self.assertNotIn("--edge-budget", argv)
         self.assertEqual(self.flag(argv, "--port"), "8604")
         self.assertEqual(self.flag(argv, "--policy"), self.POLICY)
         self.assertEqual(self.flag(argv, "--embodiment"), "LIBERO_PANDA")
@@ -822,6 +831,240 @@ class ServeCheckTest(_Base):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("models.pull NAME=libero", r.stderr)
         self.assertFalse(self.serve_argv_file.exists())
+
+
+sys.path.insert(0, str(HERE.parent / "groot"))
+import edge_budget as eb  # noqa: E402
+import edge_recorder as er  # noqa: E402
+
+EDGE_BUDGET_RECORD = {"enabled": True, "fraction": eb.FRACTION, "budget_gib": 12.5, "cap_gib": 12.438,
+                      "device_total_gib": 31.842, "batch_size": 1, "max_concurrent_requests": 1,
+                      "retried_with_larger_cap": False}
+
+
+def edge_ok_block():
+    rec = er.LatencyRecorder()
+    rec.extend([140.0, 150.0, 160.0])
+    rec.span(400, 40.0)
+    return er.edge_block(device="rtx5090", client=rec.summary(), vram_peak_gib=6.1,
+                         power={"measured": True, "source": "nvidia-smi", "mean_w": 301.5, "max_w": 410.0},
+                         budget={**EDGE_BUDGET_RECORD, "fits_jetson_budget": True})
+
+
+def edge_does_not_fit_block():
+    return er.edge_block(device="rtx5090", budget={
+        **EDGE_BUDGET_RECORD, "fits_jetson_budget": False,
+        "oom": {"stage": "load", "type": "OutOfMemoryError", "message": "CUDA out of memory."}})
+
+
+class EdgeWrapperTest(_Base):
+    """--bind / --edge-budget / remote --host through the groot wrappers (make edge.test)."""
+
+    POLICY = "/checkpoints/groot/finetune/x/checkpoint-200"
+    CHECK_OUT = "groot/serve_check/x/checkpoint-200/serve_check.json"
+
+    def setUp(self):
+        super().setUp()
+        (self.ck / "groot/finetune/x/checkpoint-200").mkdir(parents=True)
+        (self.ck / "groot/finetune/x/checkpoint-200/config.json").write_text("{}")
+
+    def fake_json(self, doc):
+        path = self.tmp / "fake.json"
+        path.write_text(json.dumps(doc))
+        return str(path)
+
+    # ---------------------------------------------------------------- bind
+    def test_serve_refuses_every_interface_binds(self):
+        for addr in ("0.0.0.0", "*", "::"):
+            r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT, "--bind", addr)
+            self.assertEqual(r.returncode, 2, addr)
+            self.assertIn("REFUSED", r.stderr)
+            self.assertIn("Funnel", r.stderr)
+            self.assertFalse(self.serve_argv_file.exists(), "no container may start")
+
+    def test_serve_rejects_a_bind_that_is_not_an_address(self):
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT, "--bind", "evil;rm")
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(self.serve_argv_file.exists())
+
+    def test_serve_any_interface_needs_the_explicit_flag(self):
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT,
+                            "--bind", "0.0.0.0", "--allow-any-interface")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"0.0.0.0:{TEST_PORT}:8604", self.serve_argv())
+
+    def test_serve_bind_is_the_published_host_address(self):
+        # 127.0.0.2 is loopback too, so the port check can bind it on any host; a LAN address works alike.
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT, "--bind", "127.0.0.2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.serve_argv()
+        self.assertIn(f"127.0.0.2:{TEST_PORT}:8604", argv)
+        self.assertNotIn(f"127.0.0.1:{TEST_PORT}:8604", argv)
+        self.assertIn("never Funnel", r.stdout)
+
+    def test_serve_bind_that_is_not_this_machines_is_a_precondition(self):
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT, "--bind", "192.0.2.77")
+        self.assertEqual(r.returncode, 2)       # TEST-NET-1: never an address of this host
+        self.assertFalse(self.serve_argv_file.exists())
+
+    # ---------------------------------------------------------------- edge budget: serve
+    def test_serve_edge_budget_flag_and_env_reach_the_server(self):
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT, "--edge-budget",
+                            "--edge-record", "/checkpoints/x/edge_budget.json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.serve_argv()
+        self.assertIn("--edge-budget", argv)
+        self.assertEqual(self.flag(argv, "--edge-record"), "/checkpoints/x/edge_budget.json")
+        self.assertIn("12.5/32", r.stdout)
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT,
+                            BRAINSTACK_EDGE_BUDGET="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--edge-budget", self.serve_argv())
+
+    def test_serve_does_not_fit_is_exit_3_only_under_the_budget(self):
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT, "--edge-budget",
+                            FAKE_SERVE_RC="3")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("DOES NOT FIT", r.stderr)
+        r = self.run_script("groot_serve.sh", "--policy", self.POLICY, "--port", TEST_PORT, FAKE_SERVE_RC="3")
+        self.assertEqual(r.returncode, 1)
+
+    # ---------------------------------------------------------------- edge budget: serve check
+    def check_doc(self, edge):
+        return {"chunk_shape": [1, 16, 7], "action_horizon": 16, "latency_ms": 150.0, "server_latency_ms": 121.0,
+                "load_seconds": 68.4, "requests": 3, "ready_wait_s": 71.2,
+                "vram": {"measured": True, "peak_allocated_gib": 6.1, "peak_reserved_gib": 6.3},
+                "policy": self.POLICY, "embodiment_value": "libero_sim", "transport": "zmq", "gr00t_commit": "x",
+                "observation": {"episode": 0, "frame": 0}, "edge": edge,
+                "fits_jetson_budget": edge["fits_jetson_budget"]}
+
+    def test_serve_check_edge_budget_caps_the_server_and_logs_tagged_metrics(self):
+        r = self.run_script("groot_serve_check.sh", "--policy", self.POLICY, "--port", TEST_PORT, "--edge-budget",
+                            FAKE_JSON=self.fake_json(self.check_doc(edge_ok_block())))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        sv = self.serve_argv()
+        self.assertIn("--edge-budget", sv)
+        self.assertEqual(self.flag(sv, "--edge-record"),
+                         "/checkpoints/groot/serve_check/x/checkpoint-200/edge_budget.json")
+        cl = self.argv()
+        self.assertIn("--edge-budget", cl)
+        self.assertEqual(self.flag(cl, "--edge-record"), self.flag(sv, "--edge-record"))
+        t = self.track()
+        for m in ("--metric=action_latency_ms_p50=150.0", "--metric=action_latency_ms_p99=159.8",
+                  "--metric=power_w=301.5", "--metric=fits_jetson_budget=1.0", "--metric=vram_peak_gib=6.1",
+                  "--tag=device=rtx5090", "--tag=latency_kind=measured", "--tag=edge_budget=true",
+                  "--tag=is_edge_latency=false"):
+            self.assertIn(m, t, t)
+        self.assertEqual(len([x for x in t if x.startswith("--metric=vram_peak_gib=")]), 1)  # not logged twice
+        self.assertEqual(self.flag(t, "--status"), "pass")
+
+    def test_serve_check_without_the_flag_starts_an_uncapped_server(self):
+        r = self.run_script("groot_serve_check.sh", "--policy", self.POLICY, "--port", TEST_PORT)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("--edge-budget", self.serve_argv())
+        self.assertNotIn("--edge-budget", self.argv())
+        self.assertFalse([x for x in self.track() if x.startswith("--metric=fits_jetson_budget")])
+
+    def test_serve_check_does_not_fit_is_logged_as_fits_0_and_exits_3(self):
+        doc = {"fits_jetson_budget": False, "chunk_shape": None, "error": "OOM during load",
+               "edge": edge_does_not_fit_block()}
+        r = self.run_script("groot_serve_check.sh", "--policy", self.POLICY, "--port", TEST_PORT, "--edge-budget",
+                            FAKE_JSON=self.fake_json(doc), FAKE_JSON_RC="3")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("SERVE_CHECK_DOES_NOT_FIT", r.stdout)
+        self.assertNotIn("SERVE_CHECK_OK", r.stdout)
+        t = self.track()
+        self.assertIn("--metric=fits_jetson_budget=0.0", t)
+        self.assertIn("--tag=device=rtx5090", t)
+        self.assertIn("--param=outcome=does_not_fit", t)
+        self.assertEqual(self.flag(t, "--status"), "fail")
+        self.assertFalse([x for x in t if x.startswith("--metric=action_latency_ms")])  # no latency was measured
+        self.assertEqual(len(self.serve_argv_file.read_text().split("--edge-budget")), 2)  # server started once
+
+    def test_serve_check_remote_host_starts_no_server_here(self):
+        r = self.run_script("groot_serve_check.sh", "--policy", self.POLICY, "--port", TEST_PORT,
+                            "--host", "192.168.8.77", "--edge-budget",
+                            FAKE_JSON=self.fake_json(self.check_doc(edge_ok_block())))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(self.serve_argv_file.exists(), "a remote check must not start a local server")
+        cl = self.argv()
+        self.assertEqual(self.flag(cl, "--host"), "192.168.8.77")
+        self.assertIn("--edge-budget", cl)        # the client still insists the remote server is capped
+        self.assertNotIn("--edge-record", cl)     # the remote server's record file is not on this host
+        self.assertIn("REMOTE 192.168.8.77", r.stdout)
+
+    # ---------------------------------------------------------------- eval
+    def eval_doc(self, edge):
+        return {"per_task": [{}] * 10, "overall": {"pc_success": 90.0, "n_episodes": 50, "n_tasks": 10, "eval_s": 600.0},
+                "vram": {"measured": True, "peak_allocated_gib": 6.1, "peak_reserved_gib": 6.3},
+                "policy": self.POLICY, "task_suite": "libero_spatial", "embodiment_value": "libero_sim",
+                "episodes_per_task": 5, "n_action_steps": 8, "max_episode_steps": 300, "mujoco_gl": "egl",
+                "gr00t_commit": "x", "edge": edge, "fits_jetson_budget": edge["fits_jetson_budget"]}
+
+    def test_eval_edge_budget_reaches_the_eval_and_logs_tagged_metrics(self):
+        r = self.run_script("groot_eval.sh", "--policy", self.POLICY, "--edge-budget",
+                            FAKE_JSON=self.fake_json(self.eval_doc(edge_ok_block())))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.argv()
+        self.assertIn("--edge-budget", argv)
+        self.assertIn("--require-device", argv)
+        self.assertNotIn("--host", argv)
+        self.assertNotIn("host", [argv[i + 1] for i, a in enumerate(argv) if a == "--network"])
+        t = self.track()
+        for m in ("--metric=libero_success_rate=0.9000", "--metric=action_latency_ms_p50=150.0",
+                  "--metric=control_hz=10.0", "--metric=fits_jetson_budget=1.0", "--tag=device=rtx5090",
+                  "--tag=latency_kind=measured"):
+            self.assertIn(m, t, t)
+
+    def test_eval_does_not_fit_is_logged_as_fits_0_and_exits_3(self):
+        doc = {"fits_jetson_budget": False, "per_task": [], "edge": edge_does_not_fit_block()}
+        r = self.run_script("groot_eval.sh", "--policy", self.POLICY, "--edge-budget",
+                            FAKE_JSON=self.fake_json(doc), FAKE_JSON_RC="3")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("EVAL_DOES_NOT_FIT", r.stdout)
+        self.assertNotIn("EVAL_OK", r.stdout)
+        t = self.track()
+        self.assertIn("--metric=fits_jetson_budget=0.0", t)
+        self.assertFalse([x for x in t if x.startswith("--metric=libero_success_rate")])
+        self.assertEqual(self.flag(t, "--status"), "fail")
+
+    def test_eval_exit_3_without_a_fresh_record_is_a_failure(self):
+        r = self.run_script("groot_eval.sh", "--policy", self.POLICY, "--edge-budget", FAKE_RC="3")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.track(), [])
+
+    def test_eval_remote_server_mode(self):
+        r = self.run_script("groot_eval.sh", "--host", "192.168.8.77", "--port", "8604",
+                            "--output", "/checkpoints/groot/eval/jetson/run1", "--edge-budget",
+                            FAKE_JSON=self.fake_json(self.eval_doc(edge_ok_block())))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.argv()
+        self.assertEqual(self.flag(argv, "--host"), "192.168.8.77")
+        self.assertEqual(self.flag(argv, "--port"), "8604")
+        self.assertEqual(self.flag(argv, "--network"), "host")
+        self.assertNotIn("--policy", argv)             # nothing is loaded here
+        self.assertNotIn("--require-device", argv)
+        self.assertIn("--edge-budget", argv)
+        self.assertIn("--param=policy_server=192.168.8.77:8604", self.track())
+        self.assertIn("REMOTE server tcp://192.168.8.77:8604", r.stdout)
+
+    def test_eval_remote_port_alone_means_loopback_and_needs_an_output(self):
+        r = self.run_script("groot_eval.sh", "--port", "8605")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--output", r.stderr)
+        r = self.run_script("groot_eval.sh", "--port", "8605", "--policy", self.POLICY)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.argv()
+        self.assertEqual((self.flag(argv, "--host"), self.flag(argv, "--port")), ("127.0.0.1", "8605"))
+        self.assertEqual(self.flag(argv, "--policy"), self.POLICY)   # the label only
+
+    def test_eval_remote_skips_the_local_backbone_and_policy_checks(self):
+        shutil.rmtree(self.ck / "models/cosmos-reason2-2b")
+        r = self.run_script("groot_eval.sh", "--host", "192.168.8.77", "--output", "/checkpoints/groot/eval/j/r")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_script("groot_eval.sh", "--policy", self.POLICY, "--overwrite")
+        self.assertEqual(r.returncode, 2)             # in-process still needs the gated backbone
+        self.assertIn("BLOCKED", r.stderr)
 
 
 if __name__ == "__main__":

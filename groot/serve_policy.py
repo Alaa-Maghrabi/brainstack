@@ -15,10 +15,22 @@ must resolve. Then `Gr00tPolicy` is built once (strict validation on, so a
 malformed observation comes back as an {"error": ...} reply, not a crash), and
 the loop runs until `kill` or SIGTERM.
 
-Binding: `--host` defaults to 127.0.0.1 — loopback only, as ENVIRONMENT.md's
-exposure policy requires. In a container that loopback is the CONTAINER's, so
-scripts/groot_serve.sh passes `--host 0.0.0.0` inside and publishes the port as
-`-p 127.0.0.1:8604:8604` on the host: the host-side bind is still loopback only.
+Binding: `--bind` (old name `--host`) defaults to 127.0.0.1 — loopback only, as
+ENVIRONMENT.md's exposure policy requires. To be driven from another machine
+(the server on the Jetson, LIBERO on gpu-worker) bind the machine's LAN or
+tailnet address: `--bind 192.168.8.x` / `--bind 100.x.y.z`. Every-interface
+binds (0.0.0.0, *, ::) are REFUSED unless `--allow-any-interface` is given, and
+the port is never to be published through Tailscale Funnel. In a container the
+loopback is the CONTAINER's, so scripts/groot_serve.sh passes `--bind 0.0.0.0
+--allow-any-interface` inside and publishes the port as `-p <bind>:<port>:8604`
+on the host: what the host exposes is still only the address the wrapper was given.
+
+`--edge-budget` (env BRAINSTACK_EDGE_BUDGET=1, groot/edge_budget.py): the Jetson
+memory cap `set_per_process_memory_fraction(12.5/32)` is set before the
+checkpoint is loaded, requests are batch 1 and one at a time, the GPU's power is
+sampled, and an OOM is recorded as `fits_jetson_budget: false` — at load the
+server writes `--edge-record` and exits 3, during a request `info` reports it and
+the request comes back as an error. The cap is never raised.
 
 Endpoints: ping · info (checkpoint, embodiment, modality keys, action_horizon,
 load_seconds, requests_served, vram) · get_modality_config · get_action ·
@@ -26,8 +38,9 @@ reset · kill.
 
 Usage (inside brainstack-groot, NFS mounted):
     python serve_policy.py --policy /checkpoints/groot/finetune/<run>/checkpoint-N
-                           [--embodiment LIBERO_PANDA] [--host 127.0.0.1] [--port 8604]
+                           [--embodiment LIBERO_PANDA] [--bind 127.0.0.1] [--port 8604]
                            [--device cuda] [--require-device cuda] [--no-strict]
+                           [--edge-budget] [--edge-record FILE] [--allow-any-interface]
 """
 
 from __future__ import annotations
@@ -44,11 +57,31 @@ from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import edge_budget as eb  # noqa: E402
+import edge_recorder as er  # noqa: E402
 import groot_common as gc  # noqa: E402
 
 DEFAULT_PORT = 8604
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_EMBODIMENT = os.environ.get("GROOT_SERVE_EMBODIMENT", "LIBERO_PANDA")
+# Every-interface binds: reachable from any network the machine is on.
+ANY_INTERFACE = ("0.0.0.0", "*", "::", "[::]", "")
+
+
+class BindRefused(ValueError):
+    """--bind names every interface and --allow-any-interface was not given."""
+
+
+def resolve_bind(bind: str, allow_any: bool = False) -> str:
+    """The address to bind, or BindRefused for 0.0.0.0 / * / :: without the explicit flag."""
+    addr = (bind or "").strip()
+    if addr in ANY_INTERFACE and not allow_any:
+        raise BindRefused(
+            f"--bind {bind!r} listens on EVERY interface — refused. Bind 127.0.0.1 (default), or this "
+            "machine's LAN / tailnet address (192.168.8.x / 100.x.y.z) to be reachable from gpu-worker; "
+            "never publish the port through Tailscale Funnel. --allow-any-interface overrides (inside a "
+            "container whose port the host publishes on one address).")
+    return addr
 
 
 class ServedPolicy:
@@ -58,10 +91,17 @@ class ServedPolicy:
     offline test can serve a stub without importing torch or gr00t.
     """
 
-    def __init__(self, policy: Any, *, description: dict[str, Any], vram_fn=None) -> None:
+    def __init__(self, policy: Any, *, description: dict[str, Any], vram_fn=None,
+                 budget: dict | None = None, power=None, on_does_not_fit=None) -> None:
         self.policy = policy
         self.description = dict(description)
         self.vram_fn = vram_fn
+        # Edge budget (edge_budget.apply's record, set before the load): batch 1, one
+        # request at a time, an OOM flips fits_jetson_budget to false for good.
+        self.budget = eb.fits(budget)
+        self.flight = eb.SingleFlight()
+        self.power = power
+        self.on_does_not_fit = on_does_not_fit
         self.requests_served = 0
         self.errors = 0
         self.last_latency_ms: float | None = None
@@ -71,9 +111,20 @@ class ServedPolicy:
     def get_action(self, observation: dict[str, Any], options: dict[str, Any] | None = None):
         t0 = time.perf_counter()
         try:
-            action, info = self.policy.get_action(observation, options)
-        except Exception:
+            if self.budget["enabled"]:
+                eb.require_batch_one(observation)
+                with self.flight:
+                    action, info = self.policy.get_action(observation, options)
+            else:
+                action, info = self.policy.get_action(observation, options)
+        except Exception as exc:
             self.errors += 1
+            if self.budget["enabled"] and eb.is_oom(exc):
+                self.budget = eb.does_not_fit(self.budget, exc, "get_action")
+                print(f"EDGE_BUDGET_DOES_NOT_FIT: OOM during get_action under the "
+                      f"{self.budget['cap_gib']} GiB cap — recorded, not retried", flush=True)
+                if self.on_does_not_fit is not None:
+                    self.on_does_not_fit(self.budget)
             raise
         latency_ms = (time.perf_counter() - t0) * 1000.0
         self.requests_served += 1
@@ -103,6 +154,9 @@ class ServedPolicy:
         })
         if self.vram_fn is not None:
             out["vram"] = self.vram_fn()
+        out["edge_budget"] = self.budget
+        if self.power is not None:
+            out["power"] = self.power.summary()
         return out
 
 
@@ -145,9 +199,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--policy", required=True, help="checkpoint dir (checkpoint-N written by finetune_libero.py)")
     ap.add_argument("--embodiment", default=DEFAULT_EMBODIMENT,
                     help="embodiment tag name or value (default LIBERO_PANDA = libero_sim)")
-    ap.add_argument("--host", default=os.environ.get("GROOT_SERVE_HOST", DEFAULT_HOST),
-                    help="bind address; 127.0.0.1 = loopback only (default). The wrapper passes 0.0.0.0 "
-                         "INSIDE the container and publishes 127.0.0.1:<port> on the host")
+    ap.add_argument("--bind", "--host", dest="host",
+                    default=os.environ.get("GROOT_SERVE_BIND", os.environ.get("GROOT_SERVE_HOST", DEFAULT_HOST)),
+                    help="bind address; 127.0.0.1 = loopback only (default). A LAN / tailnet address makes "
+                         "the server reachable from another machine; 0.0.0.0 is refused without "
+                         "--allow-any-interface. Never Tailscale Funnel")
+    ap.add_argument("--allow-any-interface", action="store_true",
+                    help="permit --bind 0.0.0.0 / * / :: (the wrapper passes it INSIDE the container and "
+                         "publishes one host address)")
+    eb.add_argument(ap)
+    ap.add_argument("--edge-record", default=os.environ.get("GROOT_SERVE_EDGE_RECORD") or None,
+                    help="with --edge-budget: write the budget record (fits_jetson_budget) to this JSON")
     ap.add_argument("--port", type=int, default=int(os.environ.get("GROOT_SERVE_PORT", DEFAULT_PORT)))
     ap.add_argument("--backbone", default=gc.DEFAULT_BACKBONE)
     ap.add_argument("--device", default="cuda", help="cuda | cuda:0 | cpu")
@@ -167,6 +229,11 @@ def main(argv: list[str] | None = None) -> int:
         return gc.EXIT_PRECONDITION
     if not (1 <= args.port <= 65535):
         print(f"--port {args.port} is not a TCP port", file=sys.stderr)
+        return gc.EXIT_PRECONDITION
+    try:
+        args.host = resolve_bind(args.host, args.allow_any_interface)
+    except BindRefused as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
         return gc.EXIT_PRECONDITION
 
     import torch
@@ -192,11 +259,38 @@ def main(argv: list[str] | None = None) -> int:
         print(f"embodiment {args.embodiment!r}: {exc}", file=sys.stderr)
         return gc.EXIT_PRECONDITION
 
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
+    device_label = er.detect_device(None if device == "cpu" else gpu_name)
+    budget = None
+    if args.edge_budget:
+        try:
+            budget = eb.apply(torch)  # BEFORE the load: the cap must bind the load itself
+        except eb.EdgeBudgetError as exc:
+            print(f"FAIL: {exc}", file=sys.stderr)
+            return 1
+        print(f"edge budget: set_per_process_memory_fraction({eb.JETSON_BUDGET_GIB}/{eb.REFERENCE_GIB:.0f}) "
+              f"= {budget['cap_gib']} GiB of {budget['device_total_gib']} GiB on {device_label}; batch 1, "
+              "one request at a time", flush=True)
+
+    def record(rec: dict, **extra) -> None:
+        if args.edge_record:
+            eb.write_record(args.edge_record, {
+                **rec, "policy": policy_path, "stage": "serve_policy", **extra,
+                "edge": er.edge_block(device=device_label, budget=rec,
+                                      vram_peak_gib=gc.vram_summary().get("peak_allocated_gib"))})
+
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
     try:
-        inner = Gr00tPolicy(embodiment_tag=tag, model_path=policy_path, device=device, strict=not args.no_strict)
+        inner = eb.run(budget, "load", lambda: Gr00tPolicy(
+            embodiment_tag=tag, model_path=policy_path, device=device, strict=not args.no_strict))
+    except eb.DoesNotFit as exc:
+        record(exc.record)
+        print(f"EDGE_BUDGET_DOES_NOT_FIT: {exc} — fits_jetson_budget=false recorded"
+              + (f" in {args.edge_record}" if args.edge_record else "") + "; the cap is not raised",
+              file=sys.stderr)
+        return eb.EXIT_DOES_NOT_FIT
     except Exception as exc:  # noqa: BLE001
         print(f"SERVE_FAILED: could not load {policy_path} as {tag.name}: {type(exc).__name__}: {exc}",
               file=sys.stderr)
@@ -211,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
         "embodiment_tag": tag.name,
         "embodiment_value": tag.value,
         "device": device if device == "cpu" else torch.cuda.get_device_name(0),
+        "device_label": device_label,
         "strict": not args.no_strict,
         "parameters_b": round(params / 1e9, 3),
         "load_seconds": round(load_s, 1),
@@ -222,8 +317,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"policy: {policy_path} as {tag.name} in {load_s:.1f}s, {params / 1e9:.2f}B params on {desc['device']}")
     print(f"modality: {json.dumps(desc['modality'])}; action_horizon {desc['action_horizon']}")
 
-    served = ServedPolicy(inner, description=desc, vram_fn=gc.vram_summary)
-    serve(served, args.host, args.port)
+    power = None
+    if budget is not None:
+        record(eb.fits(budget), load_seconds=round(load_s, 1))
+        power = er.NvidiaSmiPowerSampler().start()
+    served = ServedPolicy(inner, description=desc, vram_fn=gc.vram_summary, budget=budget, power=power,
+                          on_does_not_fit=record)
+    try:
+        serve(served, args.host, args.port)
+    finally:
+        if power is not None:
+            print(f"power: {json.dumps(power.stop())}", flush=True)
     return 0
 
 

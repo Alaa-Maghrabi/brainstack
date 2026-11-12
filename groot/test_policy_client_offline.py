@@ -35,6 +35,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import edge_budget as eb  # noqa: E402
+import eval_libero  # noqa: E402
 import libero_observation  # noqa: E402
 import libero_v3  # noqa: E402
 import policy_client as pc  # noqa: E402
@@ -229,6 +231,12 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual((args.host, args.port, args.embodiment), ("127.0.0.1", 8604, "LIBERO_PANDA"))
         self.assertEqual(pc.DEFAULT_PORT, 8604)
 
+    def test_upstream_server_refuses_nothing_itself_so_serve_policy_must(self):
+        # upstream's PolicyServer default host is "*": the refusal lives in serve_policy.resolve_bind
+        with self.assertRaises(serve_policy.BindRefused):
+            serve_policy.resolve_bind("*")
+        self.assertEqual(serve_policy.resolve_bind("127.0.0.1"), "127.0.0.1")
+
 
 class StubServerTest(unittest.TestCase):
     @classmethod
@@ -320,6 +328,136 @@ class StubServerTest(unittest.TestCase):
                 c.info()
             with self.assertRaises(pc.PolicyClientError):
                 c.wait_ready(0.5, poll_s=0.1, probe_ms=100)
+
+
+BUDGET = {"enabled": True, "fraction": eb.FRACTION, "budget_gib": 12.5, "cap_gib": 12.438,
+          "device_total_gib": 31.842, "batch_size": 1, "max_concurrent_requests": 1,
+          "fits_jetson_budget": None, "retried_with_larger_cap": False}
+
+
+class OomPolicy(StubPolicy):
+    """Answers `good` requests, then runs out of memory — as a model under the cap would."""
+
+    def __init__(self, good: int = 0):
+        super().__init__()
+        self.good = good
+        self.calls = 0
+
+    def get_action(self, observation, options=None):
+        self.calls += 1
+        if self.calls > self.good:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 1.50 GiB. GPU 0 has a total capacity of "
+                               "31.84 GiB of which 12.44 GiB is allowed")
+        return super().get_action(observation, options)
+
+
+class EdgeProtocolTest(unittest.TestCase):
+    """--edge-budget and remote-server mode through the real ZMQ protocol (stub policy, no GPU)."""
+
+    def serve(self, policy, budget=True):
+        server = StubServer(policy)
+        self.addCleanup(server.stop)
+        server.served.description["device_label"] = "rtx5090"
+        if budget:
+            server.served.budget = eb.fits(dict(BUDGET))
+        return server
+
+    def test_run_check_writes_the_edge_block_with_tagged_percentiles(self):
+        server = self.serve(StubPolicy())
+        with server.client() as c:
+            result = serve_check.run_check(c, sample_observation(), None, warmup=1, iters=6)
+        edge = result["edge"]
+        self.assertEqual((edge["device"], edge["latency_kind"], edge["is_edge_latency"]),
+                         ("rtx5090", "measured", False))
+        m = edge["tracking"]["metrics"]
+        for name in ("action_latency_ms_p50", "action_latency_ms_p99", "server_action_latency_ms_p50",
+                     "server_action_latency_ms_p99", "vram_peak_gib", "fits_jetson_budget"):
+            self.assertIn(name, m)
+        self.assertEqual(edge["latency_chunks"], 6)             # the warm-up request is not in the percentiles
+        self.assertGreaterEqual(m["action_latency_ms_p99"], m["action_latency_ms_p50"])
+        self.assertGreaterEqual(m["action_latency_ms_p50"], m["server_action_latency_ms_p50"])  # transport on top
+        self.assertEqual(m["fits_jetson_budget"], 1.0)
+        self.assertEqual(m["vram_peak_gib"], 1.5)
+        self.assertNotIn("control_hz", m)                       # a serve check is not a closed loop
+        self.assertIs(result["fits_jetson_budget"], True)
+        self.assertEqual(edge["tracking"]["tags"]["edge_budget"], "true")
+
+    def test_an_uncapped_server_claims_no_fit(self):
+        server = self.serve(StubPolicy(), budget=False)
+        with server.client() as c:
+            self.assertEqual(c.info()["edge_budget"], {"enabled": False, "fits_jetson_budget": None})
+            result = serve_check.run_check(c, sample_observation(), None, warmup=0, iters=2)
+        self.assertIsNone(result["fits_jetson_budget"])
+        self.assertNotIn("fits_jetson_budget", result["edge"]["tracking"]["metrics"])
+
+    def test_an_oom_under_the_cap_comes_back_as_does_not_fit_and_the_server_stays_up(self):
+        policy = OomPolicy(good=2)
+        server = self.serve(policy)
+        with server.client() as c:
+            result = serve_check.run_check(c, sample_observation(), None, warmup=1, iters=5)
+            self.assertIs(result["fits_jetson_budget"], False)
+            self.assertIn("out of memory", result["error"])
+            self.assertEqual(result["edge"]["tracking"]["metrics"], {"fits_jetson_budget": 0.0})
+            self.assertEqual(result["edge"]["edge_budget"]["oom"]["stage"], "get_action")
+            self.assertEqual(policy.calls, 3)                   # the failing request was not repeated
+            self.assertTrue(c.ping())
+            self.assertIs(c.info()["edge_budget"]["fits_jetson_budget"], False)
+
+    def test_the_same_oom_from_an_uncapped_server_is_a_failed_check(self):
+        server = self.serve(OomPolicy(good=0), budget=False)
+        with server.client() as c:
+            with self.assertRaises(pc.PolicyServerError):
+                serve_check.run_check(c, sample_observation(), None, warmup=0, iters=1)
+
+    def test_a_batch_of_two_is_refused_under_the_budget(self):
+        server = self.serve(StubPolicy())
+        obs = sample_observation()
+        obs["video"] = {k: np.concatenate([v, v]) for k, v in obs["video"].items()}
+        with server.client() as c:
+            with self.assertRaises(pc.PolicyServerError) as ctx:
+                c.get_action(obs)
+            self.assertIn("batch size 2", str(ctx.exception))
+            self.assertIs(c.info()["edge_budget"]["fits_jetson_budget"], True)
+
+    def test_wait_ready_reads_a_load_time_oom_from_the_servers_record(self):
+        tmp = Path(tempfile.mkdtemp(prefix="edge_record_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        record = tmp / "edge_budget.json"
+        eb.write_record(str(record), eb.does_not_fit(dict(BUDGET), "OutOfMemoryError", "load"))
+        with pc.PolicyClient("127.0.0.1", 1, timeout_ms=200) as c:   # nothing listens: the server died loading
+            waited, rec = serve_check.wait_ready(c, 30.0, str(record), 0.0, slice_s=0.3)
+            self.assertIsNone(waited)
+            self.assertIs(rec["fits_jetson_budget"], False)
+            with self.assertRaises(pc.PolicyClientError):            # a STALE record is not this run's answer
+                serve_check.wait_ready(c, 0.6, str(record), record.stat().st_mtime + 60, slice_s=0.3)
+            with self.assertRaises(pc.PolicyClientError):
+                serve_check.wait_ready(c, 0.6, None, 0.0, slice_s=0.3)
+
+    def test_remote_sim_policy_drives_the_server_like_upstreams_sim_wrapper(self):
+        from gr00t.eval._horizon_contract import PolicyHorizonSpec
+
+        server = self.serve(StubPolicy())
+        nested = sample_observation()
+        flat = {f"video.{k}": v for k, v in nested["video"].items()}
+        flat.update({f"state.{k}": v for k, v in nested["state"].items()})
+        flat[libero_observation.LANGUAGE_KEY] = ("put the bowl on the plate",)   # the sim's (B,) tuple
+        client_rec, server_rec = eval_libero.er.LatencyRecorder(), eval_libero.er.LatencyRecorder()
+        with server.client() as c:
+            remote = eval_libero.RemoteSimPolicy(c, server_recorder=server_rec)
+            policy = eval_libero.TimedPolicy(remote, client_rec)
+            contract = PolicyHorizonSpec.from_policy(policy, n_action_steps=8)   # upstream reads the horizons
+            self.assertEqual((contract.action_horizon, contract.n_action_steps), (HORIZON, 8))
+            self.assertEqual(contract.video_delta_indices, (0,))
+            policy.mark()
+            for _ in range(3):
+                action, _meta = policy.get_action(flat)
+            policy.close_span(24)
+            self.assertEqual(sorted(action), sorted(f"action.{k}" for k in ACTION_KEYS))
+            self.assertEqual(action["action.gripper"].shape, (1, HORIZON, 1))
+            self.assertEqual(action["action.gripper"].dtype, np.float32)
+            self.assertEqual(policy.reset()["reset"], server.policy.resets)
+        self.assertEqual((client_rec.summary()["count"], server_rec.summary()["count"]), (3, 3))
+        self.assertGreater(client_rec.summary()["control_hz"], 0.0)
 
 
 class LiberoObservationTest(unittest.TestCase):

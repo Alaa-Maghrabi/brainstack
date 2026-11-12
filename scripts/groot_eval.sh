@@ -9,6 +9,21 @@
 #                         [--n-envs N] [--n-action-steps N] [--max-episode-steps N]
 #                         [--output DIR] [--overwrite] [--timeout SEC] [--run-name NAME]
 #                         [--mujoco-gl egl|osmesa] [--seed N] [--tasks 0,3]
+#                         [--edge-budget] [--host ADDR] [--port 8604]
+#
+# --edge-budget (env BRAINSTACK_EDGE_BUDGET=1): the eval runs under the Jetson memory
+# cap (set_per_process_memory_fraction(12.5/32) before the load, one env). An OOM under
+# the cap is a RESULT — eval_info.json says fits_jetson_budget=false, the run is logged
+# with fits_jetson_budget=0 and this script exits 3; the cap is never raised.
+# Every tracked run carries action_latency_ms_p50/_p99, control_hz, vram_peak_gib (and
+# power_w under the budget) tagged device + latency_kind=measured. device=rtx5090 is a
+# desktop reference, never an edge latency.
+#
+# --host ADDR / --port N: remote-server mode. The checkpoint is NOT loaded here; LIBERO
+# runs in this container (host network) and asks a policy server that is already up —
+# on the Jetson: its LAN or tailnet address, never a Funnel URL — for every chunk.
+# --policy is then optional (a label for the output dir; without it pass --output),
+# and with --edge-budget the SERVER must have been started with --edge-budget.
 #
 # --episodes is PER TASK (5 over libero_spatial's 10 tasks = 50 rollouts), as in
 # `make lerobot.eval`. The harness is UPSTREAM Isaac-GR00T's own LIBERO eval
@@ -23,7 +38,8 @@
 # GPU: run as a GPU job (llama-server holds ~26 GB):
 #   robolab-job start groot-eval --gpu --dir <repo> -- make groot.eval ARGS="--policy <ckpt>"
 #
-# Exit codes: 0 the eval ran and a success rate was recorded · 1 it failed · 2 preconditions.
+# Exit codes: 0 the eval ran and a success rate was recorded · 1 it failed · 2 preconditions
+#             · 3 does not fit the Jetson budget (recorded and logged).
 
 set -uo pipefail
 
@@ -43,7 +59,16 @@ OVERWRITE=0
 RUN_NAME="${GROOT_EVAL_RUN_NAME:-groot-n1.7-libero-eval}"
 MUJOCO_GL="${GROOT_EVAL_MUJOCO_GL:-egl}"
 TIMEOUT="${GROOT_EVAL_TIMEOUT:-7200}"
+EDGE_BUDGET=0
+case "${BRAINSTACK_EDGE_BUDGET:-}" in 1|true|yes|on) EDGE_BUDGET=1 ;; esac
+REMOTE_HOST="${GROOT_EVAL_HOST:-}"
+REMOTE_PORT="${GROOT_EVAL_PORT:-}"
 extra=()
+# --metric= / --tag= lines of a summary's `edge` block (groot/edge_recorder.py, stdlib).
+edge_track_args() {
+    [[ -f "$repo_root/groot/edge_recorder.py" ]] || { echo "warn: groot/edge_recorder.py missing — edge metrics not logged" >&2; return 0; }
+    python3 "$repo_root/groot/edge_recorder.py" track-args "$1"
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -55,13 +80,26 @@ while [[ $# -gt 0 ]]; do
         --timeout)    TIMEOUT="${2:-}"; shift 2 ;;
         --run-name)   RUN_NAME="${2:-}"; shift 2 ;;
         --mujoco-gl)  MUJOCO_GL="${2:-}"; shift 2 ;;
-        --n-envs|--n-action-steps|--max-episode-steps|--seed|--tasks|--video-dir)
+        --edge-budget) EDGE_BUDGET=1; shift ;;
+        --host)       REMOTE_HOST="${2:-}"; shift 2 ;;
+        --port)       REMOTE_PORT="${2:-}"; shift 2 ;;
+        --n-envs|--n-action-steps|--max-episode-steps|--seed|--tasks|--video-dir|--timeout-ms|--ready-timeout|--edge-warmup)
                       extra+=("$1" "${2:-}"); shift 2 ;;
-        -h|--help)    sed -n '2,29p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,43p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
-[[ -n "$POLICY" ]] || { echo "--policy <checkpoint dir> is required (a checkpoint-N dir written by make groot.train)" >&2; exit 2; }
+REMOTE=0
+if [[ -n "$REMOTE_HOST" || -n "$REMOTE_PORT" ]]; then
+    REMOTE=1
+    REMOTE_HOST="${REMOTE_HOST:-127.0.0.1}"
+    REMOTE_PORT="${REMOTE_PORT:-8604}"
+    case "$REMOTE_HOST" in *[!0-9A-Za-z.:_-]*) echo "--host must be an address or host name (got '$REMOTE_HOST')" >&2; exit 2 ;; esac
+    [[ "$REMOTE_PORT" =~ ^[1-9][0-9]*$ && "$REMOTE_PORT" -le 65535 ]] || { echo "--port must be a TCP port (got '$REMOTE_PORT')" >&2; exit 2; }
+    [[ -n "$POLICY" || -n "$OUTPUT" ]] || { echo "remote-server mode: pass --output <dir> (or --policy as the label the output dir is keyed by)" >&2; exit 2; }
+else
+    [[ -n "$POLICY" ]] || { echo "--policy <checkpoint dir> is required (a checkpoint-N dir written by make groot.train)" >&2; exit 2; }
+fi
 case "$MUJOCO_GL" in egl|osmesa) ;; *) echo "--mujoco-gl must be egl or osmesa" >&2; exit 2 ;; esac
 for v in EPISODES TIMEOUT; do
     [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || { echo "$v must be a positive integer (got '${!v}')" >&2; exit 2; }
@@ -101,7 +139,7 @@ for d in "$NAS_CHECKPOINTS" "$NAS_CHECKPOINTS/models"; do
     [[ -d "$d" ]] || { echo "$d missing — run 'make nas.dirs'." >&2; exit 2; }
 done
 host_backbone="${BACKBONE/#\/models/$NAS_CHECKPOINTS/models}"
-if [[ ! -f "$host_backbone/config.json" ]]; then
+if [[ $REMOTE -eq 0 && ! -f "$host_backbone/config.json" ]]; then
     echo "BLOCKED: cosmos-reason2-2b (GR00T's gated VLM backbone) is not at $host_backbone." >&2
     echo "  1. accept the licence at $request_url" >&2
     echo "  2. put HF_TOKEN=hf_... in .env (or ~/.config/robolab/hf-token)" >&2
@@ -115,7 +153,7 @@ if [[ ! -d "$NAS_CHECKPOINTS/models/libero-assets" ]]; then
 fi
 host_policy="${POLICY/#\/models/$NAS_CHECKPOINTS/models}"
 host_policy="${host_policy/#\/checkpoints/$NAS_CHECKPOINTS}"
-[[ -f "$host_policy/config.json" ]] || { echo "policy $POLICY has no config.json ($host_policy)." >&2; exit 2; }
+[[ $REMOTE -eq 1 || -f "$host_policy/config.json" ]] || { echo "policy $POLICY has no config.json ($host_policy)." >&2; exit 2; }
 host_output="${OUTPUT/#\/checkpoints/$NAS_CHECKPOINTS}"
 if [[ "$OUTPUT_GIVEN" -eq 0 && "$OVERWRITE" -eq 0 && -f "$host_output/eval_info.json" ]]; then
     echo "REFUSED: $OUTPUT already contains eval_info.json — a previous eval of this checkpoint is there." >&2
@@ -134,7 +172,12 @@ echo "GPU: attaching (--gpus all)"
 
 mkdir -p logs
 log="logs/groot_eval_$(basename "$OUTPUT").log"
-echo "policy:   $POLICY  (embodiment libero_sim, run $RUN_NAME)"
+if [[ $REMOTE -eq 1 ]]; then
+    echo "policy:   REMOTE server tcp://$REMOTE_HOST:$REMOTE_PORT${POLICY:+  (label $POLICY)}  (run $RUN_NAME)"
+else
+    echo "policy:   $POLICY  (embodiment libero_sim, run $RUN_NAME)"
+fi
+[[ $EDGE_BUDGET -eq 1 ]] && echo "budget:   --edge-budget: Jetson cap 12.5/32, one env; an OOM is recorded as fits_jetson_budget=false"
 echo "env:      libero / $SUITE · $EPISODES episodes PER TASK ${extra[*]:-}"
 echo "output:   $OUTPUT  (host: $host_output)"
 echo "log:      $log"
@@ -152,8 +195,15 @@ args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
       -e MUJOCO_GL="$MUJOCO_GL")
 [[ "$MUJOCO_GL" == osmesa ]] && args+=(-e PYOPENGL_PLATFORM=osmesa)
 
-eval_args=(--policy "$POLICY" --task-suite "$SUITE" --episodes "$EPISODES" --output "$OUTPUT"
-           --backbone "$BACKBONE" --require-device cuda "${extra[@]}")
+eval_args=(--task-suite "$SUITE" --episodes "$EPISODES" --output "$OUTPUT" --backbone "$BACKBONE" "${extra[@]}")
+[[ -n "$POLICY" ]] && eval_args+=(--policy "$POLICY")
+if [[ $REMOTE -eq 1 ]]; then
+    args+=(--network host)   # reach the server as the reasoner loop does; LAN/tailnet for another machine
+    eval_args+=(--host "$REMOTE_HOST" --port "$REMOTE_PORT")
+else
+    eval_args+=(--require-device cuda)
+fi
+[[ $EDGE_BUDGET -eq 1 ]] && eval_args+=(--edge-budget)
 
 started="$(date +%s)"
 timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" \
@@ -161,6 +211,23 @@ timeout "$TIMEOUT" docker "${args[@]}" "$IMAGE" \
 rc=${PIPESTATUS[0]}
 
 info="$host_output/eval_info.json"
+if [[ $rc -eq 3 && -f "$info" ]]; then
+    # Does not fit the Jetson budget: a result. Log it (fits_jetson_budget=0 + tags), exit 3.
+    if [[ "$(stat -c %Y "$info")" -lt "$started" ]]; then
+        echo "groot eval: FAILED — exit 3 but $info was not written by this run" >&2
+        exit 1
+    fi
+    mapfile -t edge_args < <(edge_track_args "$info")
+    echo
+    echo "groot eval: DOES NOT FIT the Jetson budget (12.5/32 cap) — ${edge_args[*]}"
+    echo "eval_info.json: $info"
+    scripts/track.sh log --run-name "$RUN_NAME" --phase 4 --status fail "${edge_args[@]}" \
+        --param=policy="${POLICY:-remote}" --param=env="libero/$SUITE" --param=outcome=does_not_fit \
+        || echo "warn: tracking log failed — the result above still stands." >&2
+    echo
+    echo "EVAL_DOES_NOT_FIT: fits_jetson_budget=false recorded; the cap is not raised"
+    exit 3
+fi
 if [[ $rc -ne 0 || ! -f "$info" ]]; then
     echo
     if [[ $rc -eq 124 ]]; then
@@ -217,9 +284,14 @@ rate="$(sed -n 's/^SUCCESS_RATE=//p' <<<"$metrics")"
 ran_episodes="$(sed -n 's/^EPISODES=//p' <<<"$metrics")"
 vram="$(sed -n 's/^VRAM=//p' <<<"$metrics")"
 mapfile -t metric_args < <(grep -E '^--(metric|param)=' <<<"$metrics")
+# The edge block's metrics (p50/p99, control_hz, power, fits) + its device / latency_kind tags.
+mapfile -t edge_args < <(edge_track_args "$info" | grep -v '^--metric=vram_peak_gib=')
+metric_args+=("${edge_args[@]}")
+[[ $REMOTE -eq 1 ]] && metric_args+=("--param=policy_server=$REMOTE_HOST:$REMOTE_PORT")
 
 echo
 echo "closed-loop result: libero_success_rate=$rate over $ran_episodes episodes ($SUITE), vram_peak_gib=$vram"
+echo "edge:               ${edge_args[*]}"
 echo "eval_info.json:     $info"
 scripts/track.sh log --run-name "$RUN_NAME" --phase 4 --status pass "${metric_args[@]}" \
     || echo "warn: tracking log failed — the eval result above still stands." >&2

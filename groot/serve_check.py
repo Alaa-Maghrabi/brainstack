@@ -18,12 +18,26 @@ Which dataset the observation comes from follows the view: one written by
 else with `libero_observation.py`; a missing view is built from `--dataset` by
 the bridge that dataset's features call for.
 
+Every result carries an `edge` block (groot/edge_recorder.py): p50/p99 of the
+client end-to-end and the server-side latency per chunk, peak VRAM, the GPU
+power the server sampled, each tagged `device` (the SERVER's) and
+`latency_kind=measured`. `--edge-budget` additionally requires that the server
+was started with `--edge-budget` (the Jetson cap `12.5/32`) and records
+`fits_jetson_budget`. A server that ran out of memory under the cap — at load
+(its `--edge-record` file says so) or on a request — is a result, not a failed
+check: serve_check.json gets `fits_jetson_budget: false` and the exit code is 3.
+Use `--iters 50` or more when the percentiles are the point; p99 of 5 is the max.
+
+`--host` may be another machine (the server on the Jetson, this client on
+gpu-worker): give its LAN or tailnet address.
+
 Writes <output> (serve_check.json) and prints SERVE_CHECK_OK. Exit 0 ok · 1 the
-check failed · 2 preconditions (no view/dataset, server never came up).
+check failed · 2 preconditions (no view/dataset, server never came up) · 3 does
+not fit the Jetson budget (recorded).
 
     python serve_check.py --host 127.0.0.1 --port 8604 --output /checkpoints/groot/serve_check/x/serve_check.json
                           [--view DIR] [--dataset DIR] [--episode 0] [--frame 0] [--warmup 1] [--iters 5]
-                          [--ready-timeout 900] [--timeout-ms 60000]
+                          [--ready-timeout 900] [--timeout-ms 60000] [--edge-budget] [--edge-record FILE]
 """
 
 from __future__ import annotations
@@ -39,6 +53,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import edge_budget as eb  # noqa: E402
+import edge_recorder as er  # noqa: E402
 import groot_common as gc  # noqa: E402
 import libero_observation  # noqa: E402
 import policy_client as pc  # noqa: E402
@@ -79,23 +95,54 @@ def validate_action(action: dict, modality: dict, horizon: int) -> np.ndarray:
     return pc.stack_action(action, keys)
 
 
+def edge_of(info: dict, info_after: dict, client_ms: list, server_ms: list, budget: dict | None = None) -> dict:
+    """The `edge` block from what the server reports: its device label, VRAM peak, power, budget."""
+    client_rec, server_rec = er.LatencyRecorder(), er.LatencyRecorder()
+    client_rec.extend(client_ms)
+    server_rec.extend(server_ms)
+    vram = info_after.get("vram") or info.get("vram") or {}
+    return er.edge_block(
+        device=info_after.get("device_label") or info.get("device_label") or "unknown",
+        client=client_rec.summary(), server=server_rec.summary(),
+        vram_peak_gib=vram.get("peak_allocated_gib") if vram.get("measured") else None,
+        power=info_after.get("power"),
+        budget=budget if budget is not None else (info_after.get("edge_budget") or info.get("edge_budget")),
+        note="serve check: back-to-back requests on one observation, no closed loop (no control_hz)")
+
+
+def does_not_fit_result(record: dict, device: str, error: str, info: dict | None = None,
+                        info_after: dict | None = None) -> dict:
+    """serve_check.json for a server that ran out of memory under the cap: a result, exit 3."""
+    return {"fits_jetson_budget": False, "error": error, "chunk_shape": None,
+            "info": info or {}, "info_after": info_after or {},
+            "edge": er.edge_block(device=device, budget=record)}
+
+
 def run_check(client: pc.PolicyClient, observation: dict, gt_actions: np.ndarray | None,
               *, warmup: int, iters: int) -> dict:
     """The protocol part, reusable against a stub server (test_policy_client_offline.py)."""
     info = client.info()
     horizon = int(info["action_horizon"])
     modality = info["modality"]
-    for _ in range(max(warmup, 0)):
-        client.get_action(observation)
     client_ms, server_ms = [], []
     chunk = None
-    for _ in range(max(iters, 1)):
-        t0 = time.perf_counter()
-        action, meta = client.get_action(observation)
-        client_ms.append((time.perf_counter() - t0) * 1000.0)
-        if "server_latency_ms" in meta:
-            server_ms.append(float(meta["server_latency_ms"]))
-        chunk = validate_action(action, modality, horizon)
+    try:
+        for _ in range(max(warmup, 0)):
+            client.get_action(observation)
+        for _ in range(max(iters, 1)):
+            t0 = time.perf_counter()
+            action, meta = client.get_action(observation)
+            client_ms.append((time.perf_counter() - t0) * 1000.0)
+            if "server_latency_ms" in meta:
+                server_ms.append(float(meta["server_latency_ms"]))
+            chunk = validate_action(action, modality, horizon)
+    except pc.PolicyServerError as exc:
+        # An OOM under the edge cap is the server's answer to "does it fit": it says so in info.
+        after = client.info()
+        budget = after.get("edge_budget") or {}
+        if budget.get("enabled") and budget.get("fits_jetson_budget") is False:
+            return does_not_fit_result(budget, after.get("device_label") or "unknown", str(exc), info, after)
+        raise
     # Re-ask after inference: the first info() predates every get_action, so its
     # vram peak is the load-time peak only; this one also proves the server is
     # still up and counts what it served.
@@ -116,7 +163,9 @@ def run_check(client: pc.PolicyClient, observation: dict, gt_actions: np.ndarray
         "info": info,
         "info_after": info_after,
         "requests_served": info_after.get("requests_served"),
+        "edge": edge_of(info, info_after, client_ms, server_ms),
     }
+    result["fits_jetson_budget"] = result["edge"]["fits_jetson_budget"]
     if gt_actions is not None and len(gt_actions):
         n = min(horizon, len(gt_actions))
         if chunk.shape[-1] == gt_actions.shape[-1]:
@@ -144,7 +193,36 @@ def parse_args(argv=None):
     ap.add_argument("--iters", type=int, default=5)
     ap.add_argument("--ready-timeout", type=float, default=900.0, help="seconds to wait for the server's ping")
     ap.add_argument("--timeout-ms", type=int, default=60000, help="per-request reply timeout")
+    eb.add_argument(ap)
+    ap.add_argument("--edge-record", default=None,
+                    help="the server's --edge-record file (same NFS path): a load-time OOM under the cap "
+                         "is read from it instead of waiting out --ready-timeout")
     return ap.parse_args(argv)
+
+
+def wait_ready(client, timeout_s: float, edge_record: str | None, newer_than: float, slice_s: float = 10.0):
+    """(seconds waited, None) once ping answers, or (None, record) when the server recorded that it
+    does not fit while we waited. Raises PolicyClientError on timeout."""
+    t0 = time.monotonic()
+    while True:
+        left = timeout_s - (time.monotonic() - t0)
+        try:
+            client.wait_ready(max(min(slice_s, left), 0.0))
+            return time.monotonic() - t0, None
+        except pc.PolicyClientError:
+            record = eb.read_record(edge_record, newer_than)
+            if record and record.get("fits_jetson_budget") is False:
+                return None, record
+            if left <= slice_s:
+                raise pc.PolicyClientError(
+                    f"tcp://{client.host}:{client.port} did not answer ping within {timeout_s:.0f} s")
+
+
+def write_result(path: str, result: dict) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w") as fh:
+        json.dump(result, fh, indent=2)
+        fh.write("\n")
 
 
 def main(argv=None) -> int:
@@ -181,16 +259,40 @@ def main(argv=None) -> int:
     with pc.PolicyClient(args.host, args.port, args.timeout_ms) as client:
         print(f"waiting for tcp://{args.host}:{args.port} (up to {args.ready_timeout:.0f}s) ...", flush=True)
         try:
-            waited = client.wait_ready(args.ready_timeout)
+            waited, load_record = wait_ready(client, args.ready_timeout, args.edge_record, t_start - 1)
         except pc.PolicyClientError as exc:
             print(f"SERVE_CHECK_FAILED: {exc}", file=sys.stderr)
             return gc.EXIT_PRECONDITION
-        print(f"server answered ping after {waited:.1f}s")
-        try:
-            result = run_check(client, observation, gt, warmup=args.warmup, iters=args.iters)
-        except (AssertionError, pc.PolicyClientError, pc.PolicyServerError) as exc:
-            print(f"SERVE_CHECK_FAILED: {exc}", file=sys.stderr)
-            return 1
+        if load_record is not None:
+            device = (load_record.get("edge") or {}).get("device") or "unknown"
+            oom = load_record.get("oom") or {}
+            result = does_not_fit_result(load_record, device, f"OOM during {oom.get('stage')}: {oom.get('message')}")
+            waited = 0.0
+        else:
+            print(f"server answered ping after {waited:.1f}s")
+            if args.edge_budget and not (client.info().get("edge_budget") or {}).get("enabled"):
+                print("SERVE_CHECK_FAILED: --edge-budget given but the server was not started with "
+                      "--edge-budget — its memory is not capped, the check would not be an edge-budget row",
+                      file=sys.stderr)
+                return gc.EXIT_PRECONDITION
+            try:
+                result = run_check(client, observation, gt, warmup=args.warmup, iters=args.iters)
+            except (AssertionError, pc.PolicyClientError, pc.PolicyServerError) as exc:
+                print(f"SERVE_CHECK_FAILED: {exc}", file=sys.stderr)
+                return 1
+
+    if result.get("fits_jetson_budget") is False:
+        result.update({"host": args.host, "port": args.port, "policy": result["info"].get("policy"),
+                       "observation": obs_meta, "check_seconds": round(time.time() - t_start, 1),
+                       "written_at": gc.now_iso()})
+        write_result(args.output, result)
+        budget = result["edge"]["edge_budget"]
+        print(f"\ndoes not fit: {result['error']}\n  cap {budget.get('cap_gib')} GiB "
+              f"({eb.JETSON_BUDGET_GIB}/{eb.REFERENCE_GIB:.0f} of {budget.get('device_total_gib')} GiB) on "
+              f"{result['edge']['device']}; fits_jetson_budget=false recorded, the cap is not raised")
+        print(f"serve_check.json: {args.output}")
+        print("SERVE_CHECK_DOES_NOT_FIT")
+        return eb.EXIT_DOES_NOT_FIT
 
     info = result["info"]
     result.update({
@@ -209,10 +311,7 @@ def main(argv=None) -> int:
         "check_seconds": round(time.time() - t_start, 1),
         "written_at": gc.now_iso(),
     })
-    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-    with open(args.output, "w") as fh:
-        json.dump(result, fh, indent=2)
-        fh.write("\n")
+    write_result(args.output, result)
     vram = result["vram"]
     print(f"\nchunk {tuple(result['chunk_shape'])} float32 (horizon {result['action_horizon']}), range "
           f"[{result['action_min']:.3f}, {result['action_max']:.3f}], gripper(last) {result['gripper_last_step']:.3f}")
@@ -225,6 +324,15 @@ def main(argv=None) -> int:
     if result.get("gt_action_mae") is not None:
         print(f"vs demonstrator: MAE {result['gt_action_mae']:.4f} over {result['gt_steps_compared']} steps "
               f"(gripper demo {result['gt_gripper_first']:.0f})")
+    edge = result["edge"]
+    em = edge["tracking"]["metrics"]
+    print(f"edge: device={edge['device']} latency_kind={edge['latency_kind']} "
+          f"(is_edge_latency={str(edge['is_edge_latency']).lower()}) — action_latency_ms p50 "
+          f"{em.get('action_latency_ms_p50')} / p99 {em.get('action_latency_ms_p99')} over "
+          f"{edge['latency_chunks']} chunks, server p50 {em.get('server_action_latency_ms_p50')} / p99 "
+          f"{em.get('server_action_latency_ms_p99')}, power_w {em.get('power_w')}, "
+          f"fits_jetson_budget {edge['fits_jetson_budget']} (edge budget "
+          f"{'on, cap ' + str(edge['edge_budget'].get('cap_gib')) + ' GiB' if edge['edge_budget'].get('enabled') else 'off'})")
     print(f"serve_check.json: {args.output}")
     print("SERVE_CHECK_OK")
     return 0
