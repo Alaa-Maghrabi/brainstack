@@ -176,7 +176,7 @@ PY
 
 COPY smoke_groot.py groot_common.py libero_v3.py finetune_libero.py eval_libero.py \
      serve_policy.py policy_client.py serve_check.py libero_observation.py \
-     z1_v3.py finetune_z1.py z1_observation.py \
+     z1_v3.py finetune_z1.py z1_observation.py edge_budget.py edge_recorder.py \
      test_libero_v3_offline.py test_policy_client_offline.py test_z1_v3_offline.py /opt/brainstack/
 
 # The v3 bridge, end to end, on a synthetic dataset — fails the build, not a GPU run.
