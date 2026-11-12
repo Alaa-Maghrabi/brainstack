@@ -167,7 +167,10 @@ fi
 #     memory cap and its OOM -> fits_jetson_budget=false path on a fake
 #     torch.cuda, the recorder's p50/p99/Hz maths, the tegrastats parser on
 #     fixtures, the 0.0.0.0 bind refusal, and --edge-budget / --bind / --host
-#     through the groot wrappers. stdlib only, so it never SKIPs.
+#     through the groot wrappers; groot/test_failure_modes_offline.py (the
+#     failure-mode rules + the real E0 teacher fixture) and the host cases of
+#     groot/test_eval_paired_offline.py (records, summary.json, wrapper).
+#     stdlib only, so it never SKIPs.
 # --------------------------------------------------------------------------- #
 if ed_out="$(timeout 300 make edge.test 2>&1)"; then
     pass "edge: edge.test ok — $(printf '%s\n' "$ed_out" | grep -oE 'Ran [0-9]+ tests' | tr '\n' ' ')"

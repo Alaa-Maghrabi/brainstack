@@ -160,6 +160,9 @@ groot.finetune_z1: ## Fine-tune GR00T N1.7 on the Z1 pick-and-place harvest as a
 groot.eval: ## Closed-loop LIBERO eval of a GR00T checkpoint (GPU) -> success rate + tracking
 	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_eval.sh $(ARGS)
 
+groot.eval.paired: ## Paired closed-loop LIBERO eval behind the policy server, one record per episode (GPU) — ARGS="--policy <ckpt> --output /checkpoints/edge/<row> [--edge-budget] [--start-states <teacher run dir>] [--gate E0 --row teacher-s1]"
+	@GROOT_IMAGE=$(GROOT_IMAGE) $(TRACKING_URI_PASS) bash scripts/groot_eval_paired.sh $(ARGS)
+
 groot.serve: ## GR00T policy server on 127.0.0.1:8604 (GPU, ZMQ REQ/REP) — ARGS="--policy <ckpt> [--port N] [--detach] [--bind <LAN/tailnet addr>] [--edge-budget]"
 	@GROOT_IMAGE=$(GROOT_IMAGE) bash scripts/groot_serve.sh $(ARGS)
 
@@ -175,9 +178,11 @@ groot.test: ## Offline: v3 bridge + policy-server protocol + Z1 embodiment (in-i
 		python /opt/brainstack-tree/test_z1_v3_offline.py
 	@python3 scripts/test_groot_wrappers.py
 
-edge.test: ## Offline: edge-measurement harness — Jetson cap/OOM path (fake torch.cuda), p50/p99/Hz maths, tegrastats fixtures, bind refusal, --edge-budget/--bind/--host through the wrappers — host python3, no GPU
+edge.test: ## Offline: edge-measurement harness — Jetson cap/OOM path (fake torch.cuda), p50/p99/Hz maths, tegrastats fixtures, bind refusal, --edge-budget/--bind/--host through the wrappers, the failure-mode classifier (synthetic rules + real teacher-run fixture) and the paired eval's records/summary/wrapper — host python3, no GPU
 	@python3 groot/test_edge_offline.py
 	@python3 scripts/test_groot_wrappers.py EdgeWrapperTest
+	@python3 groot/test_failure_modes_offline.py
+	@python3 groot/test_eval_paired_offline.py
 
 groot.shell: ## Interactive shell in the GR00T image, NFS mounted
 	docker run --rm -it --platform linux/amd64 --gpus all \
