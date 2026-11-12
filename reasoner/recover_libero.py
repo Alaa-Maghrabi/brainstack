@@ -731,6 +731,10 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str,
         os.makedirs(video_dir, exist_ok=True)
     t_start = time.time()
 
+    if getattr(args, "edge_budget", False):
+        print("note: --edge-budget in the recovery loop caps the plan-phase reasoner only; the in-loop judge is "
+              "not capped and this summary carries no edge block (use make reasoner.loop for an edge row)",
+              file=sys.stderr)
     # The judge: the reasoner stays loaded for the whole run phase, beside the policy server.
     planner = None
     judge_block = {"device": None, "note": "no arm with a judge"}

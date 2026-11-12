@@ -355,6 +355,8 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
     success_step = 0 if success else None
     step = 0
     latencies: list[float] = []
+    server_latencies: list[float] = []
+    t_loop = time.perf_counter()
     terminated_early = False
     while step < max_steps and not success:
         if hooks is not None:
@@ -365,6 +367,8 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
         t0 = time.perf_counter()
         action, _meta = client.get_action(observation)
         latencies.append((time.perf_counter() - t0) * 1000.0)
+        if isinstance(_meta, dict) and "server_latency_ms" in _meta:
+            server_latencies.append(float(_meta["server_latency_ms"]))
         if action_horizon is not None:
             import numpy as np
 
@@ -393,6 +397,7 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
                     obs = changed
         if terminated_early:
             break
+    loop_s = time.perf_counter() - t_loop
     extra = hooks.finish(env, step, obs, bool(success)) if hooks is not None else {}
     return {
         **feed.record(),
@@ -405,6 +410,11 @@ def run_episode(env, client, *, mode: str, instruction: str, subgoals: list[str]
         "n_action_steps": int(n_action_steps),
         "chunk_requests": len(latencies),
         "policy_latency_ms": round(statistics.median(latencies), 2) if latencies else None,
+        # Every chunk, for the edge block's p50/p99 (client end-to-end / inside the server);
+        # loop_s is the closed loop alone (first request to last step), the control_hz base.
+        "policy_latencies_ms": [round(x, 2) for x in latencies],
+        "server_latencies_ms": [round(x, 2) for x in server_latencies],
+        "loop_s": round(loop_s, 3),
         "terminated_early": terminated_early,
         "start_state_restored": start_state is not None,
         "start_frame_sha256": start_sha,
@@ -489,6 +499,40 @@ def summarize(episodes: list[dict], plans: dict | None = None) -> dict:
 # --------------------------------------------------------------------------- #
 # LIBERO env + the two phases (in-image)
 # --------------------------------------------------------------------------- #
+def edge_summary(records: list[dict], info: dict, info_after: dict, plans_doc: dict | None,
+                 warmup: int = 1) -> dict:
+    """The run's `edge` block (groot/edge_recorder.py): p50/p99 per action chunk — client
+    end-to-end and inside the server — control_hz over the closed loops, the POLICY server's
+    peak VRAM and power, tagged with the server's device and latency_kind=measured.
+
+    Under --edge-budget `fits_jetson_budget` is true only if BOTH capped processes fit: the
+    policy server and, when the plans were made under the cap, the reasoner. Each was capped
+    on its own (12.5/32 per process) — this says nothing about the two resident together.
+    """
+    er = sp.edge_module("edge_recorder")
+    client_rec, server_rec = er.LatencyRecorder(warmup), er.LatencyRecorder(warmup)
+    for r in records:
+        client_rec.extend(r.get("policy_latencies_ms") or [])
+        server_rec.extend(r.get("server_latencies_ms") or [])
+        client_rec.span(int(r.get("steps") or 0), float(r.get("loop_s") or 0.0))
+    vram = info_after.get("vram") or info.get("vram") or {}
+    budget = dict(info_after.get("edge_budget") or info.get("edge_budget") or {"enabled": False,
+                                                                              "fits_jetson_budget": None})
+    reasoner_budget = ((plans_doc or {}).get("reasoner") or {}).get("edge_budget") or {}
+    if budget.get("enabled"):
+        budget["reasoner"] = reasoner_budget or {"enabled": False, "fits_jetson_budget": None}
+        if reasoner_budget.get("enabled") and reasoner_budget.get("fits_jetson_budget") is False:
+            budget["fits_jetson_budget"] = False
+    return er.edge_block(
+        device=info_after.get("device_label") or info.get("device_label") or "unknown",
+        client=client_rec.summary(), server=server_rec.summary(),
+        vram_peak_gib=vram.get("peak_allocated_gib") if vram.get("measured") else None,
+        power=info_after.get("power"), budget=budget,
+        note="control_hz = env steps / closed-loop seconds (policy round trips + sim stepping + rendering "
+             "+ video), all arms pooled; vram_peak_gib and power are the policy server's; the cap is per "
+             "process")
+
+
 def load_suite(task_suite: str):
     import gymnasium as gym
 
@@ -544,9 +588,16 @@ def plan_phase(args, suite, task_ids: list[int], out_dir: str) -> dict:
     frames_s = round(time.perf_counter() - t0, 1)
 
     # 2. the reasoner, loaded once, then freed (subgoal_plan: the Isaac loop plans the same way)
+    edge_record = os.path.join(out_dir, "edge_budget_reasoner.json")
     planner = sp.load_planner(args.reasoner_model, args.device, args.max_new_tokens, args.require_device,
-                              EXIT_PRECONDITION)
-    plans = sp.plan_entries(planner, entries, log=lambda line: print(line, flush=True))
+                              EXIT_PRECONDITION, edge_budget=args.edge_budget, edge_record=edge_record)
+    try:
+        plans = sp.plan_entries(planner, entries, log=lambda line: print(line, flush=True))
+    except Exception as exc:  # noqa: BLE001
+        record = sp.planner_oom(planner, exc)
+        if record is None:
+            raise
+        raise SystemExit(sp.edge_does_not_fit(record, edge_record))
     reasoner = planner.describe()
     reasoner.update({"vram": planner.close(), "image": "brainstack-groot (see README)"})
     doc = sp.plans_document(
@@ -600,6 +651,10 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str,
             print(f"LOOP_FAILED: {exc}", file=sys.stderr)
             raise SystemExit(EXIT_PRECONDITION)
         info = client.info()
+        if args.edge_budget and not (info.get("edge_budget") or {}).get("enabled"):
+            print("REFUSED: --edge-budget, but the policy server was not started with --edge-budget "
+                  "(the memory cap lives in the process that holds the model)", file=sys.stderr)
+            raise SystemExit(EXIT_PRECONDITION)
         modality = info["modality"]
         action_keys, state_keys, video_keys = modality["action"], modality["state"], modality["video"]
         language_key = modality["language"][0] if modality.get("language") else LANGUAGE_KEY
@@ -640,6 +695,12 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str,
                                               start_state=start_state, planned_frame_sha256=planned_sha,
                                               recorder=recorder)
                         except (pc.PolicyClientError, pc.PolicyServerError) as exc:
+                            budget = (client.info().get("edge_budget") or {}) if isinstance(
+                                exc, pc.PolicyServerError) else {}
+                            if budget.get("enabled") and budget.get("fits_jetson_budget") is False:
+                                budget["device_label"] = info.get("device_label")
+                                raise SystemExit(sp.edge_does_not_fit(
+                                    budget, os.path.join(out_dir, "edge_budget_policy.json"), "policy server"))
                             print(f"LOOP_FAILED: task {task_id} seed {seed} {mode}: {exc}", file=sys.stderr)
                             raise SystemExit(1)
                         finally:
@@ -676,6 +737,8 @@ def run_phase(args, suite, task_ids: list[int], plans_doc: dict, out_dir: str,
         info_after = client.info()
 
     summary = summarize(records, plans_doc)
+    summary["edge"] = edge_summary(records, info, info_after, plans_doc, warmup=args.edge_warmup)
+    summary["fits_jetson_budget"] = summary["edge"]["fits_jetson_budget"]
     policy_vram = info_after.get("vram") or info.get("vram") or {"measured": False}
     reasoner_vram = (plans_doc.get("reasoner") or {}).get("vram") or {"measured": False}
     peaks = [v["peak_allocated_gib"] for v in (policy_vram, reasoner_vram) if v.get("measured")]
@@ -755,6 +818,13 @@ def build_parser(description: str | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--port", type=int, default=8604)
     ap.add_argument("--timeout-ms", type=int, default=60000)
     ap.add_argument("--ready-timeout", type=float, default=900.0)
+    ap.add_argument("--edge-budget", action="store_true",
+                    default=os.environ.get("BRAINSTACK_EDGE_BUDGET", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="Jetson budget (env BRAINSTACK_EDGE_BUDGET=1): the reasoner is loaded under "
+                         "set_per_process_memory_fraction(12.5/32) and the policy server must have been started "
+                         "with --edge-budget; an OOM is recorded as fits_jetson_budget=false (exit 3), never retried")
+    ap.add_argument("--edge-warmup", type=int, default=1,
+                    help="action chunks dropped from the latency percentiles (warm-up)")
     ap.add_argument("--dry-run", action="store_true", help="print the resolved configuration and exit (no GPU)")
     return ap
 
@@ -786,6 +856,9 @@ def resolved_config(args) -> dict:
         "reasoner": {"model": args.reasoner_model, "max_new_tokens": args.max_new_tokens, "device": args.device},
         "video_dir": resolve_video_dir(args, args.output),
         "policy_server": f"tcp://{args.host}:{args.port}", "plans": args.plans or os.path.join(args.output, "plans.json"),
+        "edge_budget": {"enabled": bool(args.edge_budget), "fraction": "12.5/32",
+                        "applies_to": "reasoner (plan phase) + policy server (must be started with --edge-budget)",
+                        "latency_warmup_chunks": args.edge_warmup},
     }
 
 

@@ -43,6 +43,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -892,7 +893,8 @@ class WrapperTest(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}", "NAS_CHECKPOINTS": str(self.ck),
                     "FAKE_PLAN_ARGV": str(self.files["plan"]), "FAKE_RUN_ARGV": str(self.files["run"]),
                     "FAKE_SERVE_ARGV": str(self.files["serve"]), "FAKE_TRACK": str(self.files["track"])}
-        for k in ("FAKE_PLAN_RC", "FAKE_RUN_RC", "FAKE_SERVE_RC", "FAKE_STALE", "FAKE_VRAM", "FAKE_MISMATCHES"):
+        for k in ("FAKE_PLAN_RC", "FAKE_RUN_RC", "FAKE_SERVE_RC", "FAKE_STALE", "FAKE_VRAM", "FAKE_MISMATCHES",
+                  "BRAINSTACK_EDGE_BUDGET"):
             self.env.pop(k, None)
 
     def run_script(self, *args, **env):
@@ -959,6 +961,61 @@ class WrapperTest(unittest.TestCase):
         self.assertIn("flat 0.9200 vs subgoal 0.8400", r.stdout)
         self.assertNotIn("start_frame_mismatches", r.stderr)
         self.assertTrue((self.tmp / "logs").is_dir())
+
+    def stage_edge_recorder(self):
+        (self.tmp / "groot").mkdir(exist_ok=True)
+        shutil.copy(HERE.parent / "groot" / "edge_recorder.py", self.tmp / "groot" / "edge_recorder.py")
+
+    def test_edge_budget_caps_the_reasoner_and_the_server_and_reaches_the_run(self):
+        r = self.run_script("--edge-budget")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = "/checkpoints/reasoner/loop/groot-n1.7-libero-20k/checkpoint-20000"
+        plan, serve, run_ = self.argv("plan"), self.argv("serve"), self.argv("run")
+        self.assertIn("--edge-budget", plan)
+        self.assertIn("--edge-budget", run_)
+        self.assertIn("--edge-budget", serve)
+        self.assertEqual(self.flag(serve, "--edge-record"), f"{out}/edge_budget_policy.json")
+        self.assertEqual(self.flag(serve, "-p"), "127.0.0.1:8604:8604")       # still loopback only
+        r = self.run_script("--overwrite", BRAINSTACK_EDGE_BUDGET="1")           # the env switch
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--edge-budget", self.argv("serve"))
+
+    def test_without_edge_budget_nothing_is_capped(self):
+        env = {k: v for k, v in self.env.items() if k != "BRAINSTACK_EDGE_BUDGET"}
+        self.env = env
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for which in ("plan", "serve", "run"):
+            self.assertNotIn("--edge-budget", self.argv(which))
+
+    def test_a_reasoner_that_does_not_fit_is_logged_as_fits_0_and_exits_3(self):
+        self.stage_edge_recorder()
+        out = self.ck / "reasoner/loop/groot-n1.7-libero-20k/checkpoint-20000"
+        out.mkdir(parents=True)
+        record = out / "edge_budget_reasoner.json"
+        record.write_text(json.dumps({"fits_jetson_budget": False, "edge": {"tracking": {
+            "metrics": {"fits_jetson_budget": 0.0},
+            "tags": {"device": "rtx5090", "latency_kind": "measured", "edge_budget": "true"}}}}))
+        future = time.time() + 600                    # "written during this run"
+        os.utime(record, (future, future))
+        r = self.run_script("--edge-budget", FAKE_PLAN_RC="3")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("REASONER_LOOP_DOES_NOT_FIT", r.stdout)
+        self.assertIsNone(self.argv("serve"))         # nothing after the plan phase ran
+        self.assertIsNone(self.argv("run"))
+        t = self.argv("track")
+        self.assertIn("--metric=fits_jetson_budget=0.0", t)
+        self.assertIn("--tag=device=rtx5090", t)
+        self.assertIn("--param=does_not_fit_phase=plan", t)
+        self.assertEqual(self.flag(t, "--status"), "fail")
+
+    def test_exit_3_without_a_fresh_record_or_without_the_flag_is_a_failure(self):
+        self.stage_edge_recorder()
+        r = self.run_script("--edge-budget", FAKE_PLAN_RC="3")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIsNone(self.argv("track"))
+        r = self.run_script(FAKE_PLAN_RC="3")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
     def test_start_frame_mismatches_are_logged_and_warned_about(self):
         r = self.run_script(FAKE_MISMATCHES="3")

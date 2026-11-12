@@ -74,7 +74,39 @@ DRY_RUN=0
 OVERWRITE=0
 VIDEO_DIR=""
 NO_VIDEO=0
+# --edge-budget (env BRAINSTACK_EDGE_BUDGET=1): the reasoner (plan phase) and the policy
+# server each run under the Jetson memory cap, set_per_process_memory_fraction(12.5/32),
+# per process; an OOM is recorded as fits_jetson_budget=false and this script exits 3.
+EDGE_BUDGET=0
+case "${BRAINSTACK_EDGE_BUDGET:-}" in 1|true|yes|on) EDGE_BUDGET=1 ;; esac
 extra=()
+# --metric= / --tag= lines of a summary's `edge` block (groot/edge_recorder.py, stdlib).
+edge_track_args() {
+    [[ -f "$repo_root/groot/edge_recorder.py" ]] || { echo "warn: groot/edge_recorder.py missing — edge metrics not logged" >&2; return 0; }
+    python3 "$repo_root/groot/edge_recorder.py" track-args "$1"
+}
+# Exit 3: a capped process ran out of memory. Log the record it left, never retry.
+does_not_fit() {  # does_not_fit <phase>
+    # plan phase: the reasoner's record; run phase: the policy server's (the server also
+    # writes that file with fits=true after a good load, so the phase picks the file).
+    local rec="" f="$host_output/edge_budget_policy.json"
+    [[ "$1" == plan ]] && f="$host_output/edge_budget_reasoner.json"
+    [[ -f "$f" && "$(stat -c %Y "$f")" -ge "$started" ]] && rec="$f"
+    echo
+    if [[ -n "$rec" ]]; then
+        mapfile -t edge_args < <(edge_track_args "$rec")
+        echo "reasoner loop: DOES NOT FIT the Jetson budget ($1 phase) — ${edge_args[*]}"
+        echo "record: $rec"
+        scripts/track.sh log --run-name "$RUN_NAME" --phase 5 --status fail "${edge_args[@]}" \
+            --param=policy="$POLICY" --param=outcome=does_not_fit --param=does_not_fit_phase="$1" \
+            || echo "warn: tracking log failed — the result above still stands." >&2
+    else
+        echo "reasoner loop: exit 3 ($1 phase) but no fresh edge_budget_*.json under $host_output" >&2
+        exit 1
+    fi
+    echo "REASONER_LOOP_DOES_NOT_FIT: fits_jetson_budget=false recorded; the cap is not raised"
+    exit 3
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -92,10 +124,11 @@ while [[ $# -gt 0 ]]; do
         --video-dir)  VIDEO_DIR="${2:-}"; shift 2 ;;
         --no-video)   NO_VIDEO=1; shift ;;
         --dry-run)    DRY_RUN=1; shift ;;
+        --edge-budget) EDGE_BUDGET=1; shift ;;
         --recover)    RECOVER=1; shift ;;
         --arms|--inject|--inject-trigger|--inject-step|--inject-move-threshold|--inject-open-steps|--inject-settle-steps|--judge-every|--judge-max-new-tokens|--max-replans)
                       recover_extra+=("$1" "${2:-}"); shift 2 ;;
-        --tasks|--max-episode-steps|--steps-per-subgoal|--n-action-steps|--max-new-tokens|--modes|--timeout-ms)
+        --tasks|--max-episode-steps|--steps-per-subgoal|--n-action-steps|--max-new-tokens|--modes|--timeout-ms|--edge-warmup)
                       extra+=("$1" "${2:-}"); shift 2 ;;
         -h|--help)    sed -n '2,48p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -211,6 +244,7 @@ common=(run --rm --platform linux/amd64 --gpus all --shm-size 16g
 loop_args=(--output "$OUTPUT" --task-suite "$SUITE" --episodes "$EPISODES" --seed "$SEED"
            --reasoner-model "$REASONER_MODEL" "${extra[@]}")
 [[ "$OVERWRITE" -eq 1 ]] && loop_args+=(--overwrite)
+[[ "$EDGE_BUDGET" -eq 1 ]] && loop_args+=(--edge-budget)
 # Per-episode mp4s: default <output>/videos (decided in loop_libero.py), --no-video turns them off.
 if [[ "$NO_VIDEO" -eq 1 ]]; then loop_args+=(--no-video)
 elif [[ -n "$VIDEO_DIR" ]]; then loop_args+=(--video-dir "$VIDEO_DIR"); fi
@@ -221,6 +255,7 @@ plan_cmd=(docker "${common[@]}" "$IMAGE" python "/opt/brainstack-reasoner/$SCRIP
 run_env=()
 [[ "$RECOVER" -eq 1 ]] && run_env=(-e REASONER_JUDGE_DEVICE="$JUDGE_DEVICE")
 serve_cmd=(bash scripts/groot_serve.sh --policy "$POLICY" --port "$PORT" --name "$NAME" --detach)
+[[ "$EDGE_BUDGET" -eq 1 ]] && serve_cmd+=(--edge-budget --edge-record "$OUTPUT/edge_budget_policy.json")
 run_cmd=(docker "${common[@]}" "${run_env[@]}" --network host "$IMAGE" python "/opt/brainstack-reasoner/$SCRIPT"
          --phase run --host 127.0.0.1 --port "$PORT" --ready-timeout "$READY_TIMEOUT" "${loop_args[@]}")
 
@@ -278,6 +313,7 @@ if [[ "$PHASE" != run ]]; then
     echo "== 1/3 plan: start frames -> Cosmos-Reason2-2B subgoals -> $OUTPUT/plans.json"
     timeout "$TIMEOUT" "${plan_cmd[@]}" 2>&1 | tee "$log"
     rc=${PIPESTATUS[0]}
+    [[ $rc -eq 3 && "$EDGE_BUDGET" -eq 1 ]] && does_not_fit plan
     if [[ $rc -ne 0 ]]; then
         [[ $rc -eq 124 ]] && echo "reasoner loop: plan phase timed out" >&2
         echo "reasoner loop: plan phase FAILED (exit $rc) — see $log" >&2
@@ -311,6 +347,7 @@ else
 fi
 timeout "$TIMEOUT" "${run_cmd[@]}" 2>&1 | tee -a "$log"
 rc=${PIPESTATUS[0]}
+[[ $rc -eq 3 && "$EDGE_BUDGET" -eq 1 ]] && does_not_fit run
 if [[ $rc -ne 0 || ! -f "$host_output/summary.json" ]]; then
     echo
     if [[ $rc -eq 124 ]]; then
@@ -398,6 +435,10 @@ subgoal="$(sed -n 's/^SUBGOAL=//p' <<<"$metrics")"
 vram="$(sed -n 's/^VRAM=//p' <<<"$metrics")"
 mismatches="$(sed -n 's/^MISMATCHES=//p' <<<"$metrics")"
 mapfile -t metric_args < <(grep -E '^--(metric|param)=' <<<"$metrics")
+# The edge block (loop only): p50/p99 per chunk, control_hz, power, fits + device / latency_kind tags.
+mapfile -t edge_args < <(edge_track_args "$host_output/summary.json" | grep -v '^--metric=vram_peak_gib=')
+metric_args+=("${edge_args[@]}")
+[[ ${#edge_args[@]} -gt 0 ]] && echo "edge: ${edge_args[*]}"
 
 echo
 headline="$(sed -n 's/^HEADLINE=//p' <<<"$metrics")"

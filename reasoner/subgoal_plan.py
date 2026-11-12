@@ -269,6 +269,26 @@ def verdict_reply(reply: str, goal: str) -> dict:
             "valid": verdict is not None}
 
 
+def edge_module(name: str):
+    """groot/edge_budget.py or groot/edge_recorder.py (stdlib only), wherever groot/ is.
+
+    Inside brainstack-groot that is /opt/brainstack (BRAINSTACK_GROOT_DIR overrides);
+    on a checkout it is ../groot. A missing module means the image predates the edge
+    harness: BLOCKED, rebuild it — never a silent run without the cap.
+    """
+    import importlib
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    for d in (os.environ.get("BRAINSTACK_GROOT_DIR"), "/opt/brainstack", os.path.join(here, "..", "groot")):
+        if d and os.path.isfile(os.path.join(d, f"{name}.py")):
+            if d not in sys.path:
+                sys.path.append(d)
+            return importlib.import_module(name)
+    print(f"BLOCKED: {name}.py not found (BRAINSTACK_GROOT_DIR, /opt/brainstack, ../groot) — "
+          "`make groot.build` to get the edge harness into the image", file=sys.stderr)
+    raise SystemExit(2)
+
+
 class Planner:
     """Cosmos-Reason2-2B through plain transformers, the reasoner smoke's recipe (bf16, sdpa, greedy)."""
 
@@ -285,6 +305,7 @@ class Planner:
         self.device = device
         self.max_new_tokens = int(max_new_tokens)
         self.model_dir = model_dir
+        self.edge_budget = {"enabled": False, "fits_jetson_budget": None}  # set by load_planner
         self.revision = receipt_revision(model_dir)
         if self.device == "cuda":
             torch.cuda.synchronize()
@@ -346,7 +367,7 @@ class Planner:
                 "device": self.device, "dtype": "bfloat16" if self.device == "cuda" else "float32",
                 "attn": "sdpa", "max_new_tokens": self.max_new_tokens, "parameters_b": self.parameters_b,
                 "load_seconds": self.load_seconds, "transformers": self.transformers,
-                "torch": self.torch_version}
+                "torch": self.torch_version, "edge_budget": self.edge_budget}
 
     def close(self) -> dict:
         """Free the reasoner before the policy is driven; returns the peak VRAM it used."""
@@ -360,11 +381,31 @@ class Planner:
         return vram
 
 
+def edge_does_not_fit(record: dict, record_path: str | None, what: str = "reasoner") -> int:
+    """Write the does-not-fit record (with its `edge` block), say so, return the exit code (3)."""
+    eb, er = edge_module("edge_budget"), edge_module("edge_recorder")
+    oom = record.get("oom") or {}
+    if record_path:
+        eb.write_record(record_path, {**record, "stage": what,
+                                      "edge": er.edge_block(device=record.get("device_label") or "unknown",
+                                                            budget=record)})
+    print(f"EDGE_BUDGET_DOES_NOT_FIT: {what}: OOM during {oom.get('stage')} under the {record.get('cap_gib')} GiB "
+          f"cap — fits_jetson_budget=false recorded" + (f" in {record_path}" if record_path else "")
+          + "; the cap is not raised", file=sys.stderr)
+    return eb.EXIT_DOES_NOT_FIT
+
+
 def load_planner(model_dir: str, device: str, max_new_tokens: int, require_device: str | None = None,
-                 exit_precondition: int = 2) -> Planner:
+                 exit_precondition: int = 2, edge_budget: bool = False,
+                 edge_record: str | None = None) -> Planner:
     """The real planner or a SystemExit that says why not: no CUDA when it was
     required (1), weights not on NFS (precondition), or weights at another
-    revision than the manifest pins (1). `device` is auto | cuda | cpu."""
+    revision than the manifest pins (1). `device` is auto | cuda | cpu.
+
+    `edge_budget`: the Jetson cap (groot/edge_budget.py, 12.5/32 of the device) is
+    set BEFORE the load; one image per call is already batch 1. An OOM while
+    loading is written to `edge_record` as fits_jetson_budget=false and exits 3;
+    one while generating is the caller's to catch (`planner_oom`)."""
     import torch
 
     resolved = "cpu" if device == "cpu" else ("cuda" if torch.cuda.is_available() else "cpu")
@@ -375,8 +416,30 @@ def load_planner(model_dir: str, device: str, max_new_tokens: int, require_devic
         print(f"BLOCKED: reasoner weights missing at {model_dir} (manifest entry cosmos-reason2-2b, "
               "GATED) — `HF_HUB_DISABLE_XET=1 make models.pull NAME=cosmos-reason2-2b`", file=sys.stderr)
         raise SystemExit(exit_precondition)
+    budget = None
+    if edge_budget:
+        eb, er = edge_module("edge_budget"), edge_module("edge_recorder")
+        try:
+            budget = eb.apply(torch) if resolved == "cuda" else None
+        except eb.EdgeBudgetError:
+            budget = None
+        if budget is None:
+            print("FAIL: --edge-budget needs the reasoner on a CUDA device (the cap is a torch.cuda setting)",
+                  file=sys.stderr)
+            raise SystemExit(1)
+        budget["device_label"] = er.detect_device(torch.cuda.get_device_name(0))
+        print(f"reasoner: edge budget set_per_process_memory_fraction({eb.JETSON_BUDGET_GIB}/"
+              f"{eb.REFERENCE_GIB:.0f}) = {budget['cap_gib']} GiB on {budget['device_label']}, before the load",
+              flush=True)
     print(f"reasoner: loading {model_dir} on {resolved} ...", flush=True)
-    planner = Planner(model_dir, resolved, max_new_tokens)
+    try:
+        planner = Planner(model_dir, resolved, max_new_tokens)
+    except Exception as exc:  # noqa: BLE001
+        if budget is not None and eb.is_oom(exc):
+            raise SystemExit(edge_does_not_fit(eb.does_not_fit(budget, exc, "load"), edge_record))
+        raise
+    if budget is not None:
+        planner.edge_budget = eb.fits(budget)
     if planner.revision and planner.revision != MODEL_REVISION:
         print(f"FAIL: receipt says revision {planner.revision[:12]}, manifest pins {MODEL_REVISION[:12]}",
               file=sys.stderr)
@@ -384,6 +447,18 @@ def load_planner(model_dir: str, device: str, max_new_tokens: int, require_devic
     print(f"reasoner: {planner.parameters_b}B params in {planner.load_seconds}s, "
           f"transformers {planner.transformers}", flush=True)
     return planner
+
+
+def planner_oom(planner, exc: BaseException, stage: str = "generate") -> dict | None:
+    """The does-not-fit record if `exc` is an OOM of a planner under the edge budget, else None."""
+    budget = getattr(planner, "edge_budget", None) or {}
+    if not budget.get("enabled"):
+        return None
+    eb = edge_module("edge_budget")
+    if not eb.is_oom(exc):
+        return None
+    planner.edge_budget = eb.does_not_fit(budget, exc, stage)
+    return planner.edge_budget
 
 
 def plan_entries(planner, entries: list[dict], log=print) -> dict:
