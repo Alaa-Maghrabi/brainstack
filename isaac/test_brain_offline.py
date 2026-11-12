@@ -18,6 +18,9 @@ scripted policy client shaped like groot/policy_client.PolicyClient, and
   planner), the start-frame check;
 * the per-episode JSON, the mp4 with the instruction overlay, summary.json
   (flat vs subgoal per instruction, latency, VRAM from measurements only);
+* the replay policy (`replay:<dataset root>`, replay_policy.py): a harvest's
+  recorded actions stepped position-only in chunks, its scenes, the per-joint
+  tracking error against the recorded states, the dataset loader;
 * the `--dry-run` CLI; the Kit-side file, Dockerfile and Makefile as text.
 
 THIS IS NOT A PHYSICS OR A MODEL RESULT: the fake scene has no contact forces
@@ -48,6 +51,9 @@ import brain_loop as loop  # noqa: E402
 import domain_randomization as dr  # noqa: E402
 import eval_loop as el  # noqa: E402
 import pick_place_task as ppt  # noqa: E402
+import push_task as pt  # noqa: E402
+import replay_policy as rp  # noqa: E402
+import z1_urdf  # noqa: E402
 from pick_place_fake import FakeSceneEnv  # noqa: E402
 
 sp = loop.sp
@@ -940,6 +946,284 @@ def test_dry_run_cli_says_what_it_was():
         assert usage.returncode == 2
 
 
+# ------------------------------------------------------------------- replay
+REPLAY_ROOT = "/data/lerobot/brainstack/z1_sim_pickplace_v0"
+_HARVEST: dict = {}
+
+
+def _harvest(n: int = 3) -> rp.ReplayDataset:
+    """`n` expert episodes recorded in the fake scene (cached: 300 frames each)."""
+    if n not in _HARVEST:
+        _HARVEST[n] = rp.fake_harvest(n, 300, 30)
+    return _HARVEST[n]
+
+
+def _replay_cfg(tmp=None, **over) -> loop.BrainConfig:
+    return _cfg(tmp, **{"policy": f"replay:{REPLAY_ROOT}", "label": "replay-z1_sim_pickplace_v0", "arms": ("flat",),
+                        "frames": 300, "video": False, **over})
+
+
+class SpyEnv(FakeSceneEnv):
+    """The fake scene, remembering what each reset and step was handed."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.velocities, self.reset_with = [], []
+
+    def reset(self, randomization, warmup_budget):
+        self.reset_with.append(randomization)
+        return super().reset(randomization, warmup_budget)
+
+    def step(self, positions, velocities):
+        self.velocities.append(velocities)
+        return super().step(positions, velocities)
+
+
+def _replay_episode(cfg, dataset, env, episode=0):
+    client = loop.replay_client(cfg, dataset)
+    modality = loop.resolve_modality(client.info(), cfg)
+    record = loop.run_episode(env, client, modality, client.randomization(episode), cfg, episode, "flat", None,
+                              loop.joint_limits())
+    return record, client
+
+
+def test_replay_policy_is_configured_by_its_prefix_and_runs_the_flat_arm_only():
+    cfg = loop.resolve_config({"Z1_BRAIN_POLICY": f"replay:{REPLAY_ROOT}/"})
+    assert cfg.policy_kind == loop.REPLAY == "replay" and cfg.replay_root == REPLAY_ROOT
+    assert cfg.arms == ("flat",) and cfg.episodes == 10 and cfg.per_instruction is None
+    assert cfg.label == "replay-z1_sim_pickplace_v0"
+    assert cfg.output == "/checkpoints/isaac/brain/replay-z1_sim_pickplace_v0_id_seed0"
+    assert loop.run_name(cfg) == "isaac-brain-replay-z1_sim_pickplace_v0-id"
+    assert loop.resolve_config({"Z1_BRAIN_POLICY": f"replay:{REPLAY_ROOT}", "Z1_BRAIN_ARMS": "flat",
+                                "Z1_BRAIN_EPISODES": "3"}).episodes == 3
+    for bad in ({"Z1_BRAIN_ARMS": "flat,subgoal"}, {"Z1_BRAIN_ARMS": "subgoal"}, {"Z1_BRAIN_PER_INSTRUCTION": "5"},
+                {"Z1_BRAIN_PHASE": "frames"}):
+        assert _raises(ValueError, loop.resolve_config, {"Z1_BRAIN_POLICY": f"replay:{REPLAY_ROOT}", **bad}), bad
+    for policy in ("replay:", "replay:relative/root"):
+        assert _raises(ValueError, loop.resolve_config, {"Z1_BRAIN_POLICY": policy}), policy
+    # the other kinds are what they were, and bring no dataset
+    assert loop.resolve_config({}).policy_kind == loop.EXPERT and _cfg().policy_kind == "checkpoint"
+    assert loop.load_replay(_cfg()) is None and loop.load_replay(loop.resolve_config({})) is None
+    assert loop.resolve_config({}).arms == loop.ARMS and loop.resolve_config({}).episodes == 5
+
+
+def test_replay_feeds_the_recorded_actions_position_only_in_chunks():
+    dataset, cfg = _harvest(), _replay_cfg()
+    env = SpyEnv(cfg.camera_res)
+    record, client = _replay_episode(cfg, dataset, env)
+    episode = dataset.episodes[0]
+    info = client.info()
+    assert info["action_horizon"] == cfg.n_action_steps == 8 and info["policy"].startswith("replay:")
+    assert info["modality"]["state"] == info["modality"]["action"] == ["joints"] and not info["vram"]["measured"]
+    # the scene is the dataset episode's own stored randomization
+    assert env.reset_with == [episode.randomization]
+    # every recorded row became one joint command, in order, gripper included ...
+    lower, upper = (np.asarray(x, dtype=np.float32) for x in loop.joint_limits())
+    assert len(env.commands) == 300
+    assert np.allclose(np.stack(env.commands), np.clip(episode.action, lower, upper), atol=1e-7)
+    assert np.ptp(episode.action[:, 6]) > 0.1, "the jaw command is part of what is replayed"
+    # ... and NONE carried a velocity: the path a served checkpoint takes
+    assert env.velocities == [None] * 300
+    assert record["steps"] == 300 and record["chunk_requests"] == math.ceil(300 / 8) == client.requests
+    # the same commands in the same (kinematic) scene: the expert's result and states come back
+    assert record["outcome"] == loop.SUCCESS and episode.expert_success
+    track = record["policy_info"]
+    assert track["dataset_episode_index"] == episode.dataset_index and track["frames_compared"] == 300
+    assert track["joints"] == z1_urdf.joint_names(True) and len(track["tracking_error_max_rad"]) == 7
+    assert track["tracking_error_max_rad_all"] < 1e-6 and track["cube_error_max_m"] < 1e-6
+
+
+def test_replay_reports_the_tracking_error_per_joint_against_the_recorded_states():
+    dataset, cfg = _harvest(), _replay_cfg()
+    sag = (0.05, -0.02, 0.0, 0.0, 0.0, 0.0)
+    env = SpyEnv(cfg.camera_res, sag=sag)                  # a scene whose joints sit off their targets
+    record, client = _replay_episode(cfg, dataset, env)
+    track = record["policy_info"]
+    measured = np.stack([np.abs(q - dataset.episodes[0].state[t])
+                         for t, q in enumerate(env_states(env, dataset.episodes[0]))])
+    assert len(client.joint_errors) == 300
+    assert np.allclose(track["tracking_error_max_rad"], measured.max(axis=0), atol=1e-6)
+    assert np.allclose(track["tracking_error_mean_rad"], measured.mean(axis=0), atol=1e-6)
+    assert 0.04 < track["tracking_error_max_rad"][0] < 0.08 and 0.015 < track["tracking_error_max_rad"][1] < 0.04
+    assert track["tracking_error_max_rad"][2] < 1e-6, "joint3 has no sag: its error is its own, not a blend"
+    assert track["tracking_error_max_rad_all"] == max(track["tracking_error_max_rad"])
+    assert 0 <= track["worst_frame"] < 300
+    assert track["command_error_mean_rad"][0] > track["expert_command_error_mean_rad"][0]
+    assert record["outcome"] in (loop.SUCCESS, loop.POLICY_FAILURE), "a replay that misses is scored, not hidden"
+    # an episode cut short by a blank frame compares only the frames it ran
+    cut, _ = _replay_episode(_replay_cfg(inject_blank={0: 20}), dataset, SpyEnv(cfg.camera_res))
+    assert cut["outcome"] == loop.HARNESS_FAILURE and cut["policy_info"]["frames_compared"] == 21
+
+
+def env_states(env, episode):
+    """What the fake scene's joints were after each replayed command, recomputed
+    independently of the client: the same first-order lag + sag as FakeSim."""
+    q, out = np.zeros(7), []
+    lower, upper = (np.asarray(x, dtype=np.float32) for x in loop.joint_limits())
+    for row in np.clip(episode.action, lower, upper):
+        target = row.astype(np.float64).copy()
+        target[:6] += np.asarray(env.fake["sag"])
+        q = q + env.fake["lag"] * (target - q)
+        out.append(q.astype(np.float32))
+    return out
+
+
+def test_replay_run_tracks_success_and_tracking_error():
+    with tempfile.TemporaryDirectory() as tmp:
+        dataset, cfg = _harvest(), _replay_cfg(tmp, episodes=2)
+        env = SpyEnv(cfg.camera_res, sag=(0.03, 0.0, 0.0, 0.0, 0.0, 0.0))
+        lines: list[str] = []
+        summary = loop.run_brain(env, loop.replay_client(cfg, dataset), cfg, None, log=lines.append,
+                                 vram_probe=lambda: None)
+        out = Path(tmp)
+        assert sorted(p.name for p in (out / "episodes").iterdir()) == ["episode_000_flat.json",
+                                                                        "episode_001_flat.json"]
+        # the scenes are the dataset's first two episodes, not the eval's seeded draws
+        assert [r["episode_seed"] for r in env.reset_with] == [e.randomization["episode_seed"]
+                                                               for e in dataset.episodes[:2]]
+        assert env.reset_with[0]["episode_seed"] != loop.sample(cfg, 0)["episode_seed"]
+        record = json.loads((out / "episodes" / "episode_001_flat.json").read_text())
+        assert record["policy_info"]["dataset_episode_index"] == dataset.episodes[1].dataset_index
+        assert record["policy"].startswith("replay:") and "z1_fidelity_gaps" not in record["randomization"]
+        replay = summary["replay"]
+        assert replay["episodes_tracked"] == 2 and replay["expert_success_rate"] == 1.0
+        assert replay["joints"] == z1_urdf.joint_names(True)
+        per_episode = [json.loads((out / "episodes" / f"episode_00{i}_flat.json").read_text())["policy_info"]
+                       for i in (0, 1)]
+        assert np.allclose(replay["tracking_error_max_rad"],
+                           np.max([e["tracking_error_max_rad"] for e in per_episode], axis=0))
+        assert np.allclose(replay["tracking_error_mean_rad"],
+                           np.mean([e["tracking_error_mean_rad"] for e in per_episode], axis=0))
+        assert 0.02 < replay["tracking_error_max_rad_all"] < 0.06
+        assert summary["policy"]["kind"] == "replay" and summary["arms_run"] == ["flat"]
+        payload = summary["tracking"]
+        metrics = payload["metrics"]
+        assert metrics["replay_tracking_error_max_rad"] == round(replay["tracking_error_max_rad_all"], 6)
+        assert metrics["replay_tracking_error_mean_rad"] == round(replay["tracking_error_mean_rad_all"], 6)
+        for joint in z1_urdf.joint_names(True):
+            assert f"replay_tracking_error_max_rad_{joint}" in metrics, joint
+            assert f"replay_tracking_error_mean_rad_{joint}" in metrics, joint
+        assert metrics["replay_tracking_error_max_rad_joint1"] > metrics["replay_tracking_error_max_rad_joint3"]
+        assert f"{loop.METRIC}_flat" in metrics and f"{loop.METRIC}_subgoal" not in metrics
+        assert metrics["replay_episodes_tracked"] == 2 and metrics["replay_expert_success_rate"] == 1.0
+        assert payload["tags"]["policy_kind"] == "replay" and payload["tags"]["arms"] == "flat"
+        assert payload["params"]["replay_dataset"] == REPLAY_ROOT and payload["params"]["drive"] == "position-only"
+        assert all(isinstance(v, (int, float)) for v in metrics.values())
+        said: list[str] = []
+        assert loop.report(summary, log=said.append)
+        assert any("replay tracking error vs recorded observation.state" in x for x in said)
+        assert any(x.startswith("BRAIN_TRACKING: ") for x in said)
+    # a checkpoint's or the expert's run carries none of it
+    plain = loop.summarize(_cfg(arms=("flat",)), [_record(0, "flat", loop.SUCCESS)])
+    assert "replay" not in plain and not [k for k in plain["tracking"]["metrics"] if k.startswith("replay_")]
+    assert "replay_dataset" not in plain["tracking"]["params"]
+
+
+def _write_harvest(root: Path, dataset: rp.ReplayDataset, failed=(), fps: int = 30) -> None:
+    """`dataset`'s episodes as a LeRobot v3.0 pick-and-place harvest on disk, written
+    by the harvest's own writer, with the sidecar the harvest leaves beside it."""
+    try:
+        import pyarrow  # noqa: F401
+        import pandas  # noqa: F401
+    except ImportError as exc:
+        raise Skip(f"needs pyarrow + pandas, as the harvest's writer does ({exc})") from exc
+    from lerobot_writer import LeRobotV3Writer
+
+    features = pt.harvest_features(ppt.TASK_KIND, z1_urdf.joint_names(True), gripper=True)
+    writer = LeRobotV3Writer(root=root, fps=fps, robot_type="unitree_z1_sim", features=features,
+                             task=pt.TASK_TEXT[ppt.TASK_KIND])
+    rows = []
+    for episode in dataset.episodes:
+        goal = episode.randomization["goal"]["position_m"]
+        writer.add_episode({"action": episode.action, "observation.state": episode.state,
+                            "observation.velocity": np.zeros_like(episode.state),
+                            "observation.environment_state": episode.env_state,
+                            **ppt.episode_labels(episode.env_state, goal)},
+                           task=episode.randomization["instruction"])
+        row = {**episode.randomization, "z1_fidelity_gaps": {"cached": True}}
+        if episode.dataset_index in failed:
+            row["success"] = False
+        rows.append(row)
+    writer.finalize()
+    (root / rp.SIDECAR).write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_replay_dataset_is_read_from_a_harvest_on_disk_expert_successes_only():
+    source = _harvest(3)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "z1_sim_pickplace_v0"
+        _write_harvest(root, source, failed={source.episodes[1].dataset_index})
+        cfg = _replay_cfg(policy=f"replay:{root}", episodes=2)
+        dataset = loop.load_replay(cfg)
+        first, third = source.episodes[0], source.episodes[2]
+        assert [e.dataset_index for e in dataset.episodes] == [first.dataset_index, third.dataset_index], \
+            "the episode the expert missed is skipped"
+        assert dataset.total_episodes == 3 and dataset.expert_successes == 2 and not dataset.fake
+        for got, want in zip(dataset.episodes, (first, third)):
+            assert got.action.shape == (300, 7) and got.action.dtype == np.float32
+            assert np.array_equal(got.action, want.action) and np.array_equal(got.state, want.state)
+            assert np.array_equal(got.env_state, want.env_state)
+            assert got.randomization["episode_seed"] == want.randomization["episode_seed"]
+            assert got.randomization["goal"] == want.randomization["goal"] and got.expert_success
+            assert "z1_fidelity_gaps" not in got.randomization
+        assert dataset.describe()["episodes"] == [first.dataset_index, third.dataset_index]
+        assert dataset.describe()["harvest_run_seeds"] == [rp.FAKE_SEED]
+        # and it replays: the loaded rows drive the scene to the recorded states
+        record, _ = _replay_episode(cfg, dataset, SpyEnv(cfg.camera_res), episode=1)
+        assert record["outcome"] == loop.SUCCESS and record["policy_info"]["tracking_error_max_rad_all"] < 1e-6
+        assert record["policy_info"]["dataset_episode_index"] == third.dataset_index
+        # what cannot be replayed as asked is refused before anything runs
+        for over, needle in (({"episodes": 3}, "3 were asked for"), ({"fps": 15}, "30 fps"),
+                             ({"frames": 301}, "300 frames")):
+            try:
+                loop.load_replay(_replay_cfg(policy=f"replay:{root}", **{"episodes": 2, **over}))
+            except rp.ReplayError as exc:
+                assert needle in str(exc), (needle, str(exc))
+            else:
+                raise AssertionError(f"{over} was accepted")
+        assert issubclass(rp.ReplayError, ValueError), "z1_brain turns it into BRAIN_FAIL, exit 2"
+        assert _raises(rp.ReplayError, loop.load_replay, _replay_cfg(policy=f"replay:{tmp}/nowhere"))
+        info = json.loads((root / "meta" / "info.json").read_text())
+        info["features"]["action"]["shape"] = [6]
+        (root / "meta" / "info.json").write_text(json.dumps(info))
+        assert _raises(rp.ReplayError, loop.load_replay, cfg), "a 6-joint harvest is not this scene"
+
+
+def test_replay_chunks_are_padded_at_the_tail_and_never_read_past_the_episode():
+    dataset = _harvest()
+    client = rp.ReplayClient(dataset, 8, sp.LANGUAGE_KEY)
+    client.begin_episode(dataset.randomization(0))
+    chunks = [client.get_action({})[0]["joints"] for _ in range(38)]
+    assert all(c.shape == (1, 8, 7) and c.dtype == np.float32 for c in chunks)
+    assert np.array_equal(chunks[0][0], dataset.episodes[0].action[:8])
+    assert np.array_equal(chunks[37][0, :4], dataset.episodes[0].action[296:])
+    assert np.array_equal(chunks[37][0, 4:], np.repeat(dataset.episodes[0].action[-1:], 4, axis=0))
+    assert _raises(RuntimeError, client.get_action, {}), "past the episode is an error, not a held pose"
+    client.begin_episode(dataset.randomization(1))
+    assert np.array_equal(client.get_action({})[0]["joints"][0], dataset.episodes[1].action[:8])
+    # a run longer than the episode is a harness failure (the policy has no action), never a score
+    record, _ = _replay_episode(_replay_cfg(frames=310), dataset, SpyEnv(RES))
+    assert record["outcome"] == loop.HARNESS_FAILURE and record["failure_reason"] == loop.POLICY_UNAVAILABLE
+
+
+def test_replay_dry_run_replays_a_fake_harvest_and_never_reads_the_dataset():
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = loop.resolve_config({"Z1_BRAIN_EPISODES": "1", "Z1_BRAIN_OUTPUT": str(Path(tmp) / "real"),
+                                   "Z1_BRAIN_POLICY": f"replay:{tmp}/no-such-dataset", "Z1_BRAIN_VIDEO": "0"})
+        lines: list[str] = []
+        summary = loop.dry_run(cfg, str(Path(tmp) / "fake"), log=lines.append)
+        assert not (Path(tmp) / "real").exists() and cfg.label == "replay-no-such-dataset"
+        assert summary["dry_run"] and set(summary["fakes"]) == {"scene", "dataset", "policy"}
+        assert summary["replay"]["fake"] is True and summary["policy"]["kind"] == "replay"
+        assert summary["arms"]["flat"]["success_rate"] == 1.0 and summary["arms_run"] == ["flat"]
+        assert summary["replay"]["tracking_error_max_rad_all"] < 1e-6
+        assert (Path(tmp) / "fake" / "summary.json").exists()
+        assert not (Path(tmp) / "fake" / "frames.json").exists(), "nothing is planned for a replay"
+        described: list[str] = []
+        loop.describe(cfg, log=described.append)
+        assert any("position-only" in x for x in described) and not any("eval seed" in x for x in described)
+
+
 # --------------------------------------------------- the Kit side, as text
 def test_kit_side_uses_the_shared_scene_and_leaves_the_loop_to_brain_loop():
     source = (HERE / "z1_brain.py").read_text()
@@ -957,8 +1241,15 @@ def test_kit_side_uses_the_shared_scene_and_leaves_the_loop_to_brain_loop():
     assert not [n for n in tree.body if isinstance(n, ast.ClassDef)], "the env is z1_scene.SceneEnv, not a copy"
     # a bad Z1_BRAIN_* value, a missing plans.json or an existing result fails before Kit boots
     boot = source.index("SimulationApp({")
-    for early in ("loop.resolve_config()", "loop.load_plans(CFG)", "summary.json", "CFG.frames_path"):
+    for early in ("loop.resolve_config()", "loop.load_plans(CFG)", "summary.json", "CFG.frames_path",
+                  "loop.load_replay(CFG)"):
         assert source.index(early) < boot, early
+    # the replay is a client like the others: no second loop, no drive of its own on the Kit side
+    assert "loop.replay_client(cfg, REPLAY)" in source and "ArticulationAction" not in source
+    replay_tree = ast.parse((HERE / "replay_policy.py").read_text())
+    replay_top = {a.name.split(".")[0] for n in replay_tree.body if isinstance(n, ast.Import) for a in n.names} | \
+                 {n.module.split(".")[0] for n in replay_tree.body if isinstance(n, ast.ImportFrom) and n.module}
+    assert not replay_top & {"isaacsim", "omni", "pxr", "torch", "pyarrow", "pandas", "brain_loop"}
     for marker in ("BRAIN_OK", "BRAIN_FRAMES_OK", "BRAIN_FAIL"):
         assert marker in source
     imported = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names} | \
@@ -974,7 +1265,7 @@ def test_kit_side_uses_the_shared_scene_and_leaves_the_loop_to_brain_loop():
 
 def test_image_make_and_wrapper_carry_the_runner():
     dockerfile = (REPO / "isaac" / "Dockerfile").read_text()
-    for name in ("brain_loop.py", "z1_brain.py", "pick_place_fake.py", "test_brain_offline.py"):
+    for name in ("brain_loop.py", "z1_brain.py", "pick_place_fake.py", "test_brain_offline.py", "replay_policy.py"):
         assert name in dockerfile, name
     for package in ("pyzmq==", "msgpack==", "msgpack-numpy=="):
         assert package in dockerfile, package
@@ -983,8 +1274,10 @@ def test_image_make_and_wrapper_carry_the_runner():
     assert "test_brain_offline.py" in makefile and "test_isaac_brain_wrapper.py" in makefile
     wrapper = (REPO / "scripts" / "isaac_brain.sh").read_text()
     for needle in ("/opt/brainstack-reasoner:ro", "/opt/brainstack-groot:ro", "plan_frames.py", "groot_serve.sh",
-                   "Z1_BRAIN_PHASE=frames", "Z1_BRAIN_PHASE=run", "BRAIN_TRACKING"):
+                   "Z1_BRAIN_PHASE=frames", "Z1_BRAIN_PHASE=run", "BRAIN_TRACKING", "replay:",
+                   "replay_tracking_error_max_rad"):
         assert needle in wrapper, needle
+    assert "replay:" in makefile
     assert wrapper.index("== frames") < wrapper.index("== plan") < wrapper.index("== serve") < wrapper.index("== run"), \
         "plan before serve before run"
 

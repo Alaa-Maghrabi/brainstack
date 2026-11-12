@@ -15,7 +15,9 @@ server; --arms flat skipping the plan; the retry on Kit's exit 139 only; a
 failed step stopping the ones after it; the tracked run (phase 5, both rates);
 the refusal to log a run that lacks a rate; bad arguments; --dry-run running
 nothing but the fakes; the default of >= 5 episodes per instruction (and the
-refusal of a run whose image ignored it); summary.json attached to the tracked run.
+refusal of a run whose image ignored it); summary.json attached to the tracked run;
+the replay policy (--policy replay:/data/...): one Isaac step, flat arm, no plan and
+no server, its dataset as a precondition, its tracking error in the tracked run.
 """
 import json
 import os
@@ -30,6 +32,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "isaac_brain.sh"
 CKPT = "/checkpoints/groot/finetune/z1-pick/checkpoint-20000"
+REPLAY = "replay:/data/lerobot/brainstack/z1_sim_pickplace_v0"
 
 # `docker run` is told apart by the script it names; an Isaac run by its phase.
 # Everything else (image inspect, the GPU probe, logs, rm -f) is recorded and succeeds.
@@ -92,6 +95,20 @@ def payload(flat=0.8, subgoal=0.6, arms=("flat", "subgoal"), harness=0, mismatch
                  "sim": "isaac-z1", "arms": "+".join(arms)},
         "params": {"policy_path": "expert", "episodes": episodes, "per_instruction_min": per_instruction,
                    "output": "/checkpoints/isaac/brain/x"}})
+
+
+def replay_payload(track=True, flat=0.3):
+    """What a replay run prints: the flat rate plus the tracking error against the recorded states."""
+    doc = json.loads(payload(flat=flat, arms=("flat",), policy="replay-z1_sim_pickplace_v0",
+                             per_instruction="none", episodes=10))
+    doc["tags"]["policy_kind"] = "replay"
+    doc["params"]["policy_path"] = REPLAY
+    if track:
+        doc["metrics"].update({"replay_tracking_error_max_rad": 0.412345, "replay_tracking_error_mean_rad": 0.031,
+                               "replay_tracking_error_max_rad_joint2": 0.412345,
+                               "replay_tracking_error_mean_rad_jointGripper": 0.002,
+                               "replay_expert_success_rate": 1.0, "replay_episodes_tracked": 10})
+    return json.dumps(doc)
 
 
 def _exe(path, text):
@@ -404,6 +421,104 @@ class WrapperTest(unittest.TestCase):
         p = self.run_wrapper(FAKE_TRACK_RC="1")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("tracking log failed", p.stderr)
+
+    # ------------------------------------------------------------ replay
+    def replay_dataset(self):
+        meta = self.tmp / "datasets/lerobot/brainstack/z1_sim_pickplace_v0/meta"
+        meta.mkdir(parents=True)
+        (meta / "info.json").write_text("{}")
+        (meta / "brainstack_domain_randomization.jsonl").write_text("{}\n")
+        return meta
+
+    def test_replay_is_one_isaac_step_flat_arm_no_plan_no_server(self):
+        self.replay_dataset()
+        p = self.run_wrapper("--policy", REPLAY, FAKE_TRACKING=replay_payload())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.order(), ["run"], "nothing to plan, nothing to serve")
+        self.assertIsNone(self.read("serve.args"))
+        self.assertIsNone(self.read("plan.args"))
+        envs = self.envs("run")
+        self.assertEqual(envs["Z1_BRAIN_POLICY"], REPLAY)
+        self.assertEqual(envs["Z1_BRAIN_POLICY_LABEL"], "replay-z1_sim_pickplace_v0")
+        self.assertEqual((envs["Z1_BRAIN_ARMS"], envs["Z1_BRAIN_EPISODES"], envs["Z1_BRAIN_PHASE"]),
+                         ("flat", "10", "run"))
+        self.assertNotIn("Z1_BRAIN_PER_INSTRUCTION", envs)
+        self.assertNotIn("Z1_BRAIN_POLICY_HOST", envs)
+        self.assertEqual(envs["Z1_BRAIN_OUTPUT"], "/checkpoints/isaac/brain/replay-z1_sim_pickplace_v0_id_seed0")
+        args = self.read("run.args.1")
+        self.assertIn(f"{self.tmp}/datasets:/data", args, "the dataset is read through the harvest's mount")
+        self.assertNotIn("--network", args)
+        self.assertIn("--gpus all", args)
+        track = self.read("track.args").splitlines()
+        self.assertEqual(track[:7], ["log", "--run-name", "isaac-brain-replay-z1_sim_pickplace_v0-id", "--phase", "5",
+                                     "--status", "pass"])
+        for arg in ("--metric=sim_pick_place_success_rate_flat=0.3", "--metric=replay_tracking_error_max_rad=0.412345",
+                    "--metric=replay_tracking_error_mean_rad=0.031",
+                    "--metric=replay_tracking_error_max_rad_joint2=0.412345",
+                    "--metric=replay_tracking_error_mean_rad_jointGripper=0.002",
+                    "--tag=policy_kind=replay", "--tag=policy=replay-z1_sim_pickplace_v0"):
+            self.assertIn(arg, track)
+        self.assertIn("replay result:", p.stdout)
+        self.assertIn("max 0.412345 rad, mean 0.031 rad", p.stdout)
+        self.assertIn("BRAIN_OK: replay of /data/lerobot/brainstack/z1_sim_pickplace_v0 — success 0.3000", p.stdout)
+        self.assertIn("episodes=10", p.stdout)
+        # --episodes and the other knobs still reach the container
+        shutil.rmtree(self.fake); self.fake.mkdir()
+        p = self.run_wrapper("--policy", REPLAY + "/", "--episodes", "12", "--n-action-steps", "16", "--arms", "flat",
+                             "--no-video", FAKE_TRACKING=replay_payload())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        envs = self.envs("run")
+        self.assertEqual((envs["Z1_BRAIN_EPISODES"], envs["Z1_BRAIN_N_ACTION_STEPS"], envs["Z1_BRAIN_VIDEO"]),
+                         ("12", "16", "0"))
+        self.assertEqual(envs["Z1_BRAIN_POLICY_LABEL"], "replay-z1_sim_pickplace_v0")
+
+    def test_replay_refuses_what_does_not_apply_and_needs_its_dataset(self):
+        meta = self.replay_dataset()
+        for args in (["--arms", "flat,subgoal"], ["--arms", "subgoal"], ["--per-instruction", "5"],
+                     ["--phase", "frames"], ["--phase", "plan"]):
+            p = self.run_wrapper("--policy", REPLAY, *args, FAKE_TRACKING=replay_payload())
+            self.assertEqual(p.returncode, 2, args)
+            self.assertEqual(self.order(), [], args)
+        for policy in ("replay:", "replay:lerobot/z1", "replay:/checkpoints/elsewhere"):
+            p = self.run_wrapper("--policy", policy, FAKE_TRACKING=replay_payload())
+            self.assertEqual(p.returncode, 2, policy)
+            self.assertIn("/data", p.stderr)
+            self.assertEqual(self.order(), [], policy)
+        (meta / "brainstack_domain_randomization.jsonl").unlink()
+        p = self.run_wrapper("--policy", REPLAY, FAKE_TRACKING=replay_payload())
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("MISSING  replay dataset /data/lerobot/brainstack/z1_sim_pickplace_v0", p.stdout)
+        self.assertEqual(self.order(), [])
+        # the reasoner weights and the groot image are not this run's preconditions
+        (meta / "brainstack_domain_randomization.jsonl").write_text("{}\n")
+        (self.ck / "models/cosmos-reason2-2b/config.json").unlink()
+        p = self.run_wrapper("--policy", REPLAY, FAKE_TRACKING=replay_payload(),
+                             FAKE_MISSING="brainstack-groot:latest")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_a_replay_without_its_tracking_error_is_not_logged(self):
+        self.replay_dataset()
+        p = self.run_wrapper("--policy", REPLAY, FAKE_TRACKING=replay_payload(track=False))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("replay_tracking_error_max_rad", p.stderr)
+        self.assertIsNone(self.read("track.args"))
+
+    def test_replay_dry_run_replays_a_fake_harvest_on_the_host(self):
+        p = self.run_wrapper("--policy", REPLAY, "--episodes", "1", "--no-video", "--dry-run",
+                             FAKE_MISSING="brainstack-isaac:latest")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.order(), [])
+        self.assertIn("dry run: fake harvest of", p.stdout)
+        self.assertIn("replay tracking error vs recorded observation.state", p.stdout)
+        self.assertIn("BRAIN_DRY_RUN_OK: fakes only", p.stdout)
+        self.assertIn("1. run:", p.stdout)
+        self.assertIn("2. tracking:", p.stdout)
+        self.assertIn("--metric=replay_tracking_error_max_rad=...", p.stdout)
+        for absent in ("frames:", "plan:", "serve:"):
+            self.assertNotIn(absent, p.stdout.split("commands a real run issues")[1])
+        self.assertIn("MISSING  replay dataset", p.stdout, "the dry run says the dataset is not there, and goes on")
+        self.assertIn(f'ARGS="--policy {REPLAY} --episodes 1 --split id"', p.stdout)
+        self.assertIn("DRY_RUN_OK", p.stdout)
 
     # ------------------------------------------------------ preconditions
     def test_bad_arguments_are_rejected_before_anything_runs(self):

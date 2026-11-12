@@ -17,7 +17,7 @@
 #              per episode -> episodes/*.json, videos/*.mp4, summary.json
 #   then the server is stopped and the summary's metrics are logged (phase 5).
 #
-#   scripts/isaac_brain.sh [--policy expert|/checkpoints/...] [--embodiment TAG]
+#   scripts/isaac_brain.sh [--policy expert|/checkpoints/...|replay:/data/...] [--embodiment TAG]
 #                          [--per-instruction 5 | --episodes N] [--split id|shift] [--seed INDEX]
 #                          [--arms flat,subgoal] [--frames N] [--fps N]
 #                          [--n-action-steps 8] [--steps-per-subgoal N]
@@ -31,6 +31,13 @@
 #
 # --policy expert (default) runs the scripted pick-and-place expert as the policy:
 #   no GR00T server, the harness check. A checkpoint path is served by step 3.
+# --policy replay:<dataset root> (a container path under /data, e.g.
+#   replay:/data/lerobot/brainstack/z1_sim_pickplace_v0) feeds a pick-and-place
+#   harvest's OWN recorded actions back through the runner, position-only and in
+#   chunks, exactly as a served checkpoint's are: the first --episodes N (default
+#   10) episodes the expert placed, each reset to its stored randomization. Flat
+#   arm only, no plan, no server. Tracked: sim_pick_place_success_rate_flat and
+#   replay_tracking_error_{max,mean}_rad (+ per joint) against the recorded states.
 # --per-instruction N (default 5) runs the first seeded episodes that hold at least
 #   N of EVERY instruction (the instruction is part of each episode's seeded draw,
 #   so the total is a little over 2N); --episodes N runs exactly N instead.
@@ -66,7 +73,7 @@ EPISODES="${Z1_BRAIN_EPISODES:-}"
 PER_INSTRUCTION="${Z1_BRAIN_PER_INSTRUCTION:-}"
 SPLIT="${Z1_BRAIN_SPLIT:-id}"
 SEED="${Z1_BRAIN_SEED:-0}"
-ARMS="${Z1_BRAIN_ARMS:-flat,subgoal}"
+ARMS="${Z1_BRAIN_ARMS:-}"   # default: flat,subgoal — a replay: flat
 PORT="${Z1_BRAIN_POLICY_PORT:-8604}"
 # Everything below stays empty unless chosen, so brain_loop.py keeps owning the defaults.
 FRAMES="${Z1_BRAIN_FRAMES:-}"
@@ -126,16 +133,36 @@ while [[ $# -gt 0 ]]; do
         --timeout)    TIMEOUT="${2:-}"; shift 2 ;;
         --attempts)   ATTEMPTS="${2:-}"; shift 2 ;;
         --dry-run)    DRY_RUN=1; shift ;;
-        -h|--help)    sed -n '2,49p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,56p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
 case "$SPLIT" in id|shift) ;; *) echo "--split must be id or shift, got '$SPLIT'" >&2; exit 2 ;; esac
 case "$PHASE" in frames|plan|run|all) ;; *) echo "--phase must be frames, plan, run or all, got '$PHASE'" >&2; exit 2 ;; esac
+[[ -n "$POLICY" ]] || { echo "--policy needs 'expert', a checkpoint path or replay:<dataset root>" >&2; exit 2; }
+case "$POLICY" in expert) kind=expert ;; replay:*) kind=replay ;; *) kind=checkpoint ;; esac
+if [[ "$kind" == replay ]]; then
+    # Recorded actions do not depend on the instruction: one arm, nothing to plan,
+    # and the episodes are the dataset's, not seeded draws per instruction.
+    REPLAY_ROOT="${POLICY#replay:}"; REPLAY_ROOT="${REPLAY_ROOT%/}"
+    if [[ "$REPLAY_ROOT" != /data/* ]]; then
+        echo "--policy replay:<dataset root> needs a container path under /data (e.g. replay:/data/lerobot/brainstack/z1_sim_pickplace_v0), got '$POLICY'" >&2
+        exit 2
+    fi
+    if [[ -n "$ARMS" && "$ARMS" != flat ]]; then
+        echo "--policy replay:... runs the flat arm only, got --arms '$ARMS'" >&2; exit 2
+    fi
+    if [[ -n "$PER_INSTRUCTION" ]]; then
+        echo "--per-instruction does not apply to a replay; use --episodes N (the dataset's first N expert-successful episodes)" >&2
+        exit 2
+    fi
+    ARMS=flat
+    [[ -n "$EPISODES" ]] || EPISODES=10
+fi
+[[ -n "$ARMS" ]] || ARMS=flat,subgoal
 case "$ARMS" in flat,subgoal|subgoal,flat|flat|subgoal) ;;
     *) echo "--arms must be flat,subgoal or one of them, got '$ARMS'" >&2; exit 2 ;; esac
-[[ -n "$POLICY" ]] || { echo "--policy needs 'expert' or a checkpoint path" >&2; exit 2; }
 if [[ -n "$EPISODES" && -n "$PER_INSTRUCTION" ]]; then
     echo "--episodes (exactly N) and --per-instruction (at least N of each instruction) exclude each other" >&2
     exit 2
@@ -153,9 +180,8 @@ for v in "$count_var" TIMEOUT ATTEMPTS MAX_NEW_TOKENS; do
 done
 [[ "$SEED" =~ ^[0-9]+$ ]] || { echo "--seed must be a non-negative integer (the eval seed index), got '$SEED'" >&2; exit 2; }
 [[ "$PORT" =~ ^[1-9][0-9]*$ && "$PORT" -le 65535 ]] || { echo "--port must be a TCP port (got '$PORT')" >&2; exit 2; }
-if [[ "$POLICY" == expert ]]; then kind=expert; else kind=checkpoint; fi
 if [[ "$kind" == checkpoint && "$POLICY" != /* ]]; then
-    echo "--policy must be 'expert' or an absolute container path (e.g. /checkpoints/groot/finetune/<run>/checkpoint-N), got '$POLICY'" >&2
+    echo "--policy must be 'expert', replay:<dataset root> or an absolute container path (e.g. /checkpoints/groot/finetune/<run>/checkpoint-N), got '$POLICY'" >&2
     exit 2
 fi
 needs_plan=1
@@ -170,6 +196,8 @@ fi
 if [[ -z "$LABEL" ]]; then
     if [[ "$kind" == expert ]]; then
         LABEL=expert
+    elif [[ "$kind" == replay ]]; then
+        LABEL="replay-$(basename "$REPLAY_ROOT")"
     else
         p="${POLICY%/}"
         ck="$(basename "$p")"
@@ -292,6 +320,12 @@ if [[ "$do_plan" -eq 1 ]]; then
     [[ -f "$host_reasoner/config.json" ]]; check $? "reasoner weights $REASONER_MODEL (cosmos-reason2-2b, GATED)" \
         "HF_TOKEN in .env, HF_HUB_DISABLE_XET=1 make models.pull NAME=cosmos-reason2-2b"
 fi
+if [[ "$kind" == replay ]]; then
+    host_replay="${REPLAY_ROOT/#\/data/$NAS_DATASETS}"
+    [[ -f "$host_replay/meta/info.json" && -f "$host_replay/meta/brainstack_domain_randomization.jsonl" ]]
+    check $? "replay dataset $REPLAY_ROOT (meta/info.json + brainstack_domain_randomization.jsonl)" \
+        "a pick-and-place harvest: make isaac.harvest ARGS=\"--task pick_place\""
+fi
 if [[ "$kind" == checkpoint && "$do_run" -eq 1 ]]; then
     [[ -f "$host_policy/config.json" ]]; check $? "policy $POLICY (config.json)" "a checkpoint-N dir written by the GR00T fine-tune"
     python3 - "$PORT" <<'PY' 2>/dev/null
@@ -349,7 +383,11 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
             printf '  %d. serve:  ' "$step"; printf '%q ' "${serve_cmd[@]}"; echo; step=$((step + 1))
         fi
         printf '  %d. run:    timeout %s docker ' "$step" "$TIMEOUT"; printf '%q ' "${run_args[@]}" "$IMAGE" /opt/brainstack/z1_brain.py; echo; step=$((step + 1))
-        echo "  $step. tracking: scripts/track.sh log --run-name ${RUN_NAME:-isaac-brain-$LABEL-$SPLIT} --phase 5 --status pass --metric=sim_pick_place_success_rate_flat=... --metric=sim_pick_place_success_rate_subgoal=... --tag=split=$SPLIT --tag=policy=$LABEL"
+        if [[ "$kind" == replay ]]; then
+            echo "  $step. tracking: scripts/track.sh log --run-name ${RUN_NAME:-isaac-brain-$LABEL-$SPLIT} --phase 5 --status pass --metric=sim_pick_place_success_rate_flat=... --metric=replay_tracking_error_max_rad=... --metric=replay_tracking_error_mean_rad=... (+ per joint) --tag=split=$SPLIT --tag=policy=$LABEL"
+        else
+            echo "  $step. tracking: scripts/track.sh log --run-name ${RUN_NAME:-isaac-brain-$LABEL-$SPLIT} --phase 5 --status pass --metric=sim_pick_place_success_rate_flat=... --metric=sim_pick_place_success_rate_subgoal=... --tag=split=$SPLIT --tag=policy=$LABEL"
+        fi
     fi
     echo
     if [[ ${#problems[@]} -gt 0 ]]; then
@@ -478,9 +516,9 @@ fi
 # from the log, not from NFS, so this also works where the shell cannot see NFS.
 payload="$(grep "^BRAIN_TRACKING: " "$log.attempt" | tail -1)"
 rm -f "$log.attempt"
-track_args="$(python3 - "$payload" "$RUN_NAME" "$ARMS" "$PER_INSTRUCTION" <<'PY'
+track_args="$(python3 - "$payload" "$RUN_NAME" "$ARMS" "$PER_INSTRUCTION" "$kind" <<'PY'
 import json, sys
-line, run_name, arms, per_instruction = sys.argv[1], sys.argv[2], sys.argv[3].split(","), sys.argv[4]
+line, run_name, arms, per_instruction, kind = sys.argv[1], sys.argv[2], sys.argv[3].split(","), sys.argv[4], sys.argv[5]
 if not line.startswith("BRAIN_TRACKING: "):
     print("no BRAIN_TRACKING line in the run's output", file=sys.stderr); sys.exit(3)
 p = json.loads(line[len("BRAIN_TRACKING: "):])
@@ -490,6 +528,12 @@ for arm in arms:
 for required in ("split", "policy"):
     if not p["tags"].get(required):
         print(f"BRAIN_TRACKING carries no {required} tag", file=sys.stderr); sys.exit(3)
+# A replay without its tracking error is not the measurement it was run for (an
+# image built before the replay policy existed would refuse the policy outright).
+if kind == "replay":
+    for required in ("replay_tracking_error_max_rad", "replay_tracking_error_mean_rad"):
+        if required not in p["metrics"]:
+            print(f"BRAIN_TRACKING carries no {required} — the replay compared no frame", file=sys.stderr); sys.exit(3)
 # An image built before --per-instruction existed ignores it and runs its own 5 episodes.
 if per_instruction and str(p["params"].get("per_instruction_min")) != per_instruction:
     print(f"the run did not apply --per-instruction {per_instruction} (it reports "
@@ -503,6 +547,8 @@ for arm in ("flat", "subgoal"):
 print(f"HARNESS={sum(p['metrics'].get(f'sim_pick_place_harness_failures_{a}', 0) for a in arms)}")
 print(f"MISMATCHES={p['metrics'].get('start_frame_mismatches', 0)}")
 print(f"VRAM={p['metrics'].get('vram_peak_gib', 'not-measured')}")
+print(f"TRACK_MAX={p['metrics'].get('replay_tracking_error_max_rad', '')}")
+print(f"TRACK_MEAN={p['metrics'].get('replay_tracking_error_mean_rad', '')}")
 for kind in ("metric", "tag", "param"):
     for k, v in sorted(p[kind + "s"].items()):
         print(f"--{kind}={k}={v}")
@@ -519,10 +565,13 @@ subgoal="$(sed -n 's/^SUBGOAL=//p' <<<"$track_args")"
 harness="$(sed -n 's/^HARNESS=//p' <<<"$track_args")"
 mismatches="$(sed -n 's/^MISMATCHES=//p' <<<"$track_args")"
 vram="$(sed -n 's/^VRAM=//p' <<<"$track_args")"
+track_max="$(sed -n 's/^TRACK_MAX=//p' <<<"$track_args")"
+track_mean="$(sed -n 's/^TRACK_MEAN=//p' <<<"$track_args")"
 mapfile -t metric_args < <(grep -E '^--(metric|tag|param)=' <<<"$track_args")
 
 echo
 echo "closed-loop result: sim_pick_place_success_rate flat=$flat subgoal=$subgoal (split $SPLIT, policy $POLICY, models' peak VRAM $vram GiB)"
+[[ "$kind" == replay ]] && echo "replay result:      recorded actions stepped position-only — success $flat, joint tracking error vs the recorded states max $track_max rad, mean $track_mean rad"
 [[ "$harness" != 0 ]] && echo "                    $harness episode(s) were HARNESS failures (blank frame / policy server) — in neither rate"
 if [[ "$mismatches" != 0 ]]; then
     echo "WARNING: start_frame_mismatches=$mismatches — that many episodes did not start on the planned frame; the rates include them" >&2
@@ -536,5 +585,9 @@ scripts/track.sh log --run-name "$run_name" --phase 5 --status pass "${metric_ar
     || echo "warn: tracking log failed — the result above still stands." >&2
 
 echo
-echo "BRAIN_OK: flat $flat vs subgoal $subgoal on the Z1 pick-and-place task ($episodes_run episodes, run $run_name, $(( $(date +%s) - started )) s)"
+if [[ "$kind" == replay ]]; then
+    echo "BRAIN_OK: replay of $REPLAY_ROOT — success $flat, tracking error max $track_max / mean $track_mean rad ($episodes_run episodes, run $run_name, $(( $(date +%s) - started )) s)"
+else
+    echo "BRAIN_OK: flat $flat vs subgoal $subgoal on the Z1 pick-and-place task ($episodes_run episodes, run $run_name, $(( $(date +%s) - started )) s)"
+fi
 exit 0

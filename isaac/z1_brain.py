@@ -33,15 +33,21 @@ Policies (Z1_BRAIN_POLICY):
 * a checkpoint path — the GR00T checkpoint the server at
   Z1_BRAIN_POLICY_HOST:PORT has loaded; driven through groot/policy_client.py
   (bind-mounted at /opt/brainstack-groot).
+* `replay:<dataset root>` — a pick-and-place harvest's own recorded actions
+  (replay_policy.py): each of the first Z1_BRAIN_EPISODES expert-successful
+  episodes is reset to the randomization the harvest stored for it and its
+  `action` rows are stepped position-only, in chunks, as a checkpoint's are.
+  Flat arm only, no server, no plan. Reports success and the per-joint tracking
+  error against the recorded `observation.state`.
 
 Configuration is by ENVIRONMENT VARIABLE, not CLI flags, because Kit parses
 `sys.argv` itself:
 
     Z1_BRAIN_PHASE        frames | run                    (default run)
-    Z1_BRAIN_POLICY       expert | checkpoint path        (default expert)
+    Z1_BRAIN_POLICY       expert | checkpoint path | replay:<dataset root>  (default expert)
     Z1_BRAIN_POLICY_LABEL short name for run/tag/output   (default from the path)
     Z1_BRAIN_ARMS         flat,subgoal or one of them     (default both)
-    Z1_BRAIN_EPISODES     episodes, each run in every arm (default 5)
+    Z1_BRAIN_EPISODES     episodes, each run in every arm (default 5; replay 10)
     Z1_BRAIN_SPLIT        id | shift                      (default id)
     Z1_BRAIN_SEED         eval seed INDEX                 (default 0; the eval's
                                                            namespace, never a harvest seed)
@@ -89,6 +95,9 @@ try:
             raise FileExistsError(f"{CFG.output}/summary.json exists — an earlier run's result. Pass "
                                   "--overwrite (Z1_BRAIN_OVERWRITE=1) or --output for another directory")
         PLANS = loop.load_plans(CFG)
+    # A replay's dataset is read here too: a wrong root or too few episodes is a
+    # precondition, not something to find out after Kit's cold start.
+    REPLAY = loop.load_replay(CFG)
 except (ValueError, OSError) as exc:
     print(f"BRAIN_FAIL: {exc}")
     sys.exit(2)
@@ -115,6 +124,8 @@ def make_client(cfg: loop.BrainConfig, env):
     for here; the expert stub needs the scene, so it is built after it."""
     if cfg.policy_kind == loop.EXPERT:
         return loop.ExpertClient(env, cfg)
+    if cfg.policy_kind == loop.REPLAY:
+        return loop.replay_client(cfg, REPLAY)
     sys.path.insert(0, loop.GROOT_DIR)
     try:
         import policy_client as pc
@@ -144,7 +155,7 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"isaac sim: version unavailable ({type(exc).__name__})")
     print(f"phase: {cfg.phase}")
-    loop.describe(cfg)
+    loop.describe(cfg, replay=REPLAY)
 
     joints = z1_urdf.joint_names(True)   # pick-and-place always has the gripper
     print(f"arm: {len(joints)} joints {joints}")

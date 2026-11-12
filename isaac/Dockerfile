@@ -69,7 +69,7 @@ COPY --chown=isaac-sim:isaac-sim \
      test_z1_cache_offline.py \
      z1_scene.py z1_eval.py eval_loop.py policy_wire.py smolvla_server.py \
      test_eval_offline.py pick_place_task.py test_pick_place_offline.py \
-     pick_place_fake.py brain_loop.py z1_brain.py test_brain_offline.py /opt/brainstack/
+     pick_place_fake.py brain_loop.py replay_policy.py z1_brain.py test_brain_offline.py /opt/brainstack/
 COPY --chown=isaac-sim:isaac-sim assets /opt/brainstack/assets
 
 # The harvest writes LeRobot v3.0 datasets, which are parquet. pandas and

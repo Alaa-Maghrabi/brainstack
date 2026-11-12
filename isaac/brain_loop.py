@@ -43,7 +43,12 @@ The sim is anything shaped like `z1_scene.SceneEnv` (or `pick_place_fake.FakeSce
     env.measure()                              -> measurement
 
 The policy is anything shaped like `groot/policy_client.PolicyClient`:
-`info()`, `reset()`, `get_action(observation) -> (action, meta)`.
+`info()`, `reset()`, `get_action(observation) -> (action, meta)`. Optional
+hooks: `begin_episode(randomization)`, `episode_info()`, `randomization(episode)`
+(the client brings its own scenes) and `observe(step, measurement)` (the scene
+after each applied action). `replay_policy.ReplayClient` uses all four: it
+feeds a harvest's recorded actions back through this loop
+(`Z1_BRAIN_POLICY=replay:<dataset root>`).
 
     python isaac/brain_loop.py --dry-run     # the whole pipeline on FAKES: a kinematic
                                              # scene, a canned planner, the scripted
@@ -72,6 +77,7 @@ import eval_loop as el  # noqa: E402
 from frames import _blank, parse_res, resize_rgb, to_rgb_uint8  # noqa: E402
 import pick_place_task as ppt  # noqa: E402
 import push_task as pt  # noqa: E402
+import replay_policy as rp  # noqa: E402
 import z1_urdf  # noqa: E402
 
 
@@ -101,6 +107,7 @@ SCHEMA_VERSION = 1
 TASK = ppt.TASK_KIND
 ARMS = sp.ARMS
 EXPERT = el.EXPERT
+REPLAY = rp.KIND                   # Z1_BRAIN_POLICY=replay:<dataset root>, see replay_policy.py
 N_JOINTS = 7                       # six arm joints + jointGripper: a pick-and-place scene always has the jaw
 METRIC = "sim_pick_place_success_rate"
 PHASES = ("frames", "run")
@@ -129,7 +136,8 @@ class ModalityError(ValueError):
 @dataclass
 class BrainConfig:
     phase: str = "run"
-    policy: str = EXPERT            # "expert" (in-process stub) or the served checkpoint's path
+    policy: str = EXPERT            # "expert" (in-process stub), "replay:<dataset root>" (a harvest's
+                                    # recorded actions) or the served checkpoint's path
     label: str = EXPERT
     arms: tuple = ARMS
     episodes: int = 5
@@ -160,7 +168,13 @@ class BrainConfig:
 
     @property
     def policy_kind(self) -> str:
-        return EXPERT if self.policy == EXPERT else "checkpoint"
+        if self.policy == EXPERT:
+            return EXPERT
+        return REPLAY if rp.is_replay(self.policy) else "checkpoint"
+
+    @property
+    def replay_root(self) -> str:
+        return rp.replay_root(self.policy)
 
     @property
     def seed_index(self) -> int:
@@ -245,6 +259,20 @@ def resolve_config(environ=None) -> BrainConfig:
     except ValueError as exc:
         raise ValueError(str(exc).replace(dr.EVAL_SEED_ENV, "Z1_BRAIN_SEED")) from exc
     policy = get("Z1_BRAIN_POLICY", EXPERT)
+    replay = rp.is_replay(policy)
+    if replay:
+        # A replay ignores the instruction, so there is one arm and nothing to
+        # plan; its episodes are the dataset's, not the eval's seeded draws.
+        rp.replay_root(policy)
+        if phase != "run":
+            raise ValueError(f"Z1_BRAIN_PHASE={phase!r}: a replay has nothing to plan, only the run phase")
+        if get("Z1_BRAIN_ARMS") and arms != ("flat",):
+            raise ValueError(f"Z1_BRAIN_ARMS={','.join(arms)!r}: a replay runs the flat arm only (recorded "
+                             "actions do not depend on the instruction)")
+        arms = ("flat",)
+        if get("Z1_BRAIN_PER_INSTRUCTION"):
+            raise ValueError("Z1_BRAIN_PER_INSTRUCTION does not apply to a replay: its episodes are the "
+                             "dataset's first expert-successful ones (Z1_BRAIN_EPISODES)")
     steps_per_subgoal = get("Z1_BRAIN_STEPS_PER_SUBGOAL")
     per_instruction = integer("Z1_BRAIN_PER_INSTRUCTION", 1, 1) if get("Z1_BRAIN_PER_INSTRUCTION") else None
     if per_instruction is not None and get("Z1_BRAIN_EPISODES"):
@@ -256,7 +284,7 @@ def resolve_config(environ=None) -> BrainConfig:
         label=re.sub(r"[^A-Za-z0-9._-]+", "-", get("Z1_BRAIN_POLICY_LABEL")) or policy_label(policy),
         arms=arms,
         episodes=(episodes_for(split, run_seed, per_instruction) if per_instruction is not None
-                  else integer("Z1_BRAIN_EPISODES", 5, 1)),
+                  else integer("Z1_BRAIN_EPISODES", 10 if replay else 5, 1)),
         per_instruction=per_instruction,
         split=split,
         run_seed=run_seed,
@@ -292,8 +320,12 @@ def parse_inject_blank(text: str | None) -> dict:
 
 
 def policy_label(policy: str) -> str:
-    """`expert`, or for a GR00T checkpoint `<run>/checkpoint-N` -> `<run>-checkpoint-N`
-    (else whatever `eval_loop.policy_label` makes of the path)."""
+    """`expert`, `replay:<root>` -> `replay-<dataset name>`, or for a GR00T checkpoint
+    `<run>/checkpoint-N` -> `<run>-checkpoint-N` (else whatever `eval_loop.policy_label`
+    makes of the path)."""
+    if rp.is_replay(policy):
+        name = policy[len(rp.PREFIX):].rstrip("/").rsplit("/", 1)[-1]
+        return re.sub(r"[^A-Za-z0-9._-]+", "-", f"replay-{name}").strip("-")
     parts = [p for p in policy.replace("\\", "/").split("/") if p]
     if len(parts) >= 2 and re.fullmatch(r"checkpoint-\d+", parts[-1]):
         return re.sub(r"[^A-Za-z0-9._-]+", "-", f"{parts[-2]}-{parts[-1]}").strip("-")
@@ -315,6 +347,18 @@ def episode_key(episode: int) -> str:
 def sample(cfg: BrainConfig, episode: int) -> dict:
     """Episode `episode`'s scene and instruction: the eval's seeded draw for the pick-and-place task."""
     return dr.sample_eval(cfg.split, cfg.run_seed, episode, n_cubes=2, task=TASK)
+
+
+def load_replay(cfg: BrainConfig):
+    """The dataset of a replay run (`rp.ReplayDataset`), or None for any other
+    policy. ValueError (`rp.ReplayError`) when it cannot be replayed as asked."""
+    if cfg.policy_kind != REPLAY:
+        return None
+    return rp.ReplayDataset.load(cfg.replay_root, cfg.episodes, cfg.frames, cfg.fps)
+
+
+def replay_client(cfg: BrainConfig, dataset) -> "rp.ReplayClient":
+    return rp.ReplayClient(dataset, cfg.n_action_steps, sp.LANGUAGE_KEY)
 
 
 def joint_limits() -> tuple:
@@ -691,6 +735,9 @@ def run_episode(env, client, modality: Modality, randomization: dict, cfg: Brain
     except Exception as exc:  # noqa: BLE001 — the harness's fault, whatever the client raised
         return finish(HARNESS_FAILURE, POLICY_UNAVAILABLE, f"reset: {type(exc).__name__}: {exc}")
 
+    # A client may watch the scene after each applied action (the replay's
+    # tracking error); it changes nothing about what is commanded.
+    observe = getattr(client, "observe", None)
     step = 0
     idx, text = feed.at(0)
     shoot(frame, idx, text, 0)
@@ -721,6 +768,8 @@ def run_episode(env, client, modality: Modality, randomization: dict, cfg: Brain
             record["actions_clipped"] += int(not np.array_equal(clipped, command))
             frame, measurement = env.step(clipped, None if rates is None else rates[t])
             env_states.append(el.environment_state(measurement, goal))
+            if observe is not None:
+                observe(step, measurement)
             frame, rerenders, injected = el._read_frame(env, frame, cfg, episode, step)
             record["rerenders"] += rerenders
             step += 1
@@ -862,6 +911,8 @@ def tracking_payload(cfg: BrainConfig, summary: dict) -> dict:
         metrics["paired_subgoal_wins"] = summary["paired"]["subgoal_wins"]
         metrics["paired_flat_wins"] = summary["paired"]["flat_wins"]
     metrics["start_frame_mismatches"] = summary["start_frames"]["mismatches"]
+    if cfg.policy_kind == REPLAY:
+        metrics.update(rp.tracking_metrics(summary.get("replay")))
     vram = summary["vram"]
     for name, value in (("vram_peak_gib", vram.get("peak_allocated_gib")),
                         ("vram_peak_gib_reasoner", (vram.get("reasoner") or {}).get("peak_allocated_gib")),
@@ -882,7 +933,9 @@ def tracking_payload(cfg: BrainConfig, summary: dict) -> dict:
                                                   else f"={cfg.steps_per_subgoal}"),
                    "eval_seed_index": cfg.seed_index, "run_seed": cfg.run_seed,
                    "reasoner": (summary.get("reasoner") or {}).get("model_dir"),
-                   "output": cfg.output, "closed_loop": "true"},
+                   "output": cfg.output, "closed_loop": "true",
+                   **({"replay_dataset": cfg.replay_root, "drive": "position-only"}
+                      if cfg.policy_kind == REPLAY else {})},
     }
 
 
@@ -1027,8 +1080,11 @@ def run_brain(env, client, cfg: BrainConfig, plans_doc: dict | None, log=print,
     device = DeviceVram(vram_probe)
     device.sample()
     records, t0 = [], time.perf_counter()
+    # A client that brings its own scenes (the replay: the dataset's episodes)
+    # says so; every other policy is scored on the eval's seeded draws.
+    scenes = getattr(client, "randomization", None) or (lambda episode: sample(cfg, episode))
     for episode in range(cfg.episodes):
-        randomization = sample(cfg, episode)
+        randomization = scenes(episode)
         log(dr.summarize(randomization))
         log(f"  instruction: {randomization['instruction']!r}")
         plan = plans.get(episode_key(episode))
@@ -1046,6 +1102,12 @@ def run_brain(env, client, cfg: BrainConfig, plans_doc: dict | None, log=print,
             (out / "episodes" / f"{episode_key(episode)}_{arm}.json").write_text(
                 json.dumps(record, indent=2) + "\n")
             log(episode_line(record))
+            if "tracking_error_max_rad" in record["policy_info"]:
+                track = record["policy_info"]
+                log(f"    replay of dataset episode {track['dataset_episode_index']}: tracking error vs the "
+                    f"recorded state max {np.round(track['tracking_error_max_rad'], 4).tolist()} / mean "
+                    f"{np.round(track['tracking_error_mean_rad'], 4).tolist()} rad per joint, cube_0 "
+                    f"{track.get('cube_error_final_m')} m from where the harvest left it")
             if record["video"]:
                 log(f"    video: {record['video']} ({record['video_frames']} frames, {record['video_codec']})")
             device.sample()
@@ -1059,6 +1121,7 @@ def run_brain(env, client, cfg: BrainConfig, plans_doc: dict | None, log=print,
                          "policy_server": {k: info_after.get(k) for k in
                                            ("policy", "embodiment_tag", "action_horizon", "requests_served",
                                             "mean_latency_ms", "parameters_b", "gr00t_commit")},
+                         **({"replay": client.summary(records)} if hasattr(client, "summary") else {}),
                          **(extra or {})})
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary
@@ -1086,6 +1149,19 @@ def report(summary: dict, log=print) -> bool:
     for failure in summary["harness_failures"]:
         log(f"  harness failure ep{failure['episode_index']} {failure['arm']}: "
             f"{failure['reason']} — {failure['detail']}")
+    replay = summary.get("replay")
+    if replay:
+        log(f"  replay: {replay['dataset']} episodes {replay['episodes']} (expert success "
+            f"{replay['expert_success_rate']}), actions stepped position-only")
+        if replay["tracking_error_max_rad"] is None:
+            log("  replay tracking error: none (no frame was compared)")
+        else:
+            log(f"  replay tracking error vs recorded observation.state over {replay['episodes_tracked']} "
+                f"episodes, rad per joint {replay['joints']}:")
+            log(f"    max  {np.round(replay['tracking_error_max_rad'], 4).tolist()} "
+                f"(worst {replay['tracking_error_max_rad_all']:.4f})")
+            log(f"    mean {np.round(replay['tracking_error_mean_rad'], 4).tolist()} "
+                f"(all joints {replay['tracking_error_mean_rad_all']:.4f})")
     sf = summary["start_frames"]
     if sf["mismatches"]:
         log(f"  WARNING: {sf['mismatches']}/{sf['checked']} episodes did NOT start on the planned frame "
@@ -1147,16 +1223,25 @@ def plan_scenes(cfg: BrainConfig) -> dict:
     return {"task": TASK, "split": cfg.split, "run_seed": cfg.run_seed, "episodes": cfg.episodes}
 
 
-def describe(cfg: BrainConfig, log=print) -> None:
-    """The plan for `cfg`: what would run, on which scenes, where it would be written."""
+def describe(cfg: BrainConfig, log=print, replay=None) -> None:
+    """The plan for `cfg`: what would run, on which scenes, where it would be written.
+    `replay` is the loaded dataset of a replay run (its scenes are listed instead of the eval's)."""
     log(f"config: policy={cfg.policy} (label {cfg.label}, {cfg.policy_kind}) arms={','.join(cfg.arms)} "
         f"split={cfg.split} episodes={cfg.episodes}"
         + (f" (the first that hold >= {cfg.per_instruction} of every instruction)" if cfg.per_instruction else "")
         + f" frames={cfg.frames} fps={cfg.fps} "
         f"execute {cfg.n_action_steps} actions per chunk")
-    log(f"eval seed: index {cfg.seed_index} -> run seed {cfg.run_seed} ({cfg.seed_source}; "
-        f"Z1_BRAIN_SEED, the eval namespace >= {dr.EVAL_SEED_BASE}, never a harvest seed)")
-    if cfg.policy_kind == EXPERT:
+    if cfg.policy_kind == REPLAY:
+        log(f"scenes: the dataset's own episodes ({cfg.replay_root}), each reset to the randomization "
+            "the harvest stored for it — Z1_BRAIN_SEED and Z1_BRAIN_SPLIT do not pick them")
+    else:
+        log(f"eval seed: index {cfg.seed_index} -> run seed {cfg.run_seed} ({cfg.seed_source}; "
+            f"Z1_BRAIN_SEED, the eval namespace >= {dr.EVAL_SEED_BASE}, never a harvest seed)")
+    if cfg.policy_kind == REPLAY:
+        log("policy: the dataset's recorded `action` rows, the first expert-successful episodes, in chunks "
+            f"of {cfg.n_action_steps} through env.step(clipped, None) — position-only, the path a served "
+            "checkpoint takes; tracking error = |measured joints - recorded observation.state|")
+    elif cfg.policy_kind == EXPERT:
         log("policy: the scripted PickPlaceExpert as an in-process stub (harness check; it reads the "
             "cube pose and ignores the instruction)")
     else:
@@ -1170,13 +1255,18 @@ def describe(cfg: BrainConfig, log=print) -> None:
         f"{cfg.image_res[0]}x{cfg.image_res[1]}, mp4 per episode and arm: {'yes' if cfg.video else 'no'}")
     if cfg.inject_blank:
         log(f"fault injection: blank frame at (episode: frame) {cfg.inject_blank}, every arm")
-    for episode in range(cfg.episodes):
-        randomization = sample(cfg, episode)
-        log(dr.summarize(randomization))
-        log(f"  instruction: {randomization['instruction']!r}")
+    if cfg.policy_kind == REPLAY and replay is None:
+        log(f"episodes: the first {cfg.episodes} expert-successful ones of the dataset (read when the run starts)")
+    else:
+        for episode in range(cfg.episodes):
+            randomization = replay.randomization(episode) if replay is not None else sample(cfg, episode)
+            log(dr.summarize(randomization))
+            log(f"  instruction: {randomization['instruction']!r}")
     log(f"output: {cfg.output}/{{frames.json, frames/episode_NNN.png, plans.json, "
         "episodes/episode_NNN_<arm>.json, videos/episode_NNN_<arm>.mp4, summary.json}")
-    log(f"tracking: run {run_name(cfg)}, metrics {METRIC}_flat / {METRIC}_subgoal")
+    log(f"tracking: run {run_name(cfg)}, metrics " + (
+        f"{METRIC}_flat, replay_tracking_error_max_rad / _mean_rad (+ per joint)" if cfg.policy_kind == REPLAY
+        else f"{METRIC}_flat / {METRIC}_subgoal"))
 
 
 def dry_run(cfg: BrainConfig, out_dir: str | None = None, log=print) -> dict:
@@ -1192,10 +1282,23 @@ def dry_run(cfg: BrainConfig, out_dir: str | None = None, log=print) -> dict:
     cfg = copy.copy(cfg)
     cfg.output = out_dir or tempfile.mkdtemp(prefix="z1_brain_dry_run_")
     cfg.plans, cfg.overwrite = "", True
-    cfg.policy, cfg.label = EXPERT, "dry-run-fakes"
     cfg.camera_res, cfg.image_res = (128, 96), (64, 48)
     env = FakeSceneEnv(cfg.camera_res)
     log(f"dry run: fakes only, writing under {cfg.output}")
+    if cfg.policy_kind == REPLAY:
+        # The real dataset is not read: a fake harvest (the expert in the fake
+        # scene) is recorded in memory and its actions replayed in the same scene.
+        cfg.label = "dry-run-fakes"
+        dataset = rp.fake_harvest(cfg.episodes, cfg.frames, cfg.fps)
+        log(f"dry run: fake harvest of {dataset.total_episodes} episodes, {len(dataset.episodes)} placed "
+            f"and replayed (NOT {cfg.replay_root})")
+        return run_brain(env, replay_client(cfg, dataset), cfg, None, log=log, vram_probe=lambda: None,
+                         extra={"dry_run": True,
+                                "fakes": {"scene": "pick_place_fake.FakeSceneEnv (kinematic, no physics)",
+                                          "dataset": "replay_policy.fake_harvest (the expert recorded in the "
+                                                     "fake scene, in memory)",
+                                          "policy": "replay_policy.ReplayClient (recorded actions)"}})
+    cfg.policy, cfg.label = EXPERT, "dry-run-fakes"
     frames_doc = capture_frames(env, cfg, log=log, extra={"dry_run": True})
     planner = FakePlanner()
     plans = sp.plan_entries(planner, frames_doc["entries"], log=log)

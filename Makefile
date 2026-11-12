@@ -256,7 +256,7 @@ isaac.harvest: ## Harvest randomized Z1 sim episodes to NFS in LeRobot v3.0 (GPU
 isaac.eval: ## Closed-loop Z1 push eval (GPU): ARGS="--policy expert|<ckpt> --episodes N --split id|shift [--dry-run]"
 	@ISAAC_IMAGE=$(ISAAC_IMAGE) LEROBOT_IMAGE=$(LEROBOT_IMAGE) bash scripts/isaac_eval.sh $(ARGS)
 
-isaac.brain: ## Brain loop on Z1 pick-and-place (GPU): flat GR00T vs reasoner subgoals, mp4 per episode+arm — ARGS="--policy expert|<ckpt> [--per-instruction 5 | --episodes N] [--arms flat,subgoal] [--dry-run]"; plan -> serve -> run -> summary.json + tracked run
+isaac.brain: ## Brain loop on Z1 pick-and-place (GPU): flat GR00T vs reasoner subgoals, mp4 per episode+arm — ARGS="--policy expert|<ckpt> [--per-instruction 5 | --episodes N] [--arms flat,subgoal] [--dry-run]"; plan -> serve -> run -> summary.json + tracked run. ARGS="--policy replay:/data/lerobot/brainstack/z1_sim_pickplace_v0 [--episodes 10]" replays a harvest's recorded actions position-only (success + per-joint tracking error)
 	@ISAAC_IMAGE=$(ISAAC_IMAGE) GROOT_IMAGE=$(GROOT_IMAGE) bash scripts/isaac_brain.sh $(ARGS)
 
 isaac.test: ## Offline harvest + pick-and-place + eval + brain-loop checks (LeRobot schema, randomization, experts, eval loop, flat/subgoal runner on fakes) — no GPU
