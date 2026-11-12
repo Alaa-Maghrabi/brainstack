@@ -4,7 +4,7 @@
 Two jobs:
 
   log        push one run's metadata + metrics to the tracking service
-  milestones parse MILESTONES.md and publish the M0-M6 gate status to the same
+  milestones parse MILESTONES.md and publish the E0-E5 gate status to the same
              UI, so runs and roadmap gates are glanceable in one place
 
 Design constraints that shaped this:
@@ -194,13 +194,19 @@ def log_run(run_name: str,
 # --------------------------------------------------------------------------- #
 
 # Rows look like:
-#   | **M0** | Setup & environment | ... | `pass` | 2026-07-27 | note |
-ROW = re.compile(r"^\|\s*\*{0,2}(M[0-6])\*{0,2}\s*\|(.*)$")
+#   | **E0** | Baseline on the edge | ... | `not started` | — | note |
+# E0-E5 are the active gates (edge-deployment direction, 2026-11-12). M0-M6 are the
+# v1 (flywheel) gates, kept verbatim in MILESTONES.md's archive section: parsed on
+# request (gates="v1") so their evidence stays checkable, never published as current.
+ROW = re.compile(r"^\|\s*\*{0,2}(E[0-5]|M[0-6])\*{0,2}\s*\|(.*)$")
+GATE_SETS = {"active": "E", "v1": "M", "all": "EM"}
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
-def parse_milestones(path: Path = MILESTONES_MD) -> list[dict]:
-    """Read the M0-M6 table out of MILESTONES.md.
+def parse_milestones(path: Path = MILESTONES_MD, gates: str = "active") -> list[dict]:
+    """Read the gate table out of MILESTONES.md.
+
+    gates: "active" (E0-E5, the default), "v1" (the archived M0-M6) or "all".
 
     Deliberately tolerant of column count: the table is a human document first,
     and a parser that breaks when someone adds a column is worse than one that
@@ -212,7 +218,7 @@ def parse_milestones(path: Path = MILESTONES_MD) -> list[dict]:
     out = []
     for line in path.read_text().splitlines():
         m = ROW.match(line.strip())
-        if not m:
+        if not m or m.group(1)[0] not in GATE_SETS[gates]:
             continue
         cells = [c.strip().strip("*").strip("`").strip() for c in m.group(2).split("|")]
         cells = [c for c in cells if c != ""]
@@ -331,7 +337,9 @@ def main() -> int:
 
     sub.add_parser("milestones", help="publish MILESTONES.md gates")
     sub.add_parser("ping", help="check the service is up")
-    sub.add_parser("show-milestones", help="parse MILESTONES.md and print, no network")
+    p = sub.add_parser("show-milestones", help="parse MILESTONES.md and print, no network")
+    p.add_argument("--gates", choices=sorted(GATE_SETS), default="active",
+                   help="active = E0-E5 (default), v1 = archived M0-M6, all = both")
 
     args = ap.parse_args()
 
@@ -347,7 +355,7 @@ def main() -> int:
     uri = args.uri or tracking_uri()
 
     if args.cmd == "show-milestones":
-        rows = parse_milestones()
+        rows = parse_milestones(gates=args.gates)
         for r in rows:
             print(f"  {r['id']:3s} {r['status']:12s} {r['date']:12s} {r['name']}")
         return 0 if rows else 1

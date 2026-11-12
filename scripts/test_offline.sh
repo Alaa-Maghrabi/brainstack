@@ -39,8 +39,10 @@ cd "$repo_root"
 WORLDMODELS_IMAGE="${WORLDMODELS_IMAGE:-brainstack-worldmodels:latest}"
 ISAAC_IMAGE="${ISAAC_IMAGE:-brainstack-isaac:latest}"
 GROOT_IMAGE="${GROOT_IMAGE:-brainstack-groot:latest}"
-# M0..M6 — one gate per phase, MILESTONES.md.
-EXPECT_GATES=7
+# E0..E5 — the active gates in MILESTONES.md (edge direction, 2026-11-12);
+# M0..M6 — the v1 gates, archived in the same file with their evidence.
+EXPECT_GATES=6
+EXPECT_V1_GATES=7
 
 fails=0
 
@@ -56,14 +58,15 @@ suite_summary() { printf '%s\n' "$1" | grep -oE '[0-9]+ failed, [0-9]+ passed' |
 # 1. milestones — the roadmap table still lists every gate.
 #
 # show-milestones exits 0 as long as ANY row parses, so a deleted row is only
-# caught by counting: the gate must list all seven.
+# caught by counting: all six active gates and all seven archived v1 gates.
 # --------------------------------------------------------------------------- #
 if ms="$(python3 scripts/track.py show-milestones 2>/dev/null)"; then
-    gates="$(printf '%s\n' "$ms" | grep -cE '^[[:space:]]*M[0-6][[:space:]]')"
-    if [ "$gates" -eq "$EXPECT_GATES" ]; then
-        pass "milestones: $gates/$EXPECT_GATES gates listed (M0-M6)"
+    gates="$(printf '%s\n' "$ms" | grep -cE '^[[:space:]]*E[0-5][[:space:]]')"
+    v1="$(python3 scripts/track.py show-milestones --gates v1 2>/dev/null | grep -cE '^[[:space:]]*M[0-6][[:space:]]')"
+    if [ "$gates" -eq "$EXPECT_GATES" ] && [ "$v1" -eq "$EXPECT_V1_GATES" ]; then
+        pass "milestones: $gates/$EXPECT_GATES gates listed (E0-E5), v1 archive $v1/$EXPECT_V1_GATES (M0-M6)"
     else
-        fail "milestones: expected $EXPECT_GATES gates (M0-M6), got $gates"
+        fail "milestones: expected $EXPECT_GATES gates (E0-E5) and $EXPECT_V1_GATES archived (M0-M6), got $gates and $v1"
         printf '%s\n' "$ms" | sed 's/^/    /'
     fi
 else
