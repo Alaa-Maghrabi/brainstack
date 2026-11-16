@@ -64,6 +64,7 @@ VAL_BLOCK = (1_000_000, 2_000_000)
 DEFAULTS = {
     "samples": 8, "rounds": 3,                       # PLAN.md 4.4
     "temperature": 1.0, "max_tokens": 8192, "sample_seed": 0,
+    "enable_thinking": False,                        # local thinking models: off (t_b3e588cb round 1)
     "proxy_iterations": 750,                         # ~11 min of PPO + Kit boot + val => 15-30 min
     "num_envs": 4096, "seed": 42, "val_seed": VAL_SEED,
     "proxy_timeout_s": 45 * 60, "full_timeout_s": 3 * 3600, "eval_timeout_s": 1800,
@@ -104,7 +105,10 @@ def run_process(argv: list[str], timeout: float, log_path: Path) -> tuple[int, s
 
 
 def ppo_running() -> bool:
-    r = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True)
+    except OSError:          # no docker here: nothing can be holding the GPU through it
+        return False
     return any(n.startswith(("brainstack-eureka-", "brainstack-isaaclab-", "brainstack-synergy-"))
                for n in r.stdout.split())
 
@@ -155,7 +159,7 @@ class Harness:
         if primitive not in prompts.PRIMITIVES:
             raise Precondition(f"unknown primitive {primitive!r} (have {sorted(prompts.PRIMITIVES)})")
         self.run, self.primitive = run, primitive
-        self.root = Path(root)
+        self.root = Path(root).absolute()      # passed to docker -v: a relative path would be a volume name
         self.run_dir = self.root / "runs" / run
         self.cache = RewardCache(self.root / "reward_cache")
         self.ledger = accounting.Ledger(self.root / "ledger" / "gpu_hours.jsonl", clock=clock)
@@ -261,12 +265,16 @@ class Harness:
         self._write(rd / "prompt.json", messages)
         client = None
         hits = misses = 0
+        failed = []
         for i in range(P["samples"]):
             cd = rd / f"cand_{i}"
             if (cd / "candidate.json").exists():
                 continue
             params = {"temperature": P["temperature"], "max_tokens": P["max_tokens"],
                       "sample": i, "seed": P["sample_seed"] + i}
+            if llm_cfg.provider == "local":
+                # Part of the request, hence of the cache key (a thinking-on reply is a different sample).
+                params["enable_thinking"] = bool(P.get("enable_thinking", False))
 
             def generate(i=i, params=params):
                 nonlocal client
@@ -278,8 +286,14 @@ class Harness:
                 accounting.check_spend(self.ledger, llm_cfg.spend_cap_usd)
                 with self.ledger.unit(self.primitive, self.run, "gen", f"r{r}_c{i}", gpu=local,
                                       note=llm_cfg.llm_tag) as info:
-                    out = client.chat(messages, params)
-                    info["usd"] = client.cost_usd(out.get("usage") or {}) if hasattr(client, "cost_usd") else 0.0
+                    cost = client.cost_usd if hasattr(client, "cost_usd") else (lambda usage: 0.0)
+                    try:
+                        out = client.chat(messages, params)
+                    except llm.LLMBadReply as exc:      # the tokens were still spent
+                        info["usd"] = cost(exc.info.get("usage") or {})
+                        info["note"] = f"{llm_cfg.llm_tag} BAD REPLY: {exc}"
+                        raise
+                    info["usd"] = cost(out.get("usage") or {})
                 return out
 
             try:
@@ -290,6 +304,15 @@ class Harness:
             except accounting.BudgetExceeded as exc:
                 self._budget_stop(exc, f"gen round {r} candidate {i}")
                 raise
+            except llm.LLMBadReply as exc:
+                # Not cached and no candidate.json: a re-run of gen retries exactly this sample.
+                cd.mkdir(parents=True, exist_ok=True)
+                with open(cd / "failed_calls.jsonl", "a") as f:
+                    f.write(json.dumps({"at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                        "error": str(exc), **exc.info, "params": params}, sort_keys=True) + "\n")
+                print(f"eureka: round {r} candidate {i}: {exc} — not cached, re-run gen to retry", file=sys.stderr)
+                failed.append(i)
+                continue
             hits += hit
             misses += not hit
             code = rec["reward_code"]
@@ -304,9 +327,15 @@ class Harness:
                 "valid": not errors, "errors": errors, "model": rec["model"], "params": params})
         summary = {"round": r, "cache_hits": hits, "cache_misses": misses,
                    "candidates": len(self._candidates(r)),
-                   "valid": sum(c["valid"] for _, _, c in self._candidates(r))}
+                   "valid": sum(c["valid"] for _, _, c in self._candidates(r)),
+                   "failed_calls": failed}
         self._write(rd / "generation.json", summary)
         return summary
+
+    def missing_candidates(self, r: int) -> list[int]:
+        P = self.run_json()["params"]
+        have = {i for i, _, _ in self._candidates(r)}
+        return [i for i in range(P["samples"]) if i not in have]
 
     # ------------------------------------------------------------------ train
     def train_argv(self, reward_host: Path, sha: str, mode: str, iterations: int, num_envs: int,
@@ -346,6 +375,10 @@ class Harness:
         cands = self._candidates(r)
         if not cands:
             raise Precondition(f"round {r} has no candidates (gen --round {r} first)")
+        missing = self.missing_candidates(r)
+        if missing:
+            raise Precondition(f"round {r} is missing candidates {missing} (failed LLM calls, see "
+                               f"cand_*/failed_calls.jsonl): re-run gen --round {r} first")
         if not dry_run and self.probes["llm_resident"]():
             raise Precondition("the local LLM on :8402 is resident: PPO never shares the GPU with "
                                "generation (D2) — run train through `robolab-job start ... --gpu`")
@@ -649,6 +682,15 @@ def main(argv=None) -> int:
                                                     "sample_seed", "temperature", "cap_gpu_hours")}
             cfg = llm.resolve_config()
             out = h.gen(a.round, cfg, overrides)
+            if out["failed_calls"]:
+                print(f"eureka: FAILED: {len(out['failed_calls'])} LLM call(s) returned no usable reply "
+                      f"(candidates {out['failed_calls']}; not cached): re-run gen to retry — {json.dumps(out)}",
+                      file=sys.stderr)
+                return 1
+            if out["valid"] == 0:
+                print(f"eureka: FAILED: round {a.round} has no valid reward candidate — {json.dumps(out)}",
+                      file=sys.stderr)
+                return 1
             print(f"EUREKA_GEN_OK: {json.dumps(out)}")
         elif a.cmd == "train":
             out = h.train(a.round, only=a.only, dry_run=a.dry_run)

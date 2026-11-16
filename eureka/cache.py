@@ -13,6 +13,11 @@ overwritten with different content. ``get`` re-derives the key from the stored
 fields, so a hand-edited record is refused instead of silently reused.
 Credentials never reach a record: the client's headers are not part of the request
 fields that are hashed or stored.
+
+Empty replies are never stored (``put`` refuses them; the client already raises
+``llm.LLMBadReply`` for empty or token-limit-truncated replies). A record with an empty
+reply written by the pre-fix harness reads as a miss, and the next good reply supersedes
+it (the old file is renamed ``<key>.empty-superseded-<t>.json``, not deleted).
 """
 
 from __future__ import annotations
@@ -57,6 +62,10 @@ class RewardCache:
         if not p.exists():
             return None
         rec = json.loads(p.read_text())
+        if not rec.get("response_text", "").strip():
+            # An empty reply is a failed call, not a reward (t_b3e588cb: records written before
+            # the fix). Treat it as a miss; ``put`` supersedes it and keeps it for audit.
+            return None
         want = cache_key(rec.get("provider", ""), rec.get("model", ""), rec.get("messages", []),
                          rec.get("params", {}))
         if rec.get("key") != key or want != key:
@@ -72,12 +81,17 @@ class RewardCache:
         key = rec["key"]
         if key != cache_key(rec["provider"], rec["model"], rec["messages"], rec["params"]):
             raise CacheCorrupt("record key does not match its request fields")
+        if not rec.get("response_text", "").strip():
+            raise CacheCorrupt("refusing to cache an empty reply (a failed call is not a reward)")
         p = self.path(key)
         if p.exists():
             old = json.loads(p.read_text())
-            if old.get("response_sha256") != rec.get("response_sha256"):
+            if not old.get("response_text", "").strip():
+                os.replace(p, p.with_name(f"{key}.empty-superseded-{int(time.time())}.json"))
+            elif old.get("response_sha256") != rec.get("response_sha256"):
                 raise CacheCorrupt(f"{p} exists with a different reply; refusing to overwrite")
-            return p
+            else:
+                return p
         p.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".tmp-", suffix=".json")
         with os.fdopen(fd, "w") as f:

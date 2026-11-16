@@ -31,8 +31,9 @@ from eureka.cache import CacheCorrupt, RewardCache, cache_key, sha256_text  # no
 
 FIXTURES = HERE / "fixtures" / "lift_v0"
 REQUIRE_TORCH = "--require-torch" in sys.argv
-AFTER_D2 = datetime(2026, 11, 18, 12, 0, 1)
-BEFORE_D2 = datetime(2026, 11, 18, 11, 59, 59)
+# DECISIONS.md D10 moved D2's local-fallback start to 2026-11-17 00:00.
+AFTER_D2 = datetime(2026, 11, 17, 0, 0, 1)
+BEFORE_D2 = datetime(2026, 11, 16, 23, 59, 59)
 
 
 class Skip(Exception):
@@ -113,7 +114,8 @@ def test_cache_never_overwrites_a_different_reply():
 def test_d2_no_hosted_model_refuses_before_the_deadline_and_falls_back_to_local_after():
     probe = lambda base: {"id": "qwen3.8-27b", "model_path": "Qwen3.8-27B-UD-Q5_K_XL.gguf"}  # noqa: E731
     exc = raises(llm.LLMNotConfigured, llm.resolve_config, {}, BEFORE_D2, probe)
-    assert "2026-11-18 12:00" in str(exc)
+    assert "2026-11-17 00:00" in str(exc)
+    assert llm.LOCAL_FALLBACK_AT == datetime(2026, 11, 17, 0, 0)          # D10, not D2's 11-18 12:00
     raises(llm.LLMNotConfigured, llm.resolve_config, {"EUREKA_LLM_PROVIDER": "local"}, BEFORE_D2, probe)
     cfg = llm.resolve_config({}, AFTER_D2, probe)
     assert cfg.provider == "local" and cfg.model == "qwen3.8-27b"
@@ -172,6 +174,101 @@ def test_clients_send_the_key_only_as_a_header_and_meter_hosted_spend():
     url, body, headers = sent[-1]
     assert url == "http://127.0.0.1:8402/v1/chat/completions" and headers == {}
     assert body["seed"] == 3 and body["model"] == "qwen3.8-27b" and lc.cost_usd(out["usage"]) == 0.0
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}     # thinking off by default
+    lc.chat(msgs, {"temperature": 1.0, "max_tokens": 8192, "seed": 3, "enable_thinking": True})
+    assert sent[-1][1]["chat_template_kwargs"] == {"enable_thinking": True}
+
+
+# =========================================================================== bad replies (t_b3e588cb)
+LOCAL = llm.LLMConfig(provider="local", model="qwen3.8-27b", base_url="http://127.0.0.1:8402",
+                      llm_tag="local-qwen3.8-27b")
+
+
+def openai_reply(content, finish="stop", reasoning="", out_tokens=100):
+    return {"model": "qwen3.8-27b", "usage": {"prompt_tokens": 1500, "completion_tokens": out_tokens},
+            "choices": [{"finish_reason": finish,
+                         "message": {"role": "assistant", "content": content, "reasoning_content": reasoning}}]}
+
+
+def test_a_thinking_only_reply_is_a_bad_reply_not_a_reward():
+    # What round 1 got: all 8192 tokens in reasoning_content, content "", finish_reason "length".
+    http = lambda url, body=None, headers=None, timeout=0: openai_reply("", "length", "Let me think. " * 2000, 8192)  # noqa: E731
+    exc = raises(llm.LLMBadReply, llm.Client(LOCAL, http=http, env={}).chat,
+                 prompts.initial_messages("lift"), {"temperature": 1.0, "max_tokens": 8192})
+    assert exc.info["finish_reason"] == "length" and exc.info["content_chars"] == 0
+    assert exc.info["reasoning_chars"] > 20000 and exc.info["usage"]["out"] == 8192
+    # thinking finished but the answer is empty, finish_reason stop: still bad
+    http = lambda url, body=None, headers=None, timeout=0: openai_reply("  \n", "stop", "thought")  # noqa: E731
+    raises(llm.LLMBadReply, llm.Client(LOCAL, http=http, env={}).chat,
+           prompts.initial_messages("lift"), {"temperature": 1.0, "max_tokens": 8192})
+
+
+def test_a_reply_cut_off_by_the_token_limit_is_a_bad_reply():
+    partial = fixture("00")[:600]                                       # code block never closed
+    http = lambda url, body=None, headers=None, timeout=0: openai_reply(partial, "length")  # noqa: E731
+    exc = raises(llm.LLMBadReply, llm.Client(LOCAL, http=http, env={}).chat,
+                 prompts.initial_messages("lift"), {"temperature": 1.0, "max_tokens": 512})
+    assert "cut off" in str(exc) and exc.info["content_chars"] == 600
+    hosted = llm.resolve_config({"EUREKA_LLM_PROVIDER": "anthropic", "EUREKA_LLM_MODEL": "claude-opus-5-5-20261101",
+                                 "EUREKA_LLM_SPEND_CAP_USD": "20", "EUREKA_LLM_USD_PER_MTOK_IN": "5",
+                                 "EUREKA_LLM_USD_PER_MTOK_OUT": "25"}, BEFORE_D2)
+    http = lambda url, body=None, headers=None, timeout=0: {  # noqa: E731
+        "model": hosted.model, "stop_reason": "max_tokens", "usage": {"input_tokens": 10, "output_tokens": 4096},
+        "content": [{"type": "text", "text": partial}]}
+    exc = raises(llm.LLMBadReply, llm.Client(hosted, http=http, env={"ANTHROPIC_API_KEY": "k" * 12}).chat,
+                 prompts.initial_messages("lift"), {"temperature": 1.0, "max_tokens": 4096})
+    assert exc.info["finish_reason"] == "max_tokens" and exc.info["usage"]["out"] == 4096
+    llm.check_reply(fixture("00"), "stop")                               # a complete reply passes
+    llm.check_reply(fixture("01"), "end_turn")
+
+
+def test_bad_replies_are_never_cached_logged_and_retried_by_the_next_gen():
+    with tempfile.TemporaryDirectory() as d:
+        state = {"bad": {2, 5}, "bodies": []}
+
+        def http(url, body=None, headers=None, timeout=0):
+            state["bodies"].append(body)
+            if body["seed"] in state["bad"]:
+                return openai_reply("", "length", "thinking " * 3000, 8192)
+            return openai_reply(fixture("00"), "stop")
+
+        h, runner, clock = make_harness(d, client_factory=lambda cfg: llm.Client(cfg, http=http, env={}))
+        g = h.gen(1, LOCAL)
+        assert g["failed_calls"] == [2, 5] and g["candidates"] == 6 and g["cache_misses"] == 6, g
+        assert all(b["chat_template_kwargs"] == {"enable_thinking": False} for b in state["bodies"])
+        records = list((h.root / "reward_cache").rglob("*.json"))
+        assert len(records) == 6 and all(json.loads(p.read_text())["response_text"].strip() for p in records)
+        assert all(json.loads(p.read_text())["params"]["enable_thinking"] is False for p in records)
+        for i in (2, 5):
+            assert not (h.round_dir(1) / f"cand_{i}" / "candidate.json").exists()
+            fc = [json.loads(x) for x in (h.round_dir(1) / f"cand_{i}" / "failed_calls.jsonl").read_text().splitlines()]
+            assert fc[0]["finish_reason"] == "length" and fc[0]["content_chars"] == 0
+        gens = [e for e in h.ledger.entries("lift") if e["phase"] == "gen"]
+        assert len(gens) == 8 and sum("BAD REPLY" in e["note"] for e in gens) == 2   # the GPU time still counts
+        exc = raises(harness.Precondition, h.train, 1)
+        assert "missing candidates [2, 5]" in str(exc) and runner.calls == []
+        state["bad"] = set()                                             # the next attempt answers
+        g2 = h.gen(1, LOCAL)
+        assert g2["failed_calls"] == [] and g2["cache_misses"] == 2 and g2["candidates"] == 8, g2
+        assert h.train(1)["complete"]
+
+
+def test_an_empty_record_from_the_pre_fix_harness_is_a_miss_and_is_superseded():
+    with tempfile.TemporaryDirectory() as d:
+        c = RewardCache(d)
+        msgs = [{"role": "user", "content": "reward please"}]
+        params = {"sample": 0, "seed": 0}
+        key = cache_key("local", "qwen3.8-27b", msgs, params)
+        old = {"key": key, "provider": "local", "model": "qwen3.8-27b", "messages": msgs, "params": params,
+               "response_text": "", "response_sha256": sha256_text(""), "reward_code": None, "reward_sha256": None}
+        c.path(key).parent.mkdir(parents=True)
+        c.path(key).write_text(json.dumps(old))
+        assert c.get(key) is None
+        rec, hit = c.get_or_generate("local", "qwen3.8-27b", msgs, params,
+                                     lambda: {"text": fixture("01"), "finish_reason": "stop"}, reward_code.extract)
+        assert not hit and rec["reward_code"] and c.get(key)["response_sha256"] == sha256_text(fixture("01"))
+        assert len(list(c.path(key).parent.glob(f"{key}.empty-superseded-*.json"))) == 1
+        raises(CacheCorrupt, c.put, dict(old))                            # empty is never stored
 
 
 # =========================================================================== outbound guard + prompts
@@ -340,7 +437,8 @@ def test_full_loop_8x3_on_fixtures_reflects_selects_trains_the_winner_and_report
         h, runner, clock = make_harness(d)
         cfg = fixture_cfg()
         g1 = h.gen(1, cfg, {"proxy_iterations": 10})
-        assert g1 == {"round": 1, "cache_hits": 0, "cache_misses": 8, "candidates": 8, "valid": 5}, g1
+        assert g1 == {"round": 1, "cache_hits": 0, "cache_misses": 8, "candidates": 8, "valid": 5,
+                      "failed_calls": []}, g1
         cand2 = json.loads((h.round_dir(1) / "cand_2" / "candidate.json").read_text())
         assert not cand2["valid"] and "import of os" in cand2["errors"][0]
         raises(harness.Precondition, h.gen, 2, cfg)                      # round 1 not trained yet

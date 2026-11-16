@@ -15,10 +15,20 @@ Which LLM writes the rewards is resolved from the environment, never hard-coded:
                          the harness meters token usage with.
   EUREKA_LLM_FIXTURES    fixture directory (provider=fixture)
 
-D2: with no hosted provider set, the harness refuses to generate until
-2026-11-18 12:00 (local time); from then on it falls back to the local LLM and tags
-runs ``llm=local-<model>``. The local model id is read from the server
-(``/v1/models``) and pinned into the run record.
+D2 + D10: with no hosted provider set, the harness falls back to the local LLM and tags
+runs ``llm=local-<model>``. D2 started that fallback on 2026-11-18 12:00; D10
+(2026-11-17) moved the start to 2026-11-17, so before that date ``gen`` still refuses.
+The local model id is read from the server (``/v1/models``) and pinned into the run record.
+
+Thinking models (the lab's Qwen3.8 on :8402): the local request always carries
+``chat_template_kwargs: {enable_thinking: <params["enable_thinking"]>}`` (harness default
+False). With thinking on, the model spent the whole max_tokens in ``reasoning_content``
+and returned ``content: ""`` with ``finish_reason: "length"`` (t_b3e588cb round 1).
+The flag is a sampling parameter, so it is part of the cache key.
+
+Bad replies are errors, never cached: empty content, or a reply cut off by the token
+limit (OpenAI-style ``finish_reason: "length"``, Anthropic ``stop_reason: "max_tokens"``)
+raises ``LLMBadReply``; the harness logs it and leaves that candidate for a retry.
 
 Outbound guard (rule 7 + rule 4): ``check_outbound`` refuses any prompt that mentions
 a test split, looks like a credential, an e-mail address, a home path or a LAN
@@ -37,7 +47,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-LOCAL_FALLBACK_AT = datetime(2026, 11, 18, 12, 0)   # DECISIONS.md D2 (lab local time)
+# DECISIONS.md D10 (2026-11-17) amends D2's start time (was 2026-11-18 12:00); lab local time.
+LOCAL_FALLBACK_AT = datetime(2026, 11, 17, 0, 0)
 LOCAL_BASE_URL = "http://127.0.0.1:8402"
 HOSTED = ("anthropic", "openai")
 DEFAULT_BASE = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com"}
@@ -64,6 +75,29 @@ class LLMNotConfigured(RuntimeError):
 
 class OutboundRefused(RuntimeError):
     pass
+
+
+class LLMBadReply(RuntimeError):
+    """The call returned, but not a usable reply (empty, or cut off by the token limit).
+    Never cached; ``info`` carries the diagnostics (finish reason, sizes, usage)."""
+
+    def __init__(self, msg: str, info: dict):
+        super().__init__(msg)
+        self.info = info
+
+
+TRUNCATED = {"length", "max_tokens"}
+
+
+def check_reply(text: str, finish: str | None, reasoning_chars: int = 0, usage: dict | None = None) -> None:
+    info = {"finish_reason": finish, "content_chars": len(text), "reasoning_chars": reasoning_chars,
+            "usage": usage or {}}
+    if finish in TRUNCATED:
+        raise LLMBadReply(f"reply cut off by the token limit (finish_reason={finish}, "
+                          f"{len(text)} content chars, {reasoning_chars} reasoning chars)", info)
+    if not text.strip():
+        raise LLMBadReply(f"empty reply content (finish_reason={finish}, {reasoning_chars} reasoning chars)",
+                          info)
 
 
 def check_outbound(messages: list[dict]) -> None:
@@ -222,9 +256,11 @@ class Client:
                 body["system"] = system
             r = self.http(self.cfg.base_url.rstrip("/") + "/v1/messages", body,
                           {"x-api-key": self._key(), "anthropic-version": "2023-06-01"})
-            text = "".join(b.get("text", "") for b in r.get("content", []) if b.get("type") == "text")
+            blocks = r.get("content", [])
+            text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
             u = r.get("usage") or {}
-            out = {"text": text, "model_reported": r.get("model"),
+            out = {"text": text, "model_reported": r.get("model"), "finish_reason": r.get("stop_reason"),
+                   "reasoning_chars": sum(len(b.get("thinking", "")) for b in blocks if b.get("type") == "thinking"),
                    "usage": {"in": u.get("input_tokens", 0), "out": u.get("output_tokens", 0)}}
         else:   # openai / local: OpenAI-compatible chat completions
             body = {"model": self.cfg.model, "messages": messages,
@@ -234,14 +270,21 @@ class Client:
                 body["top_p"] = float(params["top_p"])
             if "seed" in params:
                 body["seed"] = int(params["seed"])
+            if p == "local":
+                # Qwen-style thinking models: off unless the run asks for it (module docstring).
+                body["chat_template_kwargs"] = {"enable_thinking": bool(params.get("enable_thinking", False))}
             headers = {"Authorization": "Bearer " + self._key()} if p == "openai" else {}
             r = self.http(self.cfg.base_url.rstrip("/") + "/v1/chat/completions", body, headers)
             ch = (r.get("choices") or [{}])[0]
-            text = (ch.get("message") or {}).get("content") or ""
+            msg = ch.get("message") or {}
+            text = msg.get("content") or ""
             u = r.get("usage") or {}
-            out = {"text": text, "model_reported": r.get("model"),
+            out = {"text": text, "model_reported": r.get("model"), "finish_reason": ch.get("finish_reason"),
+                   "reasoning_chars": len(msg.get("reasoning_content") or ""),
                    "usage": {"in": u.get("prompt_tokens", 0), "out": u.get("completion_tokens", 0)}}
         out["latency_s"] = round(time.time() - t0, 3)
+        # Empty or token-limit-truncated replies raise LLMBadReply: never returned, never cached.
+        check_reply(out["text"], out.get("finish_reason"), out.get("reasoning_chars", 0), out.get("usage"))
         return out
 
     def _fixture(self, params: dict) -> dict:
@@ -249,7 +292,8 @@ class Client:
         if not files:
             raise LLMNotConfigured(f"no *.txt replies in {self.cfg.fixtures}")
         f = files[int(params.get("sample", 0)) % len(files)]
-        return {"text": f.read_text(), "model_reported": self.cfg.model, "usage": {"in": 0, "out": 0}}
+        return {"text": f.read_text(), "model_reported": self.cfg.model, "finish_reason": "stop",
+                "usage": {"in": 0, "out": 0}}
 
     def cost_usd(self, usage: dict) -> float:
         if self.cfg.provider not in HOSTED:
