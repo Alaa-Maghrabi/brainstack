@@ -33,6 +33,10 @@ TRACKING_IMAGE ?= brainstack-tracking:latest
 # stack that does NOT build FROM $(BASE_IMAGE) — isaacsim 6.0 requires python
 # 3.12 and the base is 3.11. See isaac/README.md.
 ISAAC_IMAGE    ?= brainstack-isaac:latest
+# Isaac Lab v3.0.0-beta2.patch1, a sibling image built FROM $(ISAAC_IMAGE)
+# (DECISIONS.md D1/D8). See isaaclab/README.md.
+ISAACLAB_IMAGE ?= brainstack-isaaclab:latest
+TASK           ?= Isaac-Lift-Cube-Franka-v0
 # TRACKING_URI has no default here: scripts/track.py probes nas then 127.0.0.1.
 # It is forwarded only when the caller set it (env, .env or `make X=...`).
 TRACKING_URI_PASS = $(if $(TRACKING_URI),TRACKING_URI=$(TRACKING_URI))
@@ -50,6 +54,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         reasoner.build reasoner.smoke reasoner.test reasoner.shell reasoner.loop reasoner.recover reasoner.edge \
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.eval isaac.brain isaac.test \
+        isaaclab.build isaaclab.check isaaclab.train isaaclab.test isaaclab.shell \
         tracking.build tracking.up tracking.down tracking.ping \
         tracking.milestones tracking.testrun
 
@@ -291,6 +296,28 @@ isaac.test: ## Offline harvest + pick-and-place + eval + brain-loop checks (LeRo
 isaac.shell: ## Interactive shell in brainstack's Isaac image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
 		--entrypoint bash $(ISAAC_IMAGE)
+
+isaaclab.build: ## Build Isaac Lab v3.0.0-beta2.patch1 FROM brainstack-isaac (sibling image, Sim 6.0.1 unchanged); runs the offline suite as a build gate
+	docker build --platform linux/amd64 \
+		--build-arg ISAAC_IMAGE=$(ISAAC_IMAGE) \
+		-t $(ISAACLAB_IMAGE) \
+		-t $(REGISTRY)/mag/brainstack-isaaclab:latest \
+		isaaclab/
+
+isaaclab.check: ## Isaac Lab stock Franka lift (GPU): import, reset, step headless — ARGS="[--num-envs N] [--steps N] [--task ID]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/isaaclab.sh check $(ARGS)
+
+isaaclab.train: ## Isaac Lab RSL-RL training (GPU), logs to /checkpoints/isaaclab/runs — TASK=Isaac-Lift-Cube-Franka-v0 ARGS="--num_envs 4096 --max_iterations 1500"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/isaaclab.sh train --task "$(TASK)" $(ARGS)
+
+isaaclab.test: ## Offline Isaac Lab checks (no GPU): pairing, torch sm_120, rsl_rl, task registry in-image + wrapper argv on the host
+	docker run --rm --platform linux/amd64 $(ISAACLAB_IMAGE) \
+		/opt/brainstack-isaaclab/test_isaaclab_offline.py
+	python3 scripts/test_isaaclab_wrapper.py
+
+isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
+	docker run --rm -it --platform linux/amd64 --gpus all \
+		--entrypoint bash $(ISAACLAB_IMAGE)
 
 wm.build: ## Build the worldmodels image (V-JEPA 2 + Cosmos 3)
 	docker build --platform linux/amd64 \

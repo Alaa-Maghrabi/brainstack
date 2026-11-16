@@ -7,6 +7,8 @@
 #   worldmodels worldmodels/test_frame_unwrap.py inside brainstack-worldmodels
 #   isaac       the make isaac.test suites inside brainstack-isaac (harvest, Z1 USD
 #               cache, the closed-loop eval on fakes) + the isaac_eval.sh wrapper test
+#   isaaclab    isaaclab/test_isaaclab_offline.py inside brainstack-isaaclab (Isaac Lab
+#               pairing, torch sm_120, rsl_rl, task registry) + scripts/test_isaaclab_wrapper.py
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
 #               the Cosmos-Reason2 smoke judges its reply by) and
@@ -108,6 +110,30 @@ elif isaac_out="$(timeout 900 make isaac.test ISAAC_IMAGE="$ISAAC_IMAGE" 2>&1)";
 else
     fail "isaac: isaac.test failed in $ISAAC_IMAGE"
     printf '%s\n' "$isaac_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3b. isaaclab — the Isaac Lab install (brainstack-isaaclab, a sibling image FROM
+#     brainstack-isaac): pairing with Sim 6.0.1, torch 2.10.0+cu128 with sm_120,
+#     rsl_rl at Isaac Lab's pin, the Franka lift registration, lift_check.evaluate;
+#     then scripts/isaaclab.sh's argv/marker logic on the host (shimmed docker).
+#     The in-image half SKIPs until make isaaclab.build; the host half never does.
+# --------------------------------------------------------------------------- #
+ISAACLAB_IMAGE="${ISAACLAB_IMAGE:-brainstack-isaaclab:latest}"
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "isaaclab: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — in-image install test"
+elif il_out="$(timeout 300 docker run --rm --platform linux/amd64 \
+        "$ISAACLAB_IMAGE" /opt/brainstack-isaaclab/test_isaaclab_offline.py 2>&1)"; then
+    pass "isaaclab: test_isaaclab_offline.py ok — $(suite_summary "$il_out")"
+else
+    fail "isaaclab: test_isaaclab_offline.py failed in $ISAACLAB_IMAGE"
+    printf '%s\n' "$il_out" | sed 's/^/    /' | tail -25
+fi
+if ilw_out="$(timeout 120 python3 scripts/test_isaaclab_wrapper.py 2>&1)"; then
+    pass "isaaclab: test_isaaclab_wrapper.py ok — $(printf '%s\n' "$ilw_out" | grep -oE 'Ran [0-9]+ tests')"
+else
+    fail "isaaclab: test_isaaclab_wrapper.py failed"
+    printf '%s\n' "$ilw_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #
