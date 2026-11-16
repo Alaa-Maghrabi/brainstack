@@ -13,6 +13,8 @@
 #               TREE (splits/leakage, post-conditions, start states, failures, LeRobot v3 schema)
 #   eureka      eureka/test_eureka_offline.py on the host (cache, D2, ledger, 8x3 loop on
 #               fixtures) + in brainstack-isaaclab on the TREE (fixture rewards on torch)
+#   z1          isaaclab/test_z1_offline.py on the host (Z1 + gripper facts, IK contract,
+#               wrapper) + in brainstack-isaaclab on the TREE (Isaac Lab configs, gym id)
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
 #               the Cosmos-Reason2 smoke judges its reply by) and
@@ -190,6 +192,34 @@ elif eui_out="$(timeout 600 docker run --rm --platform linux/amd64 \
 else
     fail "eureka: test_eureka_offline.py in-image failed or the torch cases did not run in $ISAACLAB_IMAGE"
     printf '%s\n' "$eui_out" | grep -v '^dry run' | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3e. z1 — the Unitree Z1 + gripper in Isaac Lab (isaaclab/z1_*.py, PLAN.md 4.2, S3
+#     groundwork): robot facts read from the vendored Unitree files, gripper [0, 1] map,
+#     TCP, reachable target box (URDF IK), scripted controller under Isaac Lab's
+#     delta-pose convention, the GPU check's verdict, scripts/z1_reach.sh argv (host,
+#     numpy); then the real Isaac Lab configs + gym id on the TREE in brainstack-isaaclab
+#     (no Kit). The in-image half SKIPs without the image.
+# --------------------------------------------------------------------------- #
+if z1_out="$(timeout 300 python3 isaaclab/test_z1_offline.py 2>&1)"; then
+    pass "z1: test_z1_offline.py (host) ok — $(suite_summary "$z1_out")"
+else
+    fail "z1: test_z1_offline.py (host) failed"
+    printf '%s\n' "$z1_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "z1: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — Isaac Lab configs"
+elif z1i_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/isaaclab/test_z1_offline.py --require-isaaclab 2>&1)" \
+     && printf '%s\n' "$z1i_out" | grep -qE '^z1 offline: 0 failed, [0-9]+ passed'; then
+    # --require-isaaclab exits 1 when Isaac Lab is missing; the only in-image skips
+    # are the wrapper cases (scripts/ is not mounted; they run in the host half).
+    pass "z1: test_z1_offline.py in-image (Isaac Lab configs) ok — $(suite_summary "$z1i_out")"
+else
+    fail "z1: test_z1_offline.py in-image failed or skipped cases in $ISAACLAB_IMAGE"
+    printf '%s\n' "$z1i_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #

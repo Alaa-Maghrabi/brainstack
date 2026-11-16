@@ -55,6 +55,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.eval isaac.brain isaac.test \
         isaaclab.build isaaclab.check isaaclab.train isaaclab.eval isaaclab.test isaaclab.shell \
+        isaaclab.z1.test isaaclab.z1.reach \
         synergy.test synergy.gen \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.report eureka.status \
         tracking.build tracking.up tracking.down tracking.ping \
@@ -319,6 +320,15 @@ isaaclab.test: ## Offline Isaac Lab checks (no GPU): pairing, torch sm_120, rsl_
 	docker run --rm --platform linux/amd64 $(ISAACLAB_IMAGE) \
 		/opt/brainstack-isaaclab/test_isaaclab_offline.py
 	python3 scripts/test_isaaclab_wrapper.py
+
+isaaclab.z1.test: ## Offline Z1 + gripper Isaac Lab checks (no GPU): URDF facts, gripper map, TCP, reachable targets, IK convention, wrapper — host, then the Isaac Lab configs + gym id in the image on the TREE
+	python3 isaaclab/test_z1_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_z1_offline.py --require-isaaclab
+
+isaaclab.z1.reach: ## Z1 + gripper diff-IK reach check (GPU): scripted reach to random TCP targets (2 cm / 10 deg), jaw open/close, limits, collision — ARGS="[--num-envs 32] [--rounds 2] [--seed 0] [--label NAME] [--log --task-id t_x]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/z1_reach.sh $(ARGS)
 
 isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
