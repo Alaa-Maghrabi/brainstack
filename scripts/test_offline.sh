@@ -149,7 +149,15 @@ fi
 #     (host python3 + numpy, never SKIPs; its pyarrow cases skip there), then the
 #     same suite in brainstack-isaaclab on the TREE with --require-pyarrow (LeRobot
 #     v3 write + read-back per split, the writer's leak refusals). SKIPs without the image.
+#     Plus synergy/test_stats_offline.py (host, numpy): the PLAN.md 8 statistics
+#     (Wilson, paired bootstrap, McNemar, Clopper-Pearson coverage, ECE, effect size).
 # --------------------------------------------------------------------------- #
+if st_out="$(timeout 120 python3 synergy/test_stats_offline.py 2>&1)"; then
+    pass "synergy: test_stats_offline.py (host) ok — $(suite_summary "$st_out")"
+else
+    fail "synergy: test_stats_offline.py (host) failed"
+    printf '%s\n' "$st_out" | sed 's/^/    /' | tail -25
+fi
 if sy_out="$(timeout 300 python3 synergy/test_synergy_offline.py 2>&1)"; then
     pass "synergy: test_synergy_offline.py (host) ok — $(suite_summary "$sy_out")"
 else
