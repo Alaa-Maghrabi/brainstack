@@ -1,0 +1,20 @@
+{
+  "approved": false,
+  "status": "PLACEHOLDER: the test_compound pairs are Alaa's call in PREREGISTRATION.md (PLAN.md §6.1, due Dec 20). Until the approval commit replaces this file, the held-out pairs are the full PROPOSED set of the prereg-v1-draft (§4.2-4.3, with open choice 5's default lift+transport); holding out more is the safe direction (a pair can be released later, a leaked one cannot be un-trained).",
+  "source": "PREREGISTRATION.md prereg-v1-draft §4.3 'Held-out pairs' (t_601f02ae); rows 1-5 are PLAN.md §6.1's own pairs",
+  "prereg_version": "none",
+  "held_out_pairs": [
+    ["transport", "tilt"],
+    ["grasp", "pull"],
+    ["press", "push"],
+    ["push", "rotate"],
+    ["lift", "tilt"],
+    ["lift", "transport"],
+    ["press", "rotate"],
+    ["transport", "rotate"],
+    ["press", "transport"],
+    ["place", "tilt"],
+    ["pull", "rotate"],
+    ["place", "push"]
+  ]
+}

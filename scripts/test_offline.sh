@@ -9,6 +9,8 @@
 #               cache, the closed-loop eval on fakes) + the isaac_eval.sh wrapper test
 #   isaaclab    isaaclab/test_isaaclab_offline.py inside brainstack-isaaclab (Isaac Lab
 #               pairing, torch sm_120, rsl_rl, task registry) + scripts/test_isaaclab_wrapper.py
+#   synergy     synergy/test_synergy_offline.py on the host + in brainstack-isaaclab on the
+#               TREE (splits/leakage, post-conditions, start states, failures, LeRobot v3 schema)
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
 #               the Cosmos-Reason2 smoke judges its reply by) and
@@ -134,6 +136,32 @@ if ilw_out="$(timeout 120 python3 scripts/test_isaaclab_wrapper.py 2>&1)"; then
 else
     fail "isaaclab: test_isaaclab_wrapper.py failed"
     printf '%s\n' "$ilw_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3c. synergy — the v2 Phase 0 task generator (synergy/): split assignment and
+#     held-out-pair leakage, the PLAN.md 4.3 post-condition checkers, start states,
+#     failure hooks, the schema and every family end to end on the kinematic fake
+#     (host python3 + numpy, never SKIPs; its pyarrow cases skip there), then the
+#     same suite in brainstack-isaaclab on the TREE with --require-pyarrow (LeRobot
+#     v3 write + read-back per split, the writer's leak refusals). SKIPs without the image.
+# --------------------------------------------------------------------------- #
+if sy_out="$(timeout 300 python3 synergy/test_synergy_offline.py 2>&1)"; then
+    pass "synergy: test_synergy_offline.py (host) ok — $(suite_summary "$sy_out")"
+else
+    fail "synergy: test_synergy_offline.py (host) failed"
+    printf '%s\n' "$sy_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "synergy: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — dataset write/read-back"
+elif syi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/synergy/test_synergy_offline.py --require-pyarrow 2>&1)" \
+     && printf '%s\n' "$syi_out" | grep -q '^  ok    test_writer_roundtrips_a_lerobot_v3_dataset_per_split$'; then
+    pass "synergy: test_synergy_offline.py in-image (pyarrow) ok — $(suite_summary "$syi_out")"
+else
+    fail "synergy: test_synergy_offline.py in-image failed or the dataset case did not run in $ISAACLAB_IMAGE"
+    printf '%s\n' "$syi_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #
