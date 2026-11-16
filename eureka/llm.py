@@ -1,0 +1,258 @@
+"""LLM-agnostic client for the Eureka harness (DECISIONS.md D2, PLAN.md section 3 rule 7).
+
+Which LLM writes the rewards is resolved from the environment, never hard-coded:
+
+  EUREKA_LLM_PROVIDER    anthropic | openai  (hosted: Alaa sets model + spending cap,
+                                              PLAN.md 12.3 #4)
+                         local                (the lab's llama-server on :8402)
+                         fixture              (recorded replies, offline tests only)
+  EUREKA_LLM_MODEL       pinned model id (hosted: required; "-latest"-style aliases refused)
+  EUREKA_LLM_BASE_URL    override the endpoint (local default http://127.0.0.1:8402)
+  EUREKA_LLM_API_KEY_ENV name of the env var that holds the API key (hosted; the key
+                         itself is read at call time and is never stored or logged)
+  EUREKA_LLM_SPEND_CAP_USD, EUREKA_LLM_USD_PER_MTOK_IN, EUREKA_LLM_USD_PER_MTOK_OUT
+                         hosted only, all required: the hard spending cap and the prices
+                         the harness meters token usage with.
+  EUREKA_LLM_FIXTURES    fixture directory (provider=fixture)
+
+D2: with no hosted provider set, the harness refuses to generate until
+2026-11-18 12:00 (local time); from then on it falls back to the local LLM and tags
+runs ``llm=local-<model>``. The local model id is read from the server
+(``/v1/models``) and pinned into the run record.
+
+Outbound guard (rule 7 + rule 4): ``check_outbound`` refuses any prompt that mentions
+a test split, looks like a credential, an e-mail address, a home path or a LAN
+address. The harness runs it on every prompt before any call (cache hits included).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+LOCAL_FALLBACK_AT = datetime(2026, 11, 18, 12, 0)   # DECISIONS.md D2 (lab local time)
+LOCAL_BASE_URL = "http://127.0.0.1:8402"
+HOSTED = ("anthropic", "openai")
+DEFAULT_BASE = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com"}
+DEFAULT_KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+
+OUTBOUND_FORBIDDEN = [
+    (re.compile(r"test[_ ]?(id|shift|compound)\b", re.I), "a test-split name"),
+    (re.compile(r"\btest[_ ]split", re.I), "a test-split reference"),
+    (re.compile(r"PREREGISTRATION|paper/|abstract\.tex", re.I), "unpublished paper/prereg text"),
+    (re.compile(r"\b(sk-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{20,}|"
+                r"gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})"), "a credential-like token"),
+    (re.compile(r"(api[_-]?key|password|passwd|secret|authorization|bearer)\s*[:=]", re.I),
+     "a credential assignment"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "a private key"),
+    (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "an e-mail address"),
+    (re.compile(r"/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+"), "a home-directory path"),
+    (re.compile(r"\b(192\.168|10\.10)\.\d{1,3}\.\d{1,3}\b"), "a LAN address"),
+]
+
+
+class LLMNotConfigured(RuntimeError):
+    pass
+
+
+class OutboundRefused(RuntimeError):
+    pass
+
+
+def check_outbound(messages: list[dict]) -> None:
+    for m in messages:
+        text = m.get("content", "")
+        for pat, what in OUTBOUND_FORBIDDEN:
+            hit = pat.search(text)
+            if hit:
+                raise OutboundRefused(f"prompt ({m.get('role')}) contains {what}: {hit.group(0)[:40]!r}")
+
+
+def check_pinned(model: str) -> None:
+    if not model:
+        raise LLMNotConfigured("EUREKA_LLM_MODEL is empty: rule 7 needs a pinned model id")
+    if re.search(r"(latest|preview|default)$", model, re.I) or not re.search(r"\d", model):
+        raise LLMNotConfigured(f"model id {model!r} is an alias, not a pinned version (rule 7)")
+
+
+def slug(text: str) -> str:
+    base = text.rstrip("/").split("/")[-1]
+    base = re.sub(r"\.gguf$", "", base, flags=re.I)
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-").lower() or "unknown"
+
+
+@dataclass
+class LLMConfig:
+    provider: str
+    model: str
+    base_url: str = ""
+    api_key_env: str = ""
+    llm_tag: str = ""
+    spend_cap_usd: float | None = None
+    usd_per_mtok_in: float | None = None
+    usd_per_mtok_out: float | None = None
+    fixtures: str = ""
+    model_info: dict = field(default_factory=dict)
+
+    def public(self) -> dict:
+        """What may be written to run records / MLflow (no key, ever)."""
+        return {"provider": self.provider, "model": self.model, "base_url": self.base_url,
+                "llm_tag": self.llm_tag, "spend_cap_usd": self.spend_cap_usd,
+                "usd_per_mtok_in": self.usd_per_mtok_in, "usd_per_mtok_out": self.usd_per_mtok_out,
+                "model_info": self.model_info}
+
+
+def _http_json(url: str, body: dict | None = None, headers: dict | None = None,
+               timeout: float = 900.0) -> dict:
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method="GET" if body is None else "POST",
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def probe_local(base_url: str = LOCAL_BASE_URL, http=_http_json) -> dict | None:
+    """{id, model_path} of the model llama-server is serving, or None when it is down."""
+    try:
+        models = http(base_url.rstrip("/") + "/v1/models", timeout=5.0)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    data = models.get("data") or models.get("models") or []
+    if not data:
+        return None
+    mid = data[0].get("id") or data[0].get("name") or data[0].get("model")
+    info = {"id": mid}
+    try:
+        props = http(base_url.rstrip("/") + "/props", timeout=5.0)
+        if props.get("model_path"):
+            info["model_path"] = Path(props["model_path"]).name   # basename only, no host path
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    return info
+
+
+def _float_env(env, name) -> float:
+    try:
+        v = float(env.get(name, ""))
+    except ValueError:
+        raise LLMNotConfigured(f"{name} must be set to a number for a hosted provider (rule 7)") from None
+    if v < 0:
+        raise LLMNotConfigured(f"{name} must be >= 0")
+    return v
+
+
+def resolve_config(env=None, now: datetime | None = None, probe=probe_local) -> LLMConfig:
+    env = os.environ if env is None else env
+    now = now or datetime.now()
+    provider = env.get("EUREKA_LLM_PROVIDER", "").strip().lower()
+    model = env.get("EUREKA_LLM_MODEL", "").strip()
+    if provider in HOSTED:
+        check_pinned(model)
+        cap = _float_env(env, "EUREKA_LLM_SPEND_CAP_USD")
+        if cap <= 0:
+            raise LLMNotConfigured("EUREKA_LLM_SPEND_CAP_USD must be > 0 (Alaa sets the cap, rule 7)")
+        return LLMConfig(
+            provider=provider, model=model,
+            base_url=env.get("EUREKA_LLM_BASE_URL", DEFAULT_BASE[provider]),
+            api_key_env=env.get("EUREKA_LLM_API_KEY_ENV", DEFAULT_KEY_ENV[provider]),
+            llm_tag=f"hosted-{slug(model)}", spend_cap_usd=cap,
+            usd_per_mtok_in=_float_env(env, "EUREKA_LLM_USD_PER_MTOK_IN"),
+            usd_per_mtok_out=_float_env(env, "EUREKA_LLM_USD_PER_MTOK_OUT"))
+    if provider == "fixture":
+        fx = env.get("EUREKA_LLM_FIXTURES", "")
+        if not fx or not Path(fx).is_dir():
+            raise LLMNotConfigured(f"EUREKA_LLM_FIXTURES={fx!r} is not a directory")
+        return LLMConfig(provider="fixture", model=f"fixture-{Path(fx).name}", fixtures=fx,
+                         llm_tag=f"fixture-{Path(fx).name}")
+    if provider not in ("", "local"):
+        raise LLMNotConfigured(f"EUREKA_LLM_PROVIDER={provider!r}: use anthropic, openai, local or fixture")
+    if now < LOCAL_FALLBACK_AT:
+        raise LLMNotConfigured(
+            "no hosted model set (EUREKA_LLM_PROVIDER/EUREKA_LLM_MODEL/EUREKA_LLM_SPEND_CAP_USD) and "
+            f"DECISIONS.md D2's local fallback starts {LOCAL_FALLBACK_AT:%Y-%m-%d %H:%M}; "
+            "the first real round waits for Alaa's choice (PLAN.md 12.3 #4) until then")
+    base = env.get("EUREKA_LLM_BASE_URL", LOCAL_BASE_URL)
+    info = probe(base)
+    if not info or not info.get("id"):
+        raise LLMNotConfigured(f"local LLM at {base} is not answering /v1/models "
+                               "(robolab-llm ensure; it is stopped while a --gpu job runs)")
+    served = info["id"]
+    if model and model != served:
+        raise LLMNotConfigured(f"EUREKA_LLM_MODEL={model!r} but {base} serves {served!r}")
+    return LLMConfig(provider="local", model=served, base_url=base,
+                     llm_tag=f"local-{slug(info.get('model_path') or served)}", model_info=info)
+
+
+# --------------------------------------------------------------------------- clients
+class Client:
+    """chat(messages, params) -> {text, usage{in,out}, model_reported, latency_s}."""
+
+    def __init__(self, cfg: LLMConfig, http=_http_json, env=None):
+        self.cfg = cfg
+        self.http = http
+        self.env = os.environ if env is None else env
+        self.calls = 0
+
+    def _key(self) -> str:
+        key = self.env.get(self.cfg.api_key_env, "")
+        if not key:
+            raise LLMNotConfigured(f"{self.cfg.api_key_env} is not set (hosted provider {self.cfg.provider})")
+        return key
+
+    def chat(self, messages: list[dict], params: dict) -> dict:
+        check_outbound(messages)
+        self.calls += 1
+        t0 = time.time()
+        p = self.cfg.provider
+        if p == "fixture":
+            out = self._fixture(params)
+        elif p == "anthropic":
+            system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+            body = {"model": self.cfg.model, "max_tokens": int(params["max_tokens"]),
+                    "temperature": float(params["temperature"]),
+                    "messages": [m for m in messages if m["role"] != "system"]}
+            if system:
+                body["system"] = system
+            r = self.http(self.cfg.base_url.rstrip("/") + "/v1/messages", body,
+                          {"x-api-key": self._key(), "anthropic-version": "2023-06-01"})
+            text = "".join(b.get("text", "") for b in r.get("content", []) if b.get("type") == "text")
+            u = r.get("usage") or {}
+            out = {"text": text, "model_reported": r.get("model"),
+                   "usage": {"in": u.get("input_tokens", 0), "out": u.get("output_tokens", 0)}}
+        else:   # openai / local: OpenAI-compatible chat completions
+            body = {"model": self.cfg.model, "messages": messages,
+                    "temperature": float(params["temperature"]),
+                    "max_tokens": int(params["max_tokens"])}
+            if "top_p" in params:
+                body["top_p"] = float(params["top_p"])
+            if "seed" in params:
+                body["seed"] = int(params["seed"])
+            headers = {"Authorization": "Bearer " + self._key()} if p == "openai" else {}
+            r = self.http(self.cfg.base_url.rstrip("/") + "/v1/chat/completions", body, headers)
+            ch = (r.get("choices") or [{}])[0]
+            text = (ch.get("message") or {}).get("content") or ""
+            u = r.get("usage") or {}
+            out = {"text": text, "model_reported": r.get("model"),
+                   "usage": {"in": u.get("prompt_tokens", 0), "out": u.get("completion_tokens", 0)}}
+        out["latency_s"] = round(time.time() - t0, 3)
+        return out
+
+    def _fixture(self, params: dict) -> dict:
+        files = sorted(Path(self.cfg.fixtures).glob("*.txt"))
+        if not files:
+            raise LLMNotConfigured(f"no *.txt replies in {self.cfg.fixtures}")
+        f = files[int(params.get("sample", 0)) % len(files)]
+        return {"text": f.read_text(), "model_reported": self.cfg.model, "usage": {"in": 0, "out": 0}}
+
+    def cost_usd(self, usage: dict) -> float:
+        if self.cfg.provider not in HOSTED:
+            return 0.0
+        return (usage.get("in", 0) * (self.cfg.usd_per_mtok_in or 0.0)
+                + usage.get("out", 0) * (self.cfg.usd_per_mtok_out or 0.0)) / 1e6

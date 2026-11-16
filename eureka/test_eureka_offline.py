@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""Offline tests for the Eureka harness (make eureka.test; part of make test).
+
+Host (python3, stdlib + numpy for synergy.splits): reward cache, D2 LLM resolution,
+clients on a fake HTTP layer, the outbound guard, code extraction/validation on the
+recorded fixture replies, GPU-hour ledger and hard stop, the GPU-exclusivity guards and
+the whole 8 x 3 loop (gen -> train -> reflect -> select -> full -> report) with a fake
+container runner and a fake clock.
+
+In brainstack-isaaclab (torch; ``--require-torch``): the fixture rewards compiled and run
+on a synthetic state dict through RewardRecorder (per-term series, NaN/inf refusal,
+the runtime import guard), lift_state.success_now.
+
+Never calls an LLM, never starts a container, never touches the NAS (temp dirs only).
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from eureka import accounting, harness, llm, prompts, reward_code  # noqa: E402
+from eureka.cache import CacheCorrupt, RewardCache, cache_key, sha256_text  # noqa: E402
+
+FIXTURES = HERE / "fixtures" / "lift_v0"
+REQUIRE_TORCH = "--require-torch" in sys.argv
+AFTER_D2 = datetime(2026, 11, 18, 12, 0, 1)
+BEFORE_D2 = datetime(2026, 11, 18, 11, 59, 59)
+
+
+class Skip(Exception):
+    pass
+
+
+def fixture(name: str) -> str:
+    return next(FIXTURES.glob(f"{name}*.txt")).read_text()
+
+
+def fixture_cfg() -> llm.LLMConfig:
+    return llm.resolve_config({"EUREKA_LLM_PROVIDER": "fixture", "EUREKA_LLM_FIXTURES": str(FIXTURES)},
+                              now=BEFORE_D2)
+
+
+def raises(exc_type, fn, *a, **kw):
+    try:
+        fn(*a, **kw)
+    except exc_type as exc:
+        return exc
+    raise AssertionError(f"{getattr(fn, '__name__', fn)} did not raise {exc_type.__name__}")
+
+
+# =========================================================================== cache
+def test_cache_key_is_deterministic_and_sensitive_to_every_request_field():
+    m = [{"role": "user", "content": "x"}]
+    k = cache_key("local", "qwen3.8-27b", m, {"temperature": 1.0, "sample": 0})
+    assert k == cache_key("local", "qwen3.8-27b", [dict(m[0])], {"sample": 0, "temperature": 1.0})
+    assert len(k) == 64
+    others = [cache_key("anthropic", "qwen3.8-27b", m, {"temperature": 1.0, "sample": 0}),
+              cache_key("local", "qwen3.8-27b-q4", m, {"temperature": 1.0, "sample": 0}),
+              cache_key("local", "qwen3.8-27b", [{"role": "user", "content": "y"}], {"temperature": 1.0, "sample": 0}),
+              cache_key("local", "qwen3.8-27b", m, {"temperature": 0.7, "sample": 0}),
+              cache_key("local", "qwen3.8-27b", m, {"temperature": 1.0, "sample": 1})]
+    assert len(set(others) | {k}) == 6
+
+
+def test_cache_stores_prompt_model_params_and_hashes_and_a_rerun_hits_it():
+    with tempfile.TemporaryDirectory() as d:
+        c = RewardCache(d)
+        msgs = [{"role": "user", "content": "write a reward"}]
+        calls = []
+
+        def gen():
+            calls.append(1)
+            return {"text": fixture("00"), "usage": {"in": 10, "out": 20}, "model_reported": "m-1"}
+
+        rec, hit = c.get_or_generate("local", "m-1", msgs, {"sample": 0}, gen, reward_code.extract)
+        assert not hit and calls == [1]
+        assert rec["messages"] == msgs and rec["model"] == "m-1" and rec["params"] == {"sample": 0}
+        assert rec["response_sha256"] == sha256_text(fixture("00"))
+        assert rec["reward_sha256"] == sha256_text(rec["reward_code"])
+        assert "<think>" not in rec["reward_code"]
+        rec2, hit2 = c.get_or_generate("local", "m-1", msgs, {"sample": 0}, gen, reward_code.extract)
+        assert hit2 and calls == [1] and rec2 == rec
+        # a hand-edited record is refused, not reused
+        p = c.path(rec["key"])
+        bad = json.loads(p.read_text())
+        bad["reward_code"] = bad["reward_code"].replace("15.0", "150.0")
+        p.write_text(json.dumps(bad))
+        raises(CacheCorrupt, c.get, rec["key"])
+        bad = dict(rec, model="m-2")
+        p.write_text(json.dumps(bad))
+        raises(CacheCorrupt, c.get, rec["key"])
+
+
+def test_cache_never_overwrites_a_different_reply():
+    with tempfile.TemporaryDirectory() as d:
+        c = RewardCache(d)
+        msgs = [{"role": "user", "content": "a"}]
+        rec, _ = c.get_or_generate("local", "m-1", msgs, {}, lambda: {"text": fixture("00")}, reward_code.extract)
+        other = dict(rec, response_text="x", response_sha256=sha256_text("x"))
+        raises(CacheCorrupt, c.put, other)
+        assert c.put(dict(rec)) == c.path(rec["key"])     # identical content: fine
+
+
+# =========================================================================== LLM resolution (D2)
+def test_d2_no_hosted_model_refuses_before_the_deadline_and_falls_back_to_local_after():
+    probe = lambda base: {"id": "qwen3.8-27b", "model_path": "Qwen3.8-27B-UD-Q5_K_XL.gguf"}  # noqa: E731
+    exc = raises(llm.LLMNotConfigured, llm.resolve_config, {}, BEFORE_D2, probe)
+    assert "2026-11-18 12:00" in str(exc)
+    raises(llm.LLMNotConfigured, llm.resolve_config, {"EUREKA_LLM_PROVIDER": "local"}, BEFORE_D2, probe)
+    cfg = llm.resolve_config({}, AFTER_D2, probe)
+    assert cfg.provider == "local" and cfg.model == "qwen3.8-27b"
+    assert cfg.llm_tag == "local-qwen3.8-27b-ud-q5_k_xl"
+    assert cfg.base_url == "http://127.0.0.1:8402"
+    raises(llm.LLMNotConfigured, llm.resolve_config, {}, AFTER_D2, lambda base: None)
+    raises(llm.LLMNotConfigured, llm.resolve_config, {"EUREKA_LLM_MODEL": "other-1"}, AFTER_D2, probe)
+
+
+def test_hosted_needs_a_pinned_model_a_cap_and_prices():
+    base = {"EUREKA_LLM_PROVIDER": "anthropic", "EUREKA_LLM_MODEL": "claude-opus-5-5-20261101",
+            "EUREKA_LLM_SPEND_CAP_USD": "20", "EUREKA_LLM_USD_PER_MTOK_IN": "5",
+            "EUREKA_LLM_USD_PER_MTOK_OUT": "25"}
+    cfg = llm.resolve_config(base, BEFORE_D2)         # hosted is allowed any time
+    assert cfg.provider == "anthropic" and cfg.spend_cap_usd == 20.0 and cfg.api_key_env == "ANTHROPIC_API_KEY"
+    assert cfg.llm_tag.startswith("hosted-")
+    for bad in ({"EUREKA_LLM_MODEL": "claude-latest"}, {"EUREKA_LLM_MODEL": "sonnet"},
+                {"EUREKA_LLM_SPEND_CAP_USD": ""}, {"EUREKA_LLM_SPEND_CAP_USD": "0"},
+                {"EUREKA_LLM_USD_PER_MTOK_OUT": "x"}, {"EUREKA_LLM_PROVIDER": "gemini"}):
+        raises(llm.LLMNotConfigured, llm.resolve_config, {**base, **bad}, BEFORE_D2)
+    assert "base_url" in cfg.public() and not any("KEY" in str(v) and "sk" in str(v) for v in cfg.public().values())
+
+
+def test_clients_send_the_key_only_as_a_header_and_meter_hosted_spend():
+    sent = []
+
+    def http(url, body=None, headers=None, timeout=0):
+        sent.append((url, body, headers))
+        if url.endswith("/v1/messages"):
+            return {"model": "claude-opus-5-5-20261101", "usage": {"input_tokens": 1000, "output_tokens": 2000},
+                    "content": [{"type": "text", "text": fixture("01")}]}
+        return {"model": "qwen3.8-27b", "usage": {"prompt_tokens": 5, "completion_tokens": 7},
+                "choices": [{"message": {"content": fixture("00")}}]}
+
+    secret = "sk-ant-" + "a" * 40
+    cfg = llm.resolve_config({"EUREKA_LLM_PROVIDER": "anthropic", "EUREKA_LLM_MODEL": "claude-opus-5-5-20261101",
+                              "EUREKA_LLM_SPEND_CAP_USD": "20", "EUREKA_LLM_USD_PER_MTOK_IN": "5",
+                              "EUREKA_LLM_USD_PER_MTOK_OUT": "25"}, BEFORE_D2)
+    client = llm.Client(cfg, http=http, env={"ANTHROPIC_API_KEY": secret})
+    msgs = prompts.initial_messages("lift")
+    out = client.chat(msgs, {"temperature": 1.0, "max_tokens": 4096, "sample": 0, "seed": 0})
+    url, body, headers = sent[-1]
+    assert url == "https://api.anthropic.com/v1/messages" and headers["x-api-key"] == secret
+    assert secret not in json.dumps(body) and body["system"] == prompts.SYSTEM
+    assert all(m["role"] != "system" for m in body["messages"])
+    assert abs(client.cost_usd(out["usage"]) - (1000 * 5 + 2000 * 25) / 1e6) < 1e-12
+    with tempfile.TemporaryDirectory() as d:
+        rec, _ = RewardCache(d).get_or_generate(cfg.provider, cfg.model, msgs, {"sample": 0}, lambda: out,
+                                                reward_code.extract)
+        assert secret not in json.dumps(rec)
+    raises(llm.LLMNotConfigured, llm.Client(cfg, http=http, env={}).chat, msgs, {"temperature": 1, "max_tokens": 1})
+    # local: OpenAI-compatible, no auth header, seed forwarded, zero cost
+    local = llm.LLMConfig(provider="local", model="qwen3.8-27b", base_url="http://127.0.0.1:8402")
+    lc = llm.Client(local, http=http, env={})
+    out = lc.chat(msgs, {"temperature": 1.0, "max_tokens": 8192, "seed": 3})
+    url, body, headers = sent[-1]
+    assert url == "http://127.0.0.1:8402/v1/chat/completions" and headers == {}
+    assert body["seed"] == 3 and body["model"] == "qwen3.8-27b" and lc.cost_usd(out["usage"]) == 0.0
+
+
+# =========================================================================== outbound guard + prompts
+def test_outbound_guard_refuses_test_splits_credentials_and_personal_data():
+    for text in ("evaluate on test_shift", "the Test_Compound pairs", "use the test split",
+                 "key sk-ant-" + "b" * 30, "hf_" + "c" * 30, "api_key = 'x'", "Authorization: Bearer",
+                 "mail me at someone@example.org", "see /home/someone/repo", "host 192.168.8.20",
+                 "-----BEGIN RSA PRIVATE KEY-----", "from paper/abstract", "PREREGISTRATION.md H1"):
+        raises(llm.OutboundRefused, llm.check_outbound, [{"role": "user", "content": text}])
+    llm.check_outbound(prompts.initial_messages("lift"))
+
+
+def test_initial_prompt_sends_only_the_task_and_the_environment_code():
+    msgs = prompts.initial_messages("lift")
+    assert [m["role"] for m in msgs] == ["system", "user"]
+    user = msgs[1]["content"]
+    assert "def extract(env)" in user and "goal_pos" in user
+    assert "success_now" not in user and prompts.END_MARKER not in user     # scoring code stays home
+    assert "val" not in user.split()                                          # no split names at all
+    assert "compute_reward" in msgs[0]["content"]
+
+
+def test_reflection_carries_per_term_statistics_and_the_best_reply():
+    res = {"ok": True, "iterations": 750, "env_steps": 73_728_000,
+           "stats": {"components": {"near": {"series": [0.1, 0.5], "max": 0.5, "mean": 0.3, "min": 0.1},
+                                    "precise": {"series": [0.0, 0.2], "max": 0.2, "mean": 0.1, "min": 0.0}},
+                     "total": {"series": [1.0, 3.0], "max": 3.0, "mean": 2.0, "min": 1.0},
+                     "train_success": {"series": [0.0, 0.25], "max": 0.25, "mean": 0.125, "min": 0.0}},
+           "val": {"success_rate": 0.25, "successes": 1024, "episodes": 4096, "early_done": 3,
+                   "ever_at_height": 2000, "height_err_median": 0.02}}
+    msgs = prompts.reflection_messages("lift", fixture("01"), res)
+    assert [m["role"] for m in msgs] == ["system", "user", "assistant", "user"]
+    fb = msgs[-1]["content"]
+    for frag in ("near: [0.1, 0.5], Max: 0.5, Mean: 0.3, Min: 0.1", "precise:", "total_reward:",
+                 "training_success_rate:", "1024/4096", "750 iterations", "73728000"):
+        assert frag in fb, frag
+    llm.check_outbound(msgs)
+    err = prompts.reflection_messages("lift", fixture("03"), {"ok": False, "error": "runtime: RewardError: total reward is not finite"})
+    assert "not finite" in err[-1]["content"]
+
+
+# =========================================================================== reward code
+def test_extract_and_validate_on_the_recorded_fixtures():
+    good0 = reward_code.extract(fixture("00"))
+    assert good0.startswith("def compute_reward") and reward_code.validate(good0) == []
+    good1 = reward_code.extract(fixture("01"))
+    assert "import torch" in good1 and reward_code.validate(good1) == []
+    bad = reward_code.extract(fixture("02"))
+    assert any("import of os" in e for e in reward_code.validate(bad))
+    assert reward_code.validate(reward_code.extract(fixture("03"))) == []     # fails only at run time
+    assert reward_code.extract(fixture("04")) is None
+    two = "Old:\n```python\ndef compute_reward(s):\n    return 0\n```\nNew:\n```python\ndef compute_reward(s):\n    return 1\n```\n"
+    assert "return 1" in reward_code.extract(two)
+
+
+def test_validate_refuses_misuse():
+    cases = {
+        "def compute_reward(s):\n    return open('x')\n": "open",
+        "def compute_reward(s):\n    return s.__class__\n": "__class__",
+        "def compute_reward(s, t):\n    return 0\n": "exactly one argument",
+        "def other(s):\n    return 0\n": "exactly one top-level",
+        "from os import path\ndef compute_reward(s):\n    return 0\n": "from-import",
+        "def compute_reward(s):\n    return eval('1')\n": "eval",
+        "def compute_reward(s)\n    return 0\n": "syntax error",
+        "class A:\n    pass\ndef compute_reward(s):\n    return 0\n": "ClassDef",
+        "print('hi')\ndef compute_reward(s):\n    return 0\n": "top-level expression",
+    }
+    for code, frag in cases.items():
+        errs = reward_code.validate(code)
+        assert any(frag in e for e in errs), (code, errs)
+
+
+# =========================================================================== accounting
+class Clock:
+    def __init__(self):
+        self.t = 1_794_800_000.0
+
+    def __call__(self):
+        return self.t
+
+    def advance_h(self, h):
+        self.t += h * 3600.0
+
+
+def test_ledger_sums_per_primitive_and_records_a_unit_that_raises():
+    with tempfile.TemporaryDirectory() as d:
+        clock = Clock()
+        led = accounting.Ledger(Path(d) / "l.jsonl", clock=clock)
+        with led.unit("lift", "r1", "proxy", "a"):
+            clock.advance_h(0.5)
+        try:
+            with led.unit("lift", "r1", "proxy", "b"):
+                clock.advance_h(0.25)
+                raise ValueError("container died")
+        except ValueError:
+            pass
+        with led.unit("push", "r9", "proxy", "c"):
+            clock.advance_h(2.0)
+        with led.unit("lift", "r2", "gen", "d", gpu=False) as info:
+            clock.advance_h(1.0)
+            info["usd"] = 0.12
+        assert abs(led.gpu_hours("lift") - 0.75) < 1e-9 and abs(led.gpu_hours("push") - 2.0) < 1e-9
+        rep = led.report("lift", run="r1")
+        assert rep["gpu_hours_by_phase"]["proxy"] == 0.75 and rep["units"] == 2
+        assert abs(led.usd("lift") - 0.12) < 1e-9
+        accounting.check_budget(led, "lift", 11.0, 12.0)
+        exc = raises(accounting.BudgetExceeded, accounting.check_budget, led, "lift", 11.3, 12.0)
+        assert exc.report["gpu_hours_primitive_total"] == 0.75
+        raises(accounting.BudgetExceeded, accounting.check_spend, led, 0.10)
+        raises(ValueError, led.append, {"phase": "nap"})
+
+
+# =========================================================================== the loop on fakes
+class FakeRunner:
+    """Stands in for the Isaac Lab container: scores a reward by its text, burns fake GPU time."""
+
+    def __init__(self, harness_ref, clock, proxy_h=0.3, full_h=0.75, eval_h=0.01, full_env_steps=None):
+        self.h, self.clock = harness_ref, clock
+        self.proxy_h, self.full_h, self.eval_h = proxy_h, full_h, eval_h
+        self.full_env_steps = full_env_steps or harness.STOCK["env_steps"]
+        self.calls = []
+
+    def __call__(self, argv, timeout, log_path):
+        self.calls.append(argv)
+        if "eval" in argv and argv[0] == "bash":
+            self.clock.advance_h(self.eval_h)
+            s = {"episodes": 50, "successes": 47, "success_rate": 0.94, "wilson95": [0.838, 0.979],
+                 "per_episode": []}
+            return 0, "ISAACLAB_EVAL_SUMMARY: " + json.dumps(s) + "\nISAACLAB_EVAL_OK: 47/50\n"
+        a = dict(zip(argv[::1], argv[1::1]))
+        mode = a["--mode"]
+        code = self.h.from_container(a["--reward-file"]).read_text()
+        assert sha256_text(code) == a["--expect-sha256"]
+        self.clock.advance_h(self.full_h if mode == "full" else self.proxy_h)
+        if "torch.log(speed * 0.0)" in code:
+            return 1, "EUREKA_TRAIN_FAIL: runtime: RewardError: total reward is not finite (NaN or inf)\n"
+        rate = 0.6 if "precise" in code else 0.3
+        n = int(a["--num_envs"])
+        iters = int(a["--max_iterations"])
+        comps = ["near", "height", "precise"] if "precise" in code else ["reach", "grasp", "lifted"]
+        res = {"ok": True, "mode": mode, "iterations": iters, "env_steps": (self.full_env_steps if mode == "full"
+                                                                           else n * 24 * iters),
+               "checkpoint": a["--log-dir"] + f"/model_{iters - 1}.pt", "log_dir": a["--log-dir"],
+               "stats": {"components": {c: {"series": [0.1, 0.2], "max": 0.2, "mean": 0.15, "min": 0.1}
+                                        for c in comps},
+                         "total": {"series": [1.0, 2.0], "max": 2.0, "mean": 1.5, "min": 1.0},
+                         "train_success": {"series": [0.0, rate], "max": rate, "mean": rate / 2, "min": 0.0}},
+               "val": {"split": "val", "seed": int(a["--val-seed"]), "episodes": n,
+                       "successes": int(rate * n), "success_rate": int(rate * n) / n, "wilson95": [rate - 0.01, rate + 0.01],
+                       "height_err_median": 0.01, "early_done": 0, "ever_at_height": n // 2}}
+        return 0, "noise\nEUREKA_TRAIN_RESULT: " + json.dumps(res) + "\nEUREKA_TRAIN_OK: val\n"
+
+
+def make_harness(d, run="lift-t1", clock=None, probes=None, client_factory=None, **kw):
+    clock = clock or Clock()
+    h = harness.Harness(run, root=Path(d) / "nas" / "eureka", nas_checkpoints=Path(d) / "nas",
+                        clock=clock, probes=probes or {"ppo_running": lambda: False, "llm_resident": lambda: False},
+                        client_factory=client_factory, repo=Path(d) / "repo", **kw)
+    runner = FakeRunner(h, clock)
+    h.runner = runner
+    return h, runner, clock
+
+
+def test_full_loop_8x3_on_fixtures_reflects_selects_trains_the_winner_and_reports():
+    with tempfile.TemporaryDirectory() as d:
+        h, runner, clock = make_harness(d)
+        cfg = fixture_cfg()
+        g1 = h.gen(1, cfg, {"proxy_iterations": 10})
+        assert g1 == {"round": 1, "cache_hits": 0, "cache_misses": 8, "candidates": 8, "valid": 5}, g1
+        cand2 = json.loads((h.round_dir(1) / "cand_2" / "candidate.json").read_text())
+        assert not cand2["valid"] and "import of os" in cand2["errors"][0]
+        raises(harness.Precondition, h.gen, 2, cfg)                      # round 1 not trained yet
+        s1 = h.train(1)
+        assert s1["complete"] and s1["best"] == 1, s1                    # "precise" fixture, lowest index
+        assert len(runner.calls) == 5                                    # invalid candidates cost no GPU
+        r3 = json.loads((h.round_dir(1) / "cand_3" / "result.json").read_text())
+        assert not r3["ok"] and "not finite" in r3["error"]
+        assert abs(h.ledger.gpu_hours("lift") - 5 * 0.3) < 1e-6
+        h.gen(2, cfg)
+        p2 = json.loads((h.round_dir(2) / "prompt.json").read_text())
+        assert p2[2]["role"] == "assistant" and p2[2]["content"] == fixture("01")
+        assert "near: [0.1, 0.2]" in p2[3]["content"] and "precise:" in p2[3]["content"]
+        h.train(2)
+        h.gen(3, cfg)
+        h.train(3)
+        raises(harness.Precondition, h.gen, 4, cfg)
+        w = h.select()
+        assert (w["round"], w["index"]) == (1, 1) and w["rounds_used"] == [1, 2, 3]
+        full = h.full()
+        assert full["train"]["env_steps"] == 147_456_000 and full["eval_ok"]
+        fa = runner.calls[-2]
+        assert fa[fa.index("--max_iterations") + 1] == "1500" and fa[fa.index("--num_envs") + 1] == "4096"
+        assert fa[fa.index("--seed") + 1] == "42" and fa[fa.index("--mode") + 1] == "full"
+        ea = runner.calls[-1]
+        ck = ea[ea.index("--checkpoint") + 1]
+        assert ck.startswith("/checkpoints/eureka/ppo/lift-t1/full_") and ck.endswith("model_1499.pt")
+        assert ea[ea.index("--seed") + 1] == "1000" and ea[ea.index("--episodes") + 1] == "50"
+        rep = h.report()
+        assert rep["rounds_used"] == 3 and len(rep["cache"]) == 24
+        assert rep["accounting"]["gpu_hours_by_phase"]["proxy"] == round(15 * 0.3, 4)
+        assert rep["accounting"]["gpu_hours_by_phase"]["gen"] == 0.0      # fixture: no GPU
+        assert rep["experiment"] == "synergy/w2/eureka-lift"
+        md = (h.run_dir / "report.md").read_text()
+        assert "47/50" in md and "49/50" in md and "147,456,000" in md
+        ta = h.track_argv(rep, task_id="t_x")
+        joined = " ".join(ta)
+        for frag in ("--experiment synergy/w2/eureka-lift", "prereg=none", "split=val", "seed=42",
+                     "llm=fixture-lift_v0", "model=fixture-lift_v0", "success_rate=0.94", "wilson95_lo=0.838",
+                     "rounds_used=3", "winner_reward_sha256=", "env_steps=147456000", "task_id=t_x",
+                     "/checkpoints/eureka/runs/lift-t1/report.json"):
+            assert frag in joined, frag
+        assert "test_" not in joined
+
+
+def test_a_rerun_with_the_same_llm_hits_the_cache_and_never_calls_the_model():
+    with tempfile.TemporaryDirectory() as d:
+        h, _, _ = make_harness(d)
+        cfg = fixture_cfg()
+        h.gen(1, cfg)
+
+        def no_client(cfg):
+            raise AssertionError("the model was called on a cached request")
+
+        h2, _, _ = make_harness(d, run="lift-t1-rerun", client_factory=no_client)
+        g = h2.gen(1, cfg)
+        assert g["cache_hits"] == 8 and g["cache_misses"] == 0
+        k1 = [json.loads((h.round_dir(1) / f"cand_{i}" / "candidate.json").read_text())["cache_key"] for i in range(8)]
+        k2 = [json.loads((h2.round_dir(1) / f"cand_{i}" / "candidate.json").read_text())["cache_key"] for i in range(8)]
+        assert k1 == k2 and len(set(k1)) == 8
+
+
+def test_gpu_hour_hard_stop_writes_a_report_and_stops():
+    with tempfile.TemporaryDirectory() as d:
+        h, runner, clock = make_harness(d)
+        h.gen(1, fixture_cfg(), {"cap_gpu_hours": 0.9, "proxy_iterations": 10})
+        exc = raises(accounting.BudgetExceeded, h.train, 1)
+        assert len(runner.calls) == 2                       # 0.3 + 0.3; a third (est 0.4) would pass 0.9
+        assert "0.9 h cap" in str(exc)
+        stop = json.loads((h.run_dir / "budget_stop.json").read_text())
+        assert stop["report"]["gpu_hours_primitive_total"] == 0.6
+        assert (h.run_dir / "report.md").exists() and "BUDGET STOP" in (h.run_dir / "report.md").read_text()
+        assert not h.round_complete(1)
+
+
+def test_the_cap_is_per_primitive_across_runs():
+    with tempfile.TemporaryDirectory() as d:
+        h, runner, clock = make_harness(d)
+        with h.ledger.unit("lift", "older-run", "proxy", "x"):
+            clock.advance_h(11.7)
+        h.gen(1, fixture_cfg())
+        raises(accounting.BudgetExceeded, h.train, 1)
+        assert runner.calls == []
+
+
+def test_generation_and_ppo_never_share_the_gpu():
+    with tempfile.TemporaryDirectory() as d:
+        busy = {"ppo_running": lambda: True, "llm_resident": lambda: False}
+        h, _, _ = make_harness(d, probes=busy)
+        exc = raises(harness.Precondition, h.gen, 1, fixture_cfg())
+        assert "never share the GPU" in str(exc)
+        h.probes = {"ppo_running": lambda: False, "llm_resident": lambda: True}
+        h.gen(1, fixture_cfg())
+        exc = raises(harness.Precondition, h.train, 1)
+        assert ":8402" in str(exc)
+        h.train(1, dry_run=True)                             # a dry run prints argv, no GPU
+
+
+def test_a_run_is_pinned_to_its_llm_and_parameters():
+    with tempfile.TemporaryDirectory() as d:
+        h, _, _ = make_harness(d)
+        h.gen(1, fixture_cfg())
+        other = llm.LLMConfig(provider="local", model="qwen3.8-27b", llm_tag="local-qwen3.8-27b")
+        raises(harness.Precondition, h.gen, 1, other)
+        raises(harness.Precondition, h.gen, 1, fixture_cfg(), {"samples": 4})
+        rj = h.run_json()
+        assert rj["prereg"] == "none" and rj["split"] == "val" and rj["params"]["samples"] == 8
+        assert rj["params"]["rounds"] == 3 and rj["llm"]["model"] == "fixture-lift_v0"
+
+
+def test_train_argv_mounts_the_tree_and_uses_the_val_seed_only():
+    with tempfile.TemporaryDirectory() as d:
+        h, _, _ = make_harness(d)
+        rf = h.run_dir / "round_1" / "cand_0" / "reward.py"
+        argv = h.train_argv(rf, "ab" * 32, "proxy", 750, 4096, 42, harness.VAL_SEED, "/eureka/ppo/x", 10)
+        j = " ".join(argv)
+        for frag in ("--gpus all", "eureka:/opt/brainstack-tree/eureka:ro", "isaaclab:/opt/brainstack-tree/isaaclab:ro",
+                     "/nas/eureka:/eureka", "/opt/brainstack-tree/eureka/isaac_reward_train.py --headless",
+                     "--reward-file /eureka/runs/lift-t1/round_1/cand_0/reward.py", "--val-seed 1000000",
+                     "--task Isaac-Lift-Cube-Franka-v0", "brainstack-isaaclab-cache:/isaac-sim/.cache"):
+            assert frag in j, frag
+        assert "test_" not in j
+        try:
+            from synergy import splits
+        except ImportError as exc:
+            raise Skip(f"synergy.splits needs numpy: {exc}") from None
+        assert splits.split_of(harness.VAL_SEED) == "val" and splits.seed_for("val", 0) == harness.VAL_SEED
+        assert (splits.SPLITS.index("val") * splits.SEED_BLOCK, (splits.SPLITS.index("val") + 1) * splits.SEED_BLOCK) \
+            == harness.VAL_BLOCK
+        raises(harness.Precondition, h.gen, 1, fixture_cfg(), {"val_seed": 3_000_000})   # a test block
+
+
+def test_full_run_refuses_a_budget_mismatch_and_a_checkpoint_off_the_nas():
+    with tempfile.TemporaryDirectory() as d:
+        h, runner, clock = make_harness(d)
+        h.gen(1, fixture_cfg(), {"rounds": 1})
+        h.train(1)
+        raises(harness.Precondition, h.full)                   # no winner selected yet
+        h.select()
+        runner.full_env_steps = 100
+        exc = raises(RuntimeError, h.full)
+        assert "env steps" in str(exc)
+    with tempfile.TemporaryDirectory() as d:
+        h, runner, clock = make_harness(d)
+        h.nas_checkpoints = Path(d) / "elsewhere"
+        h.gen(1, fixture_cfg(), {"rounds": 1})
+        h.train(1)
+        h.select()
+        raises(harness.Precondition, h.full)
+
+
+def test_parse_train_output():
+    ok = harness.parse_train_output(0, 'x\nEUREKA_TRAIN_RESULT: {"ok": true, "val": {}}\nEUREKA_TRAIN_OK: v\n')
+    assert ok["ok"] is True
+    assert harness.parse_train_output(0, 'EUREKA_TRAIN_RESULT: {"ok": true}\n')["ok"] is False   # no OK marker
+    assert "invalid" in harness.parse_train_output(1, "EUREKA_TRAIN_FAIL: invalid: bad\n")["error"]
+    assert "timed out" in harness.parse_train_output(124, "")["error"]
+    assert "exit 139" in harness.parse_train_output(139, "Segmentation fault\n")["error"]
+
+
+def test_wrapper_targets_and_cli_exit_codes():
+    import subprocess
+
+    mk = (HERE.parent / "Makefile")
+    if not mk.exists():
+        raise Skip("Makefile not mounted here (host-only case)")
+    text = mk.read_text()
+    for t in ("eureka.test:", "eureka.gen:", "eureka.train:", "eureka.select:", "eureka.full:", "eureka.report:"):
+        assert t in text, t
+    with tempfile.TemporaryDirectory() as d:
+        r = subprocess.run([sys.executable, str(HERE / "harness.py"), "status", "--run", "nope", "--root", d],
+                           capture_output=True, text=True)
+        assert r.returncode == 2 and "run.json missing" in r.stderr, r.stderr
+        r = subprocess.run([sys.executable, str(HERE / "harness.py"), "ledger", "--root", d],
+                           capture_output=True, text=True)
+        assert r.returncode == 0 and json.loads(r.stdout)["gpu_hours_primitive_total"] == 0.0
+
+
+def test_host_modules_are_stdlib_only_at_import_time():
+    banned = ("torch", "isaacsim", "isaaclab", "isaaclab_tasks", "omni", "carb", "pxr", "numpy", "mlflow")
+    for name in ("cache.py", "llm.py", "prompts.py", "reward_code.py", "accounting.py", "harness.py",
+                 "lift_state.py", "stats.py"):
+        tree = ast.parse((HERE / name).read_text())
+        for node in tree.body:                         # top level only: lazy imports are the point
+            mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                    else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+            for mod in mods:
+                assert mod.split(".")[0] not in banned, f"{name} imports {mod} at top level"
+
+
+# =========================================================================== in-image (torch)
+def _torch():
+    try:
+        import torch
+    except ImportError:
+        if REQUIRE_TORCH:
+            raise
+        raise Skip("torch not installed here (runs in brainstack-isaaclab)") from None
+    return torch
+
+
+def _state(torch, n=16, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    obj = torch.rand(n, 3, generator=g) * torch.tensor([0.2, 0.5, 0.4]) + torch.tensor([0.4, -0.25, 0.05])
+    return {"object_pos": obj, "object_quat": torch.tensor([[1.0, 0, 0, 0]]).repeat(n, 1),
+            "object_lin_vel": torch.randn(n, 3, generator=g) * 0.1,
+            "ee_pos": obj + torch.randn(n, 3, generator=g) * 0.03,
+            "goal_pos": torch.cat([obj[:, :2], obj[:, 2:] + torch.randn(n, 1, generator=g) * 0.01], dim=1),
+            "finger_pos": torch.rand(n, 2, generator=g) * 0.04,
+            "joint_pos": torch.randn(n, 9, generator=g) * 0.1, "joint_vel": torch.randn(n, 9, generator=g),
+            "action": torch.randn(n, 8, generator=g), "prev_action": torch.randn(n, 8, generator=g),
+            "progress": torch.rand(n, generator=g)}
+
+
+def test_fixture_rewards_run_through_the_recorder_with_per_term_series():
+    torch = _torch()
+    from eureka import lift_state, stats
+
+    for name, comps in (("00", {"reach", "grasp", "lifted", "track", "fine", "action_rate"}),
+                        ("01", {"near", "height", "precise", "joint_penalty"})):
+        fn = reward_code.compile_reward(reward_code.extract(fixture(name)))
+        rec = stats.RewardRecorder(fn, steps_per_iter=4, success_fn=lift_state.success_now)
+        for k in range(10):
+            r = rec(_state(torch, seed=k))
+            assert r.shape == (16,) and bool(r.isfinite().all())
+        rec.freeze()
+        rec(_state(torch, seed=99))                    # after freeze: checked, not recorded
+        s = rec.summary(points=2)
+        assert set(s["components"]) == comps, s["components"].keys()
+        c = next(iter(s["components"].values()))
+        assert c["iterations"] == 3 and len(c["series"]) == 2           # 4 + 4 + 2 (flushed at freeze)
+        assert s["reward_calls"] == 10 and 0.0 <= s["train_success"]["max"] <= 1.0
+        assert s["total"]["min"] <= s["total"]["mean"] <= s["total"]["max"]
+
+
+def test_non_finite_and_misshapen_rewards_are_refused_at_run_time():
+    torch = _torch()
+    from eureka import stats
+
+    fn = reward_code.compile_reward(reward_code.extract(fixture("03")))
+    rec = stats.RewardRecorder(fn, steps_per_iter=4)
+    s = _state(torch)
+    s["object_lin_vel"] = torch.zeros(16, 3)
+    exc = raises(stats.RewardError, rec, s)
+    assert "not finite" in str(exc)
+    bad_shape = reward_code.compile_reward("def compute_reward(s):\n    return s['progress'][:3], {}\n")
+    raises(stats.RewardError, stats.RewardRecorder(bad_shape, 4), _state(torch))
+    no_dict = reward_code.compile_reward("def compute_reward(s):\n    return s['progress']\n")
+    raises(stats.RewardError, stats.RewardRecorder(no_dict, 4), _state(torch))
+    raises(ValueError, reward_code.compile_reward, reward_code.extract(fixture("02")))
+    # the runtime import guard, even for code the static check does not see through
+    sneaky = reward_code.compile_reward("def compute_reward(s):\n    import torch.nn\n    return s['progress'], {}\n")
+    sneaky(_state(torch))
+    probe = "def compute_reward(s):\n    m = math\n    return s['progress'], {}\n"
+    reward_code.compile_reward(probe)(_state(torch))
+
+
+def test_lift_success_now_matches_lift_eval_tolerances():
+    torch = _torch()
+    from eureka import lift_state
+
+    s = {"object_pos": torch.tensor([[0.5, 0.0, 0.300], [0.5, 0.0, 0.300], [0.5, 0.0, 0.300]]),
+         "goal_pos": torch.tensor([[0.5, 0.0, 0.305], [0.5, 0.0, 0.320], [0.5, 0.0, 0.305]]),
+         "ee_pos": torch.tensor([[0.5, 0.0, 0.31], [0.5, 0.0, 0.31], [0.5, 0.1, 0.31]])}
+    assert lift_state.success_now(s).tolist() == [True, False, False]
+    sys.path.insert(0, str(HERE.parent / "isaaclab"))
+    import lift_eval
+
+    assert (lift_state.HEIGHT_TOL, lift_state.HELD_TOL) == (lift_eval.HEIGHT_TOL, lift_eval.HELD_TOL)
+
+
+def test_isaac_trainer_imports_without_kit_and_pins_the_val_block():
+    _torch()
+    import importlib
+
+    m = importlib.import_module("eureka.isaac_reward_train")
+    assert m.VAL_BLOCK == harness.VAL_BLOCK and m.DEFAULT_TASK == prompts.PRIMITIVES["lift"]["task"]
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    failed = skipped = 0
+    for fn in tests:
+        try:
+            fn()
+        except Skip as exc:
+            skipped += 1
+            print(f"  skip  {fn.__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            import traceback
+
+            print(f"  FAIL  {fn.__name__}: {type(exc).__name__}: {exc}")
+            traceback.print_exc()
+        else:
+            print(f"  ok    {fn.__name__}")
+    print(f"\neureka offline: {failed} failed, {len(tests) - failed - skipped} passed, {skipped} skipped")
+    sys.exit(1 if failed else 0)

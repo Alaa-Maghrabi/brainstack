@@ -56,6 +56,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaac.harvest isaac.eval isaac.brain isaac.test \
         isaaclab.build isaaclab.check isaaclab.train isaaclab.eval isaaclab.test isaaclab.shell \
         synergy.test synergy.gen \
+        eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.report eureka.status \
         tracking.build tracking.up tracking.down tracking.ping \
         tracking.milestones tracking.testrun
 
@@ -331,6 +332,34 @@ synergy.test: ## Offline Synergy task generator (no GPU): splits/leakage, post-c
 
 synergy.gen: ## Synergy Phase 0 sample dataset for ONE split on the Franka (GPU) — ARGS="--split train [--episodes 8] [--name p0sample] [--overwrite]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy.sh gen $(ARGS)
+
+# Eureka harness (PLAN.md 4.4, S0 W2; eureka/README.md). gen talks to the LLM (no GPU job);
+# train/full are GPU jobs: robolab-job start <name> --gpu --dir <repo> -- make eureka.train ARGS=...
+EUREKA_TREE_MOUNTS = -v $(CURDIR)/eureka:/opt/brainstack-tree/eureka:ro \
+	-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro
+
+eureka.test: ## Offline Eureka harness tests (no GPU, no LLM): cache, D2 LLM resolution, outbound guard, ledger + hard stop, 8x3 loop on fixtures — host, then fixture rewards on torch in the Isaac Lab image (TREE)
+	python3 eureka/test_eureka_offline.py
+	docker run --rm --platform linux/amd64 $(EUREKA_TREE_MOUNTS) \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/eureka/test_eureka_offline.py --require-torch
+
+eureka.gen: ## Eureka: LLM writes the round's reward candidates into the cache (LLM per D2, no GPU job) — ARGS="--run NAME --round R"
+	python3 eureka/harness.py gen $(ARGS)
+
+eureka.train: ## Eureka: proxy PPO + val fitness per candidate (GPU job; refuses while the :8402 LLM is up) — ARGS="--run NAME --round R [--only I] [--dry-run]"
+	ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) python3 eureka/harness.py train $(ARGS)
+
+eureka.select: ## Eureka: best candidate over the rounds by val success — ARGS="--run NAME"
+	python3 eureka/harness.py select $(ARGS)
+
+eureka.full: ## Eureka: winner at the stock 147,456,000 env steps + make isaaclab.eval (GPU job) — ARGS="--run NAME [--dry-run]"
+	ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) python3 eureka/harness.py full $(ARGS)
+
+eureka.report: ## Eureka: report.{json,md} (rounds, GPU-hours, cache hashes, success + Wilson); --log -> MLflow synergy/w2/eureka-lift — ARGS="--run NAME [--log]"
+	python3 eureka/harness.py report $(ARGS)
+
+eureka.status: ## Eureka: run state + GPU-hours — ARGS="--run NAME"; ledger: python3 eureka/harness.py ledger
+	python3 eureka/harness.py status $(ARGS)
 
 wm.build: ## Build the worldmodels image (V-JEPA 2 + Cosmos 3)
 	docker build --platform linux/amd64 \

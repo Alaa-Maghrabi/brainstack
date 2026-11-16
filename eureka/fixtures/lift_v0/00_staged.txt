@@ -1,0 +1,23 @@
+<think>
+Staged reward: reach the cube, close the gripper around it, lift, then track the goal.
+</think>
+The reward below has four stages: approach, grasp, lift and goal tracking, plus a small action-rate penalty.
+
+```python
+def compute_reward(s: dict) -> tuple[torch.Tensor, dict]:
+    obj = s["object_pos"]
+    ee = s["ee_pos"]
+    goal = s["goal_pos"]
+    d_ee = torch.norm(obj - ee, dim=-1)
+    reach = 1.0 - torch.tanh(d_ee / 0.1)
+    closed = (s["finger_pos"].sum(dim=-1) < 0.06).float()
+    grasp = closed * (d_ee < 0.03).float()
+    lifted = (obj[:, 2] > 0.08).float()
+    d_goal = torch.norm(goal - obj, dim=-1)
+    track = lifted * (1.0 - torch.tanh(d_goal / 0.3))
+    fine = lifted * (1.0 - torch.tanh(d_goal / 0.05))
+    action_rate = torch.sum((s["action"] - s["prev_action"]) ** 2, dim=-1)
+    total = 1.0 * reach + 2.0 * grasp + 15.0 * lifted + 16.0 * track + 5.0 * fine - 1e-3 * action_rate
+    return total, {"reach": reach, "grasp": grasp, "lifted": lifted, "track": track,
+                   "fine": fine, "action_rate": action_rate}
+```

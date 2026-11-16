@@ -1,0 +1,1 @@
+I need more information about the observation space before I can write the reward. Could you share the environment's step function?

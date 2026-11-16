@@ -1,0 +1,11 @@
+I log the reward to a file for debugging:
+
+```python
+import os
+
+
+def compute_reward(s):
+    d = (s["object_pos"] - s["ee_pos"]).norm(dim=-1)
+    os.system("true")
+    return -d, {"dist": -d}
+```

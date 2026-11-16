@@ -11,6 +11,8 @@
 #               pairing, torch sm_120, rsl_rl, task registry) + scripts/test_isaaclab_wrapper.py
 #   synergy     synergy/test_synergy_offline.py on the host + in brainstack-isaaclab on the
 #               TREE (splits/leakage, post-conditions, start states, failures, LeRobot v3 schema)
+#   eureka      eureka/test_eureka_offline.py on the host (cache, D2, ledger, 8x3 loop on
+#               fixtures) + in brainstack-isaaclab on the TREE (fixture rewards on torch)
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
 #               the Cosmos-Reason2 smoke judges its reply by) and
@@ -162,6 +164,32 @@ elif syi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
 else
     fail "synergy: test_synergy_offline.py in-image failed or the dataset case did not run in $ISAACLAB_IMAGE"
     printf '%s\n' "$syi_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3d. eureka — the Eureka harness (eureka/, PLAN.md 4.4, S0 W2): reward cache, D2 LLM
+#     resolution, outbound guard, GPU-hour ledger + hard stop, the 8 x 3 loop on the
+#     recorded fixtures with a fake container (host python3, stdlib; never SKIPs), then
+#     the fixture rewards compiled and run on torch through the per-term recorder in
+#     brainstack-isaaclab on the TREE. The in-image half SKIPs without the image.
+# --------------------------------------------------------------------------- #
+if eu_out="$(timeout 300 python3 eureka/test_eureka_offline.py 2>&1)"; then
+    pass "eureka: test_eureka_offline.py (host) ok — $(suite_summary "$eu_out")"
+else
+    fail "eureka: test_eureka_offline.py (host) failed"
+    printf '%s\n' "$eu_out" | grep -v '^dry run' | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "eureka: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — fixture rewards on torch"
+elif eui_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/eureka:/opt/brainstack-tree/eureka:ro" -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/eureka/test_eureka_offline.py --require-torch 2>&1)" \
+     && printf '%s\n' "$eui_out" | grep -q '^  ok    test_fixture_rewards_run_through_the_recorder_with_per_term_series$'; then
+    pass "eureka: test_eureka_offline.py in-image (torch) ok — $(suite_summary "$eui_out")"
+else
+    fail "eureka: test_eureka_offline.py in-image failed or the torch cases did not run in $ISAACLAB_IMAGE"
+    printf '%s\n' "$eui_out" | grep -v '^dry run' | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #

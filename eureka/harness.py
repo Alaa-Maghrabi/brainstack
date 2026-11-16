@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""Eureka harness on Isaac Lab (PLAN.md 4.4, S0 W2) — host-side orchestrator, stdlib only.
+
+    python3 eureka/harness.py gen    --run NAME --round R      # LLM writes 8 rewards (no GPU job)
+    python3 eureka/harness.py train  --run NAME --round R      # proxy PPO per candidate (GPU job)
+    python3 eureka/harness.py select --run NAME                # best reward over the rounds (val only)
+    python3 eureka/harness.py full   --run NAME                # winner at the stock env-step budget + eval
+    python3 eureka/harness.py report --run NAME [--log]        # report.{json,md}; --log -> MLflow
+    python3 eureka/harness.py status --run NAME
+    python3 eureka/harness.py ledger [--primitive lift]
+
+Loop (8 candidates x 3 rounds): gen r1 -> train r1 -> gen r2 (reflection on r1's best) ->
+train r2 -> gen r3 -> train r3 -> select -> full -> report. Generation and PPO are separate
+steps, never resident together (D2): ``train``/``full`` refuse while the local LLM on
+:8402 answers, ``gen`` refuses while an Isaac Lab container runs. Run ``train`` and
+``full`` through ``robolab-job start <name> --gpu`` (which also stops the local LLM).
+
+State (on the NAS, ``$EUREKA_ROOT``, default /mnt/nas/checkpoints/brainstack/eureka):
+    reward_cache/<k[:2]>/<k>.json   every LLM reply + prompt + model + params + sha256 (eureka/cache.py)
+    ledger/gpu_hours.jsonl          GPU-hours per primitive, all runs (eureka/accounting.py)
+    runs/<run>/run.json             pinned LLM, parameters, git commit
+    runs/<run>/round_<r>/prompt.json, cand_<i>/{reward.py,response.txt,candidate.json,result.json},
+                         round.json
+    runs/<run>/{winner,full,report}.json, report.md, budget_stop.json
+    ppo/<run>/...                   rsl_rl logs + checkpoints (written by the container)
+
+Exit codes: 0 ok · 1 a step failed · 2 usage / precondition · 4 GPU-hour or spending cap hit
+(report written, PLAN.md 12.2).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+sys.path.insert(0, str(REPO))
+
+from eureka import accounting, llm, prompts, reward_code  # noqa: E402
+from eureka.cache import RewardCache, sha256_text  # noqa: E402
+
+NAS_CHECKPOINTS = os.environ.get("NAS_CHECKPOINTS", "/mnt/nas/checkpoints/brainstack")
+EUREKA_ROOT = os.environ.get("EUREKA_ROOT", f"{NAS_CHECKPOINTS}/eureka")
+IMAGE = os.environ.get("ISAACLAB_IMAGE", "brainstack-isaaclab:latest")
+EXPERIMENT = "synergy/w2/eureka-{primitive}"
+CONTAINER = "brainstack-eureka-train"
+
+# The stock-reward arm (isaaclab/README.md, t_f9cbc7ce): the Eureka winner's full run
+# must match its env-step budget, and is evaluated with the same protocol and seed.
+STOCK = {"env_steps": 147_456_000, "num_envs": 4096, "num_steps_per_env": 24, "iterations": 1500,
+         "seed": 42, "eval_seed": 1000, "eval_episodes": 50, "successes": 49,
+         "success_rate": 0.98, "wilson95": [0.895, 0.996], "gpu_hours": 0.70,
+         "mlflow": "synergy/w1/franka-lift-stock / stock-ppo-seed42-t_f9cbc7ce"}
+VAL_SEED = 1_000_000          # synergy/splits.py seed_for("val", 0): fitness is val ONLY
+VAL_BLOCK = (1_000_000, 2_000_000)
+
+DEFAULTS = {
+    "samples": 8, "rounds": 3,                       # PLAN.md 4.4
+    "temperature": 1.0, "max_tokens": 8192, "sample_seed": 0,
+    "proxy_iterations": 750,                         # ~11 min of PPO + Kit boot + val => 15-30 min
+    "num_envs": 4096, "seed": 42, "val_seed": VAL_SEED,
+    "proxy_timeout_s": 45 * 60, "full_timeout_s": 3 * 3600, "eval_timeout_s": 1800,
+    "proxy_estimate_h": 0.40, "full_estimate_h": 0.80, "eval_estimate_h": 0.02, "gen_estimate_h": 0.05,
+    "cap_gpu_hours": accounting.CAP_GPU_HOURS,
+    "stats_points": 10,
+}
+
+
+class Precondition(RuntimeError):
+    pass
+
+
+def _caches() -> list[str]:
+    return [f"brainstack-isaaclab-{v}" for v in (
+        "cache:/isaac-sim/.cache", "compute-cache:/isaac-sim/.nv/ComputeCache",
+        "logs:/isaac-sim/.nvidia-omniverse/logs", "config:/isaac-sim/.nvidia-omniverse/config",
+        "data:/isaac-sim/.local/share/ov/data", "pkg:/isaac-sim/.local/share/ov/pkg",
+        "hub:/var/cache/hub", "kitcache:/isaac-sim/kit/cache")]
+
+
+def run_process(argv: list[str], timeout: float, log_path: Path) -> tuple[int, str]:
+    """Run argv, tee to log_path and stdout; rc 124 on timeout (the container is removed)."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    with open(log_path, "w") as log:
+        # coreutils timeout bounds a container that hangs without printing (rc 124).
+        proc = subprocess.Popen(["timeout", str(int(timeout)), *argv], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        for line in proc.stdout:
+            log.write(line)
+            sys.stdout.write(line)
+            lines.append(line)
+        rc = proc.wait()
+    if rc == 124 and argv[:2] == ["docker", "run"]:
+        subprocess.run(["docker", "rm", "-f", CONTAINER], capture_output=True)
+    return rc, "".join(lines)
+
+
+def ppo_running() -> bool:
+    r = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True)
+    return any(n.startswith(("brainstack-eureka-", "brainstack-isaaclab-", "brainstack-synergy-"))
+               for n in r.stdout.split())
+
+
+def llm_resident() -> bool:
+    return llm.probe_local(llm.LOCAL_BASE_URL) is not None
+
+
+def git_commit() -> str:
+    try:
+        c = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short=12", "HEAD"],
+                           capture_output=True, text=True).stdout.strip() or "unknown"
+        dirty = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--", "eureka", "isaaclab"],
+                               capture_output=True, text=True).stdout.strip()
+        return c + ("-dirty" if dirty else "")
+    except OSError:
+        return "unknown"
+
+
+def parse_train_output(rc: int, out: str) -> dict:
+    res = None
+    for line in out.splitlines():
+        if line.startswith("EUREKA_TRAIN_RESULT: "):
+            res = json.loads(line[len("EUREKA_TRAIN_RESULT: "):])
+    if rc == 0 and res is not None and re.search(r"^EUREKA_TRAIN_OK", out, re.M):
+        return res
+    fails = re.findall(r"^EUREKA_TRAIN_FAIL: (.*)$", out, re.M)
+    if fails:
+        return {"ok": False, "error": fails[-1]}
+    if rc == 124:
+        return {"ok": False, "error": "timed out (proxy wall-clock cap)"}
+    tail = " / ".join(out.strip().splitlines()[-5:])
+    return {"ok": False, "error": f"exit {rc}, no EUREKA_TRAIN_OK marker; tail: {tail}"}
+
+
+def rank_key(res: dict, index: int):
+    v = res["val"]
+    return (v["success_rate"], -v.get("height_err_median", 1e9), -index)
+
+
+class Harness:
+    def __init__(self, run: str, root: str | os.PathLike = EUREKA_ROOT, primitive: str = "lift",
+                 client_factory=None, runner=run_process, probes=None, clock=time.time,
+                 nas_checkpoints: str = NAS_CHECKPOINTS, image: str = IMAGE, repo: Path = REPO,
+                 env=None):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", run):
+            raise Precondition(f"--run must be [A-Za-z0-9_.-]+, got {run!r}")
+        if primitive not in prompts.PRIMITIVES:
+            raise Precondition(f"unknown primitive {primitive!r} (have {sorted(prompts.PRIMITIVES)})")
+        self.run, self.primitive = run, primitive
+        self.root = Path(root)
+        self.run_dir = self.root / "runs" / run
+        self.cache = RewardCache(self.root / "reward_cache")
+        self.ledger = accounting.Ledger(self.root / "ledger" / "gpu_hours.jsonl", clock=clock)
+        self.client_factory = client_factory or (lambda cfg: llm.Client(cfg))
+        self.runner = runner
+        self.probes = probes or {"ppo_running": ppo_running, "llm_resident": llm_resident}
+        self.nas_checkpoints = Path(nas_checkpoints)
+        self.image = image
+        self.repo = Path(repo)
+        self.env = os.environ if env is None else env
+
+    # ------------------------------------------------------------------ helpers
+    def _write(self, path: Path, obj) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n" if not isinstance(obj, str) else obj)
+        os.replace(tmp, path)
+
+    def _read(self, path: Path):
+        return json.loads(path.read_text())
+
+    def run_json(self) -> dict:
+        p = self.run_dir / "run.json"
+        if not p.exists():
+            raise Precondition(f"{p} missing: start the run with `gen --run {self.run} --round 1`")
+        return self._read(p)
+
+    def round_dir(self, r: int) -> Path:
+        return self.run_dir / f"round_{r}"
+
+    def to_container(self, host: Path) -> str:
+        return "/eureka/" + str(Path(host).resolve().relative_to(self.root.resolve()))
+
+    def from_container(self, path: str) -> Path:
+        if not path.startswith("/eureka/"):
+            raise ValueError(f"not a /eureka path: {path}")
+        return self.root / path[len("/eureka/"):]
+
+    def to_checkpoints(self, host: Path) -> str:
+        try:
+            rel = Path(host).resolve().relative_to(self.nas_checkpoints.resolve())
+        except ValueError:
+            raise Precondition(f"{host} is not under NAS_CHECKPOINTS={self.nas_checkpoints}; "
+                               "make isaaclab.eval can only read /checkpoints paths") from None
+        return f"/checkpoints/{rel}"
+
+    def _ensure_run(self, cfg: llm.LLMConfig, overrides: dict) -> dict:
+        p = self.run_dir / "run.json"
+        if p.exists():
+            rj = self._read(p)
+            for k in ("provider", "model"):
+                if rj["llm"][k] != getattr(cfg, k):
+                    raise Precondition(
+                        f"run {self.run} is pinned to {rj['llm']['provider']}:{rj['llm']['model']}, "
+                        f"not {cfg.provider}:{cfg.model}; a different LLM is a new --run (D2 re-run)")
+            for k, v in overrides.items():
+                if v is not None and rj["params"].get(k) != v:
+                    raise Precondition(f"run {self.run} was created with {k}={rj['params'].get(k)}; "
+                                       f"parameters are fixed for a run")
+            return rj
+        params = dict(DEFAULTS)
+        params.update({k: v for k, v in overrides.items() if v is not None})
+        if not VAL_BLOCK[0] <= params["val_seed"] < VAL_BLOCK[1]:
+            raise Precondition(f"val_seed {params['val_seed']} is not in the val block {VAL_BLOCK}")
+        rj = {"run": self.run, "primitive": self.primitive, "task": prompts.PRIMITIVES[self.primitive]["task"],
+              "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "git_commit": git_commit(), "prereg": "none", "split": "val",
+              "llm": cfg.public(), "params": params, "stock_arm": STOCK}
+        self._write(p, rj)
+        return rj
+
+    def _candidates(self, r: int) -> list[tuple[int, Path, dict]]:
+        out = []
+        for d in sorted(self.round_dir(r).glob("cand_*"), key=lambda p: int(p.name.split("_")[1])):
+            cj = d / "candidate.json"
+            if cj.exists():
+                out.append((int(d.name.split("_")[1]), d, self._read(cj)))
+        return out
+
+    def round_complete(self, r: int) -> bool:
+        return (self.round_dir(r) / "round.json").exists()
+
+    # ------------------------------------------------------------------ gen
+    def gen(self, r: int, llm_cfg: llm.LLMConfig, overrides: dict | None = None) -> dict:
+        rj = self._ensure_run(llm_cfg, overrides or {})
+        P = rj["params"]
+        if not 1 <= r <= P["rounds"]:
+            raise Precondition(f"round {r} outside 1..{P['rounds']}")
+        if self.probes["ppo_running"]():
+            raise Precondition("an Isaac Lab container is running: generation and PPO never share the GPU (D2)")
+        if r > 1 and not self.round_complete(r - 1):
+            raise Precondition(f"round {r - 1} has not been trained yet (train --round {r - 1})")
+        if r == 1:
+            messages = prompts.initial_messages(self.primitive)
+        else:
+            best = self._read(self.round_dir(r - 1) / "round.json")
+            src = best["best"] if best.get("best") is not None else best["feedback_from"]
+            d = self.round_dir(r - 1) / f"cand_{src}"
+            messages = prompts.reflection_messages(self.primitive, (d / "response.txt").read_text(),
+                                                   self._read(d / "result.json"))
+        llm.check_outbound(messages)        # rule 7 / rule 4, also for cache hits
+        rd = self.round_dir(r)
+        self._write(rd / "prompt.json", messages)
+        client = None
+        hits = misses = 0
+        for i in range(P["samples"]):
+            cd = rd / f"cand_{i}"
+            if (cd / "candidate.json").exists():
+                continue
+            params = {"temperature": P["temperature"], "max_tokens": P["max_tokens"],
+                      "sample": i, "seed": P["sample_seed"] + i}
+
+            def generate(i=i, params=params):
+                nonlocal client
+                client = client or self.client_factory(llm_cfg)
+                local = llm_cfg.provider == "local"
+                if local:
+                    accounting.check_budget(self.ledger, self.primitive, P["gen_estimate_h"],
+                                            P["cap_gpu_hours"], what=f"generation r{r} c{i}")
+                accounting.check_spend(self.ledger, llm_cfg.spend_cap_usd)
+                with self.ledger.unit(self.primitive, self.run, "gen", f"r{r}_c{i}", gpu=local,
+                                      note=llm_cfg.llm_tag) as info:
+                    out = client.chat(messages, params)
+                    info["usd"] = client.cost_usd(out.get("usage") or {}) if hasattr(client, "cost_usd") else 0.0
+                return out
+
+            try:
+                rec, hit = self.cache.get_or_generate(
+                    llm_cfg.provider, llm_cfg.model, messages, params, generate, reward_code.extract,
+                    extra={"llm_tag": llm_cfg.llm_tag, "primitive": self.primitive, "first_run": self.run,
+                           "round": r})
+            except accounting.BudgetExceeded as exc:
+                self._budget_stop(exc, f"gen round {r} candidate {i}")
+                raise
+            hits += hit
+            misses += not hit
+            code = rec["reward_code"]
+            errors = reward_code.validate(code) if code else ["no compute_reward function in the reply"]
+            cd.mkdir(parents=True, exist_ok=True)
+            (cd / "response.txt").write_text(rec["response_text"])
+            if code:
+                (cd / "reward.py").write_text(code)
+            self._write(cd / "candidate.json", {
+                "round": r, "index": i, "cache_key": rec["key"], "cache_hit": hit,
+                "response_sha256": rec["response_sha256"], "reward_sha256": rec["reward_sha256"],
+                "valid": not errors, "errors": errors, "model": rec["model"], "params": params})
+        summary = {"round": r, "cache_hits": hits, "cache_misses": misses,
+                   "candidates": len(self._candidates(r)),
+                   "valid": sum(c["valid"] for _, _, c in self._candidates(r))}
+        self._write(rd / "generation.json", summary)
+        return summary
+
+    # ------------------------------------------------------------------ train
+    def train_argv(self, reward_host: Path, sha: str, mode: str, iterations: int, num_envs: int,
+                   seed: int, val_seed: int, log_dir: str, stats_points: int) -> list[str]:
+        args = ["docker", "run", "--rm", "--platform", "linux/amd64", "--gpus", "all",
+                "--shm-size", "16g", "--name", CONTAINER,
+                "-e", "ACCEPT_EULA=Y", "-e", "PRIVACY_CONSENT=Y", "-e", "OMNI_KIT_ACCEPT_EULA=YES",
+                "-v", f"{self.repo}/eureka:/opt/brainstack-tree/eureka:ro",
+                "-v", f"{self.repo}/isaaclab:/opt/brainstack-tree/isaaclab:ro",
+                "-v", f"{self.root}:/eureka"]
+        for c in _caches():
+            args += ["-v", c]
+        args += [self.image, "/opt/brainstack-tree/eureka/isaac_reward_train.py", "--headless",
+                 "--task", prompts.PRIMITIVES[self.primitive]["task"],
+                 "--reward-file", self.to_container(reward_host), "--expect-sha256", sha,
+                 "--mode", mode, "--num_envs", str(num_envs), "--max_iterations", str(iterations),
+                 "--seed", str(seed), "--val-seed", str(val_seed), "--log-dir", log_dir,
+                 "--stats-points", str(stats_points)]
+        return args
+
+    def _proxy_estimate(self, P: dict) -> float:
+        done = [e["gpu_s"] for e in self.ledger.entries(self.primitive) if e["phase"] == "proxy"]
+        return max(P["proxy_estimate_h"], (sum(done) / len(done) / 3600.0) if done else 0.0)
+
+    def _budget_stop(self, exc: accounting.BudgetExceeded, where: str) -> None:
+        self._write(self.run_dir / "budget_stop.json",
+                    {"where": where, "message": str(exc), "report": exc.report,
+                     "at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        try:
+            self.report()
+        except Exception as rep_exc:  # noqa: BLE001 — the stop itself must still surface
+            print(f"eureka: report after the budget stop failed: {rep_exc}", file=sys.stderr)
+
+    def train(self, r: int, only: int | None = None, dry_run: bool = False) -> dict:
+        rj = self.run_json()
+        P = rj["params"]
+        cands = self._candidates(r)
+        if not cands:
+            raise Precondition(f"round {r} has no candidates (gen --round {r} first)")
+        if not dry_run and self.probes["llm_resident"]():
+            raise Precondition("the local LLM on :8402 is resident: PPO never shares the GPU with "
+                               "generation (D2) — run train through `robolab-job start ... --gpu`")
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        for i, d, c in cands:
+            if only is not None and i != only:
+                continue
+            if (d / "result.json").exists():
+                continue
+            if not c["valid"]:
+                self._write(d / "result.json", {"ok": False, "error": "static check: " + "; ".join(c["errors"]),
+                                                "gpu_s": 0.0})
+                continue
+            argv = self.train_argv(d / "reward.py", c["reward_sha256"], "proxy", P["proxy_iterations"],
+                                   P["num_envs"], P["seed"], P["val_seed"],
+                                   f"/eureka/ppo/{self.run}/r{r}_c{i}_{stamp}", P["stats_points"])
+            if dry_run:
+                print("dry run: " + " ".join(argv))
+                continue
+            try:
+                accounting.check_budget(self.ledger, self.primitive, self._proxy_estimate(P),
+                                        P["cap_gpu_hours"], what=f"proxy PPO r{r} c{i}")
+            except accounting.BudgetExceeded as exc:
+                self._budget_stop(exc, f"train round {r} candidate {i}")
+                raise
+            t0 = time.time()
+            with self.ledger.unit(self.primitive, self.run, "proxy", f"r{r}_c{i}", note=c["reward_sha256"]):
+                rc, out = self.runner(argv, P["proxy_timeout_s"], self.repo / "logs" / "eureka" / self.run / f"r{r}_c{i}.log")
+            res = parse_train_output(rc, out)
+            res["wall_s"] = round(time.time() - t0, 1)
+            self._write(d / "result.json", res)
+        if dry_run:
+            return {}
+        return self._summarize_round(r)
+
+    def _summarize_round(self, r: int) -> dict:
+        rows, ok = [], []
+        for i, d, c in self._candidates(r):
+            rp = d / "result.json"
+            res = self._read(rp) if rp.exists() else None
+            row = {"index": i, "reward_sha256": c["reward_sha256"], "cache_key": c["cache_key"],
+                   "valid": c["valid"], "trained": res is not None,
+                   "ok": bool(res and res.get("ok")), "error": (res or {}).get("error")}
+            if res and res.get("ok"):
+                v = res["val"]
+                row.update({"val_success_rate": v["success_rate"], "val_successes": v["successes"],
+                            "val_episodes": v["episodes"], "val_wilson95": v["wilson95"],
+                            "val_height_err_median": v.get("height_err_median")})
+                ok.append((rank_key(res, i), i))
+            rows.append(row)
+        if any(not row["trained"] for row in rows):
+            return {"round": r, "complete": False, "candidates": rows}
+        best = max(ok)[1] if ok else None
+        # Eureka feeds an execution error back when no candidate ran.
+        feedback_from = best if best is not None else next((row["index"] for row in rows if row["error"]), None)
+        summary = {"round": r, "complete": True, "best": best, "feedback_from": feedback_from,
+                   "candidates": rows}
+        self._write(self.round_dir(r) / "round.json", summary)
+        return summary
+
+    # ------------------------------------------------------------------ select + full
+    def rounds_used(self) -> list[int]:
+        P = self.run_json()["params"]
+        return [r for r in range(1, P["rounds"] + 1) if self.round_complete(r)]
+
+    def select(self) -> dict:
+        best = None
+        for r in self.rounds_used():
+            for i, d, c in self._candidates(r):
+                rp = d / "result.json"
+                res = self._read(rp) if rp.exists() else {}
+                if res.get("ok"):
+                    k = (rank_key(res, i), -r)
+                    if best is None or k > best[0]:
+                        best = (k, r, i, c, res)
+        if best is None:
+            raise Precondition("no candidate trained successfully: nothing to select")
+        _, r, i, c, res = best
+        w = {"round": r, "index": i, "reward_sha256": c["reward_sha256"], "cache_key": c["cache_key"],
+             "val": res["val"], "selected_by": "max val success_rate, then min median height error",
+             "rounds_used": self.rounds_used()}
+        self._write(self.run_dir / "winner.json", w)
+        return w
+
+    def full(self, dry_run: bool = False) -> dict:
+        rj = self.run_json()
+        P = rj["params"]
+        wp = self.run_dir / "winner.json"
+        if not wp.exists():
+            raise Precondition("no winner.json: run `select` first")
+        w = self._read(wp)
+        env_steps = STOCK["num_envs"] * STOCK["num_steps_per_env"] * STOCK["iterations"]
+        if env_steps != STOCK["env_steps"]:
+            raise Precondition(f"full-run budget {env_steps} != stock {STOCK['env_steps']}")
+        reward = self.round_dir(w["round"]) / f"cand_{w['index']}" / "reward.py"
+        if sha256_text(reward.read_text()) != w["reward_sha256"]:
+            raise Precondition(f"{reward} no longer matches the winner's sha256")
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        argv = self.train_argv(reward, w["reward_sha256"], "full", STOCK["iterations"], STOCK["num_envs"],
+                               STOCK["seed"], P["val_seed"], f"/eureka/ppo/{self.run}/full_{stamp}",
+                               P["stats_points"])
+        if dry_run:
+            print("dry run: " + " ".join(argv))
+            return {"argv": argv}
+        if self.probes["llm_resident"]():
+            raise Precondition("the local LLM on :8402 is resident: run full through `robolab-job ... --gpu` (D2)")
+        try:
+            accounting.check_budget(self.ledger, self.primitive, P["full_estimate_h"] + P["eval_estimate_h"],
+                                    P["cap_gpu_hours"], what="winner full run + eval")
+        except accounting.BudgetExceeded as exc:
+            self._budget_stop(exc, "full run")
+            raise
+        logs = self.repo / "logs" / "eureka" / self.run
+        with self.ledger.unit(self.primitive, self.run, "full", "full", note=w["reward_sha256"]):
+            rc, out = self.runner(argv, P["full_timeout_s"], logs / "full.log")
+        train = parse_train_output(rc, out)
+        result = {"winner": w, "train": train, "eval": None}
+        if not train.get("ok"):
+            self._write(self.run_dir / "full.json", result)
+            raise RuntimeError(f"full run failed: {train.get('error')}")
+        if train["env_steps"] != STOCK["env_steps"]:
+            raise RuntimeError(f"full run did {train['env_steps']} env steps, stock did {STOCK['env_steps']}")
+        ckpt_host = self.from_container(train["checkpoint"])
+        ckpt = self.to_checkpoints(ckpt_host)
+        out_json = ckpt.rsplit("/", 1)[0] + f"/eval_{Path(ckpt).stem}_seed{STOCK['eval_seed']}_n{STOCK['eval_episodes']}.json"
+        eval_argv = ["bash", str(self.repo / "scripts" / "isaaclab.sh"), "eval", "--checkpoint", ckpt,
+                     "--episodes", str(STOCK["eval_episodes"]), "--seed", str(STOCK["eval_seed"]),
+                     "--out", out_json]
+        with self.ledger.unit(self.primitive, self.run, "eval", "full_eval", note=ckpt):
+            rc, out = self.runner(eval_argv, P["eval_timeout_s"], logs / "full_eval.log")
+        summ = None
+        for line in out.splitlines():
+            if line.startswith("ISAACLAB_EVAL_SUMMARY: "):
+                summ = json.loads(line[len("ISAACLAB_EVAL_SUMMARY: "):])
+        if summ is not None:
+            summ.pop("per_episode", None)
+        result["eval"] = summ
+        result["eval_ok"] = rc == 0 and summ is not None
+        self._write(self.run_dir / "full.json", result)
+        if not result["eval_ok"]:
+            raise RuntimeError(f"eval of {ckpt} failed (exit {rc}); see {logs / 'full_eval.log'}")
+        return result
+
+    # ------------------------------------------------------------------ report
+    def report(self) -> dict:
+        rj = self.run_json()
+        P = rj["params"]
+        rounds = []
+        for r in range(1, P["rounds"] + 1):
+            rp = self.round_dir(r) / "round.json"
+            if rp.exists():
+                rounds.append(self._read(rp))
+            elif self._candidates(r):
+                rounds.append(self._summarize_round(r))
+        wp, fp = self.run_dir / "winner.json", self.run_dir / "full.json"
+        winner = self._read(wp) if wp.exists() else None
+        full = self._read(fp) if fp.exists() else None
+        rep = {
+            "run": self.run, "primitive": self.primitive, "task": rj["task"],
+            "experiment": EXPERIMENT.format(primitive=self.primitive),
+            "git_commit_at_start": rj["git_commit"], "git_commit_now": git_commit(),
+            "prereg": rj["prereg"], "fitness_split": "val", "val_seed": P["val_seed"],
+            "llm": rj["llm"], "params": P,
+            "rounds_used": len(self.rounds_used()), "rounds_planned": P["rounds"],
+            "rounds": rounds,
+            "cache": [{"round": rd["round"], "index": c["index"], "cache_key": c["cache_key"],
+                       "reward_sha256": c["reward_sha256"]} for rd in rounds for c in rd["candidates"]],
+            "winner": winner,
+            "full": full,
+            "accounting": self.ledger.report(self.primitive, P["cap_gpu_hours"], run=self.run),
+            "budget_stop": self._read(self.run_dir / "budget_stop.json")
+            if (self.run_dir / "budget_stop.json").exists() else None,
+            "stock_arm": STOCK,
+        }
+        self._write(self.run_dir / "report.json", rep)
+        self._write(self.run_dir / "report.md", render_md(rep))
+        return rep
+
+    def track_argv(self, rep: dict, task_id: str | None = None) -> list[str]:
+        """scripts/track.sh log ... for the run (MLflow ``synergy/w2/eureka-<primitive>``)."""
+        acc = rep["accounting"]
+        a = ["bash", str(self.repo / "scripts" / "track.sh"), "log",
+             "--experiment", rep["experiment"], "--run-name", f"eureka-{rep['run']}", "--phase", "S0",
+             "--status", "pass" if rep.get("full") and rep["full"].get("eval_ok") else "partial",
+             "--tag", "split=val", "--tag", f"seed={rep['params']['seed']}",
+             "--tag", f"val_seed={rep['val_seed']}", "--tag", f"eval_seed={STOCK['eval_seed']}",
+             "--tag", "prereg=none", "--tag", f"llm={rep['llm']['llm_tag']}",
+             "--tag", f"model={rep['llm']['model']}", "--tag", f"git_commit_at_start={rep['git_commit_at_start']}",
+             "--tag", "arm=eureka-reward",
+             "--param", f"task={rep['task']}", "--param", f"provider={rep['llm']['provider']}",
+             "--param", f"samples={rep['params']['samples']}", "--param", f"rounds_planned={rep['rounds_planned']}",
+             "--param", f"proxy_iterations={rep['params']['proxy_iterations']}",
+             "--param", f"temperature={rep['params']['temperature']}",
+             "--param", f"max_tokens={rep['params']['max_tokens']}",
+             "--param", f"env_step_budget={STOCK['env_steps']}",
+             "--param", f"stock_arm={STOCK['mlflow']}",
+             "--metric", f"rounds_used={rep['rounds_used']}",
+             "--metric", f"gpu_hours={acc['gpu_hours_run']}",
+             "--metric", f"gpu_hours_primitive_total={acc['gpu_hours_primitive_total']}",
+             "--metric", f"llm_usd={acc['usd']}"]
+        for ph, h in acc["gpu_hours_by_phase"].items():
+            a += ["--metric", f"gpu_hours_{ph}={h}"]
+        if task_id:
+            a += ["--tag", f"task_id={task_id}"]
+        for rd in rep["rounds"]:
+            best = [c for c in rd["candidates"] if c.get("ok")]
+            if best:
+                a += ["--metric", f"round{rd['round']}_best_val_success={max(c['val_success_rate'] for c in best)}"]
+        w = rep.get("winner")
+        if w:
+            a += ["--param", f"winner=r{w['round']}_c{w['index']}",
+                  "--param", f"winner_reward_sha256={w['reward_sha256']}",
+                  "--param", f"winner_cache_key={w['cache_key']}",
+                  "--metric", f"winner_val_success={w['val']['success_rate']}"]
+        full = rep.get("full") or {}
+        ev = full.get("eval")
+        if ev:
+            a += ["--metric", f"success_rate={ev['success_rate']}", "--metric", f"successes={ev['successes']}",
+                  "--metric", f"episodes={ev['episodes']}", "--metric", f"wilson95_lo={ev['wilson95'][0]}",
+                  "--metric", f"wilson95_hi={ev['wilson95'][1]}",
+                  "--metric", f"env_steps={full['train']['env_steps']}",
+                  "--param", f"checkpoint={full['train']['checkpoint']}"]
+        try:
+            a += ["--artifact", self.to_checkpoints(self.run_dir / "report.json")]
+        except Precondition:
+            pass
+        return a
+
+
+def render_md(rep: dict) -> str:
+    acc = rep["accounting"]
+    L = [f"# Eureka run `{rep['run']}` — {rep['primitive']} ({rep['task']})", "",
+         f"- LLM: `{rep['llm']['provider']}` model `{rep['llm']['model']}` (tag `llm={rep['llm']['llm_tag']}`)",
+         f"- rounds used: {rep['rounds_used']}/{rep['rounds_planned']}; fitness = val split only "
+         f"(seed {rep['val_seed']}); prereg={rep['prereg']}",
+         f"- GPU-hours this run: {acc['gpu_hours_run']} (by phase {acc['gpu_hours_by_phase']}); "
+         f"primitive total {acc['gpu_hours_primitive_total']} / cap {acc['cap_gpu_hours']}; LLM spend {acc['usd']} USD",
+         ""]
+    if rep.get("budget_stop"):
+        L += [f"**BUDGET STOP**: {rep['budget_stop']['message']}", ""]
+    for rd in rep["rounds"]:
+        L += [f"## Round {rd['round']} (best: {rd.get('best')})", "",
+              "| cand | reward sha256 | val success | error |", "|---|---|---|---|"]
+        for c in rd["candidates"]:
+            vs = (f"{c['val_successes']}/{c['val_episodes']} = {c['val_success_rate']:.3f}"
+                  if c.get("ok") else "—")
+            L.append(f"| {c['index']} | `{(c['reward_sha256'] or '-')[:12]}` | {vs} | {(c.get('error') or '')[:80]} |")
+        L.append("")
+    w = rep.get("winner")
+    if w:
+        L += [f"## Winner: round {w['round']} candidate {w['index']} (`{w['reward_sha256'][:12]}`), "
+              f"val {w['val']['successes']}/{w['val']['episodes']}", ""]
+    full = rep.get("full") or {}
+    if full.get("eval"):
+        ev = full["eval"]
+        L += [f"## Full run at {full['train']['env_steps']:,} env steps (stock arm: {STOCK['env_steps']:,})", "",
+              f"- Eureka reward: {ev['successes']}/{ev['episodes']} = {ev['success_rate']:.2f}, "
+              f"Wilson 95% [{ev['wilson95'][0]:.3f}, {ev['wilson95'][1]:.3f}] (eval seed {STOCK['eval_seed']})",
+              f"- stock reward: {STOCK['successes']}/{STOCK['eval_episodes']} = {STOCK['success_rate']:.2f}, "
+              f"Wilson 95% [{STOCK['wilson95'][0]}, {STOCK['wilson95'][1]}] ({STOCK['mlflow']})",
+              f"- checkpoint: `{full['train']['checkpoint']}`", ""]
+    return "\n".join(L) + "\n"
+
+
+# ---------------------------------------------------------------------- CLI
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="eureka/harness.py", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("gen", "train", "select", "full", "report", "status"):
+        p = sub.add_parser(name)
+        p.add_argument("--run", required=True)
+        p.add_argument("--primitive", default="lift")
+        p.add_argument("--root", default=EUREKA_ROOT)
+        if name in ("gen", "train"):
+            p.add_argument("--round", type=int, required=True)
+        if name == "gen":
+            for k in ("samples", "rounds", "proxy_iterations", "max_tokens", "sample_seed"):
+                p.add_argument("--" + k.replace("_", "-"), dest=k, type=int, default=None)
+            p.add_argument("--temperature", type=float, default=None)
+            p.add_argument("--cap-gpu-hours", dest="cap_gpu_hours", type=float, default=None)
+        if name == "train":
+            p.add_argument("--only", type=int, default=None)
+        if name in ("train", "full"):
+            p.add_argument("--dry-run", action="store_true")
+        if name == "report":
+            p.add_argument("--log", action="store_true", help="log to MLflow via scripts/track.sh")
+            p.add_argument("--task-id", default=os.environ.get("EUREKA_TASK_ID"))
+    p = sub.add_parser("ledger")
+    p.add_argument("--primitive", default="lift")
+    p.add_argument("--root", default=EUREKA_ROOT)
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "ledger":
+            led = accounting.Ledger(Path(a.root) / "ledger" / "gpu_hours.jsonl")
+            print(json.dumps(led.report(a.primitive), indent=2))
+            return 0
+        h = Harness(a.run, root=a.root, primitive=a.primitive)
+        if a.cmd == "gen":
+            overrides = {k: getattr(a, k) for k in ("samples", "rounds", "proxy_iterations", "max_tokens",
+                                                    "sample_seed", "temperature", "cap_gpu_hours")}
+            cfg = llm.resolve_config()
+            out = h.gen(a.round, cfg, overrides)
+            print(f"EUREKA_GEN_OK: {json.dumps(out)}")
+        elif a.cmd == "train":
+            out = h.train(a.round, only=a.only, dry_run=a.dry_run)
+            if not a.dry_run:
+                print(f"EUREKA_ROUND_OK: round {a.round} best={out.get('best')} complete={out.get('complete')}")
+        elif a.cmd == "select":
+            w = h.select()
+            print(f"EUREKA_SELECT_OK: round {w['round']} cand {w['index']} val {w['val']['success_rate']:.3f}")
+        elif a.cmd == "full":
+            out = h.full(dry_run=a.dry_run)
+            if not a.dry_run:
+                ev = out["eval"]
+                print(f"EUREKA_FULL_OK: {ev['successes']}/{ev['episodes']} Wilson95 {ev['wilson95']}")
+        elif a.cmd == "report":
+            rep = h.report()
+            print((h.run_dir / "report.md").read_text())
+            if a.log:
+                rc = subprocess.run(h.track_argv(rep, a.task_id)).returncode
+                if rc != 0:
+                    print("eureka: MLflow logging failed (see above)", file=sys.stderr)
+                    return 1
+        elif a.cmd == "status":
+            rj = h.run_json()
+            print(json.dumps({"run": a.run, "llm": rj["llm"]["llm_tag"], "rounds_done": h.rounds_used(),
+                              "accounting": h.ledger.report(a.primitive, rj["params"]["cap_gpu_hours"], run=a.run)},
+                             indent=2))
+        return 0
+    except accounting.BudgetExceeded as exc:
+        print(f"EUREKA_BUDGET_STOP: {exc}", file=sys.stderr)
+        print(json.dumps(exc.report, indent=2), file=sys.stderr)
+        return 4
+    except (Precondition, llm.LLMNotConfigured, llm.OutboundRefused) as exc:
+        print(f"eureka: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    except RuntimeError as exc:
+        print(f"eureka: FAILED: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
