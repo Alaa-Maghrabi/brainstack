@@ -1,0 +1,176 @@
+"""Isaac Lab Franka adapter for ``generator.run_episode`` — Kit python only (GPU).
+
+Scene: the stock ``Isaac-Lift-Cube-Franka-IK-Rel-v0`` (Isaac Lab v3.0.0-beta2.patch1,
+D8): task-space relative-pose actions through differential IK (PLAN.md §4.2), the
+DexCube on the Seattle lab table. ``configure(env_cfg, ...)`` changes only what the
+generator needs and says so:
+
+* one env; no time-out / drop termination inside an episode (the generator ends
+  episodes; an env auto-reset mid-episode would silently splice two episodes);
+* contact sensors on the two fingers (``activate_contact_sensors`` on the robot
+  spawn) — the press post-condition reads their net +z force;
+* the cube's uniform scale = the run's object instance (split DR partition);
+* the command's debug marker off.
+
+Conventions (match ``synergy.primitives``): env-local positions (env origin
+subtracted), quaternions ``(x, y, z, w)`` (Isaac Lab 3.0's order), the schema
+action ``[dpos (m), drot (rad), gripper 0 open / 1 closed]`` mapped onto the IK-Rel
+action ``[dpos / 0.5, drot / 0.5, -1 close / +1 open]`` (``DifferentialInverseKinematicsActionCfg``
+scale 0.5, ``BinaryJointPositionAction``: negative = close).
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from synergy import start_states
+from synergy.primitives import SimState
+
+TASK = "Isaac-Lift-Cube-Franka-IK-Rel-v0"
+IK_SCALE = 0.5
+DEXCUBE_EDGE = 2 * start_states.DEXCUBE_HALF
+SETTLE_STEPS = 15          # zero-action steps after a restore, before step 0 (not logged)
+
+
+def _t(x):
+    return x.torch if hasattr(x, "torch") else x
+
+
+def configure(env_cfg, object_scale: float, episode_s: float) -> None:
+    from isaaclab.sensors import ContactSensorCfg
+
+    env_cfg.scene.num_envs = 1
+    env_cfg.episode_length_s = float(episode_s)
+    env_cfg.terminations.object_dropping = None
+    env_cfg.commands.object_pose.debug_vis = False
+    env_cfg.scene.robot.spawn.activate_contact_sensors = True
+    env_cfg.scene.contact_fingers = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/panda_.*finger", history_length=0)
+    s = float(object_scale)
+    env_cfg.scene.object.spawn.scale = (s, s, s)
+
+
+class FrankaLiftAdapter:
+    def __init__(self, env, object_scale: float):
+        import torch
+
+        self.torch = torch
+        self.env = env
+        self.u = env.unwrapped
+        self.robot = self.u.scene["robot"]
+        self.obj = self.u.scene["object"]
+        self.ee = self.u.scene["ee_frame"]
+        self.contact = self.u.scene["contact_fingers"]
+        self.dev = self.u.device
+        self.dt = float(self.u.step_dt)
+        self.origin = _t(self.u.scene.env_origins)[0].detach().cpu().numpy().astype(float)
+        names = list(self.robot.joint_names)
+        self.finger_ids = [i for i, n in enumerate(names) if "finger" in n]
+        if len(names) != 9 or len(self.finger_ids) != 2:
+            raise RuntimeError(f"unexpected Franka joints {names}")
+        self.object_width = DEXCUBE_EDGE * float(object_scale)
+        self.closed = False
+        self.t = 0.0
+        self.env_ids = torch.tensor([0], device=self.dev, dtype=torch.long)
+
+    # ------------------------------------------------------------- helpers
+    def default_joint_pos(self) -> np.ndarray:
+        return _t(self.robot.data.default_joint_pos)[0].detach().cpu().numpy().astype(float)
+
+    def _np(self, x):
+        return _t(x)[0].detach().cpu().numpy().astype(float)
+
+    def _write_object(self, pos_local, quat):
+        torch = self.torch
+        pose = torch.tensor([list(np.asarray(pos_local, float) + self.origin) + list(quat)],
+                            device=self.dev, dtype=torch.float32)
+        self.obj.write_root_pose_to_sim_index(root_pose=pose, env_ids=self.env_ids)
+        self.obj.write_root_velocity_to_sim_index(
+            root_velocity=torch.zeros((1, 6), device=self.dev), env_ids=self.env_ids)
+
+    def _apply_dr(self, dr: dict):
+        """Mass and friction of THIS episode (scale is fixed per run, see configure)."""
+        import warp as wp
+
+        torch = self.torch
+        masses = _t(self.obj.data.body_mass).clone() if hasattr(self.obj.data, "body_mass") else None
+        if masses is None:
+            raise RuntimeError("object data has no body_mass; cannot apply the DR mass")
+        masses[:] = float(dr["object_mass"])
+        self.obj.set_masses_index(masses=masses[[0]], env_ids=self.env_ids)
+        view = self.obj.root_view
+        mats = wp.to_torch(view.get_material_properties()).clone()
+        mats[..., 0] = float(dr["object_friction"])   # static
+        mats[..., 1] = float(dr["object_friction"])   # dynamic
+        ids = torch.tensor([0], dtype=torch.int32)
+        view.set_material_properties(wp.from_torch(mats.cpu().contiguous(), dtype=wp.float32),
+                                     wp.from_torch(ids, dtype=wp.int32))
+
+    # ------------------------------------------------------------- protocol
+    def observe(self) -> SimState:
+        jp = self._np(self.robot.data.joint_pos)
+        jv = self._np(self.robot.data.joint_vel)
+        ee_pos = _t(self.ee.data.target_pos_w)[0, 0].detach().cpu().numpy().astype(float) - self.origin
+        ee_quat = _t(self.ee.data.target_quat_w)[0, 0].detach().cpu().numpy().astype(float)
+        forces = _t(self.contact.data.net_forces_w)[0].detach().cpu().numpy().astype(float)  # (bodies, 3)
+        return SimState(
+            t=self.t, ee_pos=ee_pos, ee_quat=ee_quat,
+            gripper_width=float(jp[self.finger_ids].sum()), gripper_closed=self.closed,
+            obj_pos=self._np(self.obj.data.root_pos_w) - self.origin,
+            obj_quat=self._np(self.obj.data.root_quat_w),
+            obj_lin_vel=self._np(self.obj.data.root_lin_vel_w),
+            contact_force=forces.reshape(-1, 3).sum(axis=0),
+            joint_pos=jp, joint_vel=jv, table_z=start_states.TABLE_Z, object_width=self.object_width)
+
+    def restore(self, s: start_states.StartState):
+        torch = self.torch
+        self.env.reset()
+        q = torch.tensor([s.joint_pos], device=self.dev, dtype=torch.float32)
+        self.robot.write_joint_position_to_sim_index(position=q, env_ids=self.env_ids)
+        self.robot.write_joint_velocity_to_sim_index(velocity=torch.zeros_like(q), env_ids=self.env_ids)
+        self.robot.set_joint_position_target_index(target=q, env_ids=self.env_ids)
+        self._write_object(s.object_pos, s.object_quat)
+        self._apply_dr(s.dr)
+        self.u.scene.write_data_to_sim()
+        st = self.observe_raw_start()
+        errs = start_states.assert_restored(s, st["joint_pos"], st["object_pos"], st["object_quat"])
+        self.closed = False
+        for _ in range(SETTLE_STEPS):   # drop the cube the 2 mm onto the table, arm holds
+            self._step_env(np.zeros(7, dtype=np.float32))
+        self.t = 0.0
+        out = self.observe()
+        errs["settled_obj_xy_drift"] = float(np.linalg.norm(out.obj_pos[:2] - np.asarray(s.object_pos[:2])))
+        return out, errs
+
+    def observe_raw_start(self) -> dict:
+        return {"joint_pos": self._np(self.robot.data.joint_pos),
+                "object_pos": self._np(self.obj.data.root_pos_w) - self.origin,
+                "object_quat": self._np(self.obj.data.root_quat_w)}
+
+    def apply_failure(self, event) -> None:
+        if event.kind != "object_offset":
+            raise ValueError(f"adapter applies object_offset events only, got {event.kind}")
+        cur = self.observe()
+        self._write_object(cur.obj_pos + np.asarray(event.delta, float), cur.obj_quat)
+        self.u.scene.write_data_to_sim()
+
+    def _step_env(self, action: np.ndarray):
+        torch = self.torch
+        a = np.asarray(action, dtype=np.float32)
+        self.closed = bool(a[6] > 0.5)
+        env_a = np.concatenate([a[:3] / IK_SCALE, a[3:6] / IK_SCALE, [-1.0 if self.closed else 1.0]])
+        # no inference_mode: the restore / failure writes later touch the same buffers,
+        # and an inference tensor cannot be updated in place outside that mode
+        with torch.no_grad():
+            _, _, term, trunc, _ = self.env.step(torch.tensor(env_a[None], device=self.dev, dtype=torch.float32))
+        if bool(_t(term).any()) or bool(_t(trunc).any()):
+            raise EpisodeAborted("the env terminated / timed out mid-episode (auto-reset would splice episodes)")
+
+    def step(self, action) -> SimState:
+        self._step_env(action)
+        self.t += self.dt
+        return self.observe()
+
+
+class EpisodeAborted(RuntimeError):
+    pass

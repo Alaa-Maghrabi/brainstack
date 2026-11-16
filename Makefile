@@ -55,6 +55,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.eval isaac.brain isaac.test \
         isaaclab.build isaaclab.check isaaclab.train isaaclab.eval isaaclab.test isaaclab.shell \
+        synergy.test synergy.gen \
         tracking.build tracking.up tracking.down tracking.ping \
         tracking.milestones tracking.testrun
 
@@ -321,6 +322,15 @@ isaaclab.test: ## Offline Isaac Lab checks (no GPU): pairing, torch sm_120, rsl_
 isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
 		--entrypoint bash $(ISAACLAB_IMAGE)
+
+synergy.test: ## Offline Synergy task generator (no GPU): splits/leakage, post-conditions, start states, failures, schema — host python3, then in the Isaac Lab image on the TREE with pyarrow (dataset write/read-back)
+	python3 synergy/test_synergy_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/test_synergy_offline.py --require-pyarrow
+
+synergy.gen: ## Synergy Phase 0 sample dataset for ONE split on the Franka (GPU) — ARGS="--split train [--episodes 8] [--name p0sample] [--overwrite]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy.sh gen $(ARGS)
 
 wm.build: ## Build the worldmodels image (V-JEPA 2 + Cosmos 3)
 	docker build --platform linux/amd64 \
