@@ -54,7 +54,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         reasoner.build reasoner.smoke reasoner.test reasoner.shell reasoner.loop reasoner.recover reasoner.edge \
         isaac.check isaac.build isaac.check.own isaac.shell \
         isaac.harvest isaac.eval isaac.brain isaac.test \
-        isaaclab.build isaaclab.check isaaclab.train isaaclab.test isaaclab.shell \
+        isaaclab.build isaaclab.check isaaclab.train isaaclab.eval isaaclab.test isaaclab.shell \
         tracking.build tracking.up tracking.down tracking.ping \
         tracking.milestones tracking.testrun
 
@@ -309,6 +309,9 @@ isaaclab.check: ## Isaac Lab stock Franka lift (GPU): import, reset, step headle
 
 isaaclab.train: ## Isaac Lab RSL-RL training (GPU), logs to /checkpoints/isaaclab/runs — TASK=Isaac-Lift-Cube-Franka-v0 ARGS="--num_envs 4096 --max_iterations 1500"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/isaaclab.sh train --task "$(TASK)" $(ARGS)
+
+isaaclab.eval: ## Isaac Lab RSL-RL checkpoint eval (GPU): N episodes, PLAN.md 4.3 lift post-condition + Wilson 95% CI — ARGS="--checkpoint /checkpoints/isaaclab/runs/.../model_N.pt [--episodes 50] [--seed 1000] [--out ...json]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/isaaclab.sh eval --task "$(TASK)" $(ARGS)
 
 isaaclab.test: ## Offline Isaac Lab checks (no GPU): pairing, torch sm_120, rsl_rl, task registry in-image + wrapper argv on the host
 	docker run --rm --platform linux/amd64 $(ISAACLAB_IMAGE) \

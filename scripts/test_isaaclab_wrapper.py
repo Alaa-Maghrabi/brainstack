@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline test of scripts/isaaclab.sh (make isaaclab.check / isaaclab.train): fake docker
+"""Offline test of scripts/isaaclab.sh (make isaaclab.check / isaaclab.train / isaaclab.eval): fake docker
 and timeout, no GPU, no NFS.
 
     python3 scripts/test_isaaclab_wrapper.py
@@ -140,6 +140,36 @@ class IsaacLabWrapperTest(unittest.TestCase):
             self.assertEqual("ISAACLAB_TRAIN_OK" in out.stdout, want, out.stdout + out.stderr)
             if want:
                 self.assertIn("exp/new/model_5.pt", out.stdout)
+
+    # ---------------------------------------------------------------- eval
+    def test_eval_runs_lift_eval_on_the_nas_checkpoint(self):
+        ck = "/checkpoints/isaaclab/runs/logs/rsl_rl/franka_lift/run/model_1499.pt"
+        r = self.run_wrapper("eval", "--checkpoint", ck, FAKE_OUTPUT="ISAACLAB_EVAL_OK: 40/50")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        a = self.run_args()
+        self.assertIn("/nas/ckpt:/checkpoints", a)
+        i = a.index("/opt/brainstack-isaaclab/lift_eval.py")
+        self.assertEqual(a[i + 1:], ["--headless", "--task", "Isaac-Lift-Cube-Franka-v0", "--checkpoint", ck,
+                                     "--episodes", "50", "--seed", "1000", "--out",
+                                     "/checkpoints/isaaclab/runs/logs/rsl_rl/franka_lift/run/"
+                                     "eval_model_1499_seed1000_n50.json"])
+        self.assertIn("ISAACLAB_EVAL_OK", (self.tmp / "logs" / "isaaclab_eval.log").read_text())
+
+    def test_eval_options_and_preconditions(self):
+        r = self.run_wrapper("eval", "--checkpoint", "/checkpoints/m.pt", "--episodes", "8", "--seed", "0",
+                             "--out", "/checkpoints/e.json", FAKE_OUTPUT="ISAACLAB_EVAL_OK")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.run_args()[-6:], ["--episodes", "8", "--seed", "0", "--out", "/checkpoints/e.json"])
+        self.assertEqual(self.run_wrapper("eval").returncode, 2)  # no checkpoint
+        self.assertEqual(self.run_wrapper("eval", "--checkpoint", "/mnt/nas/m.pt").returncode, 2)  # host path
+        self.assertEqual(self.run_wrapper("eval", "--checkpoint", "/checkpoints/m.pt",
+                                          "--episodes", "0").returncode, 2)
+        self.assertEqual(self.run_wrapper("eval", "--checkpoint", "/checkpoints/m.pt", "--bogus").returncode, 2)
+        self.assertEqual(self.run_wrapper("check", "--checkpoint", "/checkpoints/m.pt").returncode, 2)
+
+    def test_eval_without_marker_fails(self):
+        r = self.run_wrapper("eval", "--checkpoint", "/checkpoints/m.pt", FAKE_OUTPUT="ISAACLAB_EVAL_FAIL: x")
+        self.assertEqual(r.returncode, 1)
 
     # ------------------------------------------------------------- common
     def test_missing_image_and_no_gpu_are_preconditions(self):

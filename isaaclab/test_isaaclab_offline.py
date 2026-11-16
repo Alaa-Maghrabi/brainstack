@@ -11,6 +11,7 @@ INSTALL, not the simulation (that is lift_check.py on the GPU):
   * rsl_rl is installed at Isaac Lab's pin
   * the Franka lift task is registered with an rsl_rl runner config
   * lift_check.evaluate() accepts a good run and names each failure
+  * lift_eval.wilson()/score(): the Wilson CI and the PLAN.md 4.3 lift post-condition
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lift_check  # noqa: E402
+import lift_eval  # noqa: E402
 
 ISAACLAB = Path(os.environ.get("ISAACLAB_PATH", "/opt/IsaacLab"))
 TASK = lift_check.DEFAULT_TASK
@@ -131,6 +133,45 @@ class EvaluateTest(unittest.TestCase):
 
     def test_nan_travel_fails(self):
         self.assertTrue(lift_check.evaluate(good_stats(joint_travel=float("nan"))))
+
+
+def ep(**over):
+    e = {"object_z": 0.30, "goal_z": 0.305, "object_ee_dist": 0.01, "goal_dist": 0.02,
+         "early_done": False, "ever_at_height": True}
+    e.update(over)
+    return e
+
+
+class LiftEvalScoreTest(unittest.TestCase):
+    def test_wilson_matches_known_values(self):
+        # Reference values (Wilson 1927 score interval, z=1.96).
+        lo, hi = lift_eval.wilson(25, 50)
+        self.assertAlmostEqual(lo, 0.3664, places=3)
+        self.assertAlmostEqual(hi, 0.6336, places=3)
+        lo, hi = lift_eval.wilson(0, 50)
+        self.assertEqual(lo, 0.0)
+        self.assertAlmostEqual(hi, 0.0713, places=3)
+        lo, hi = lift_eval.wilson(50, 50)
+        self.assertAlmostEqual(lo, 0.9287, places=3)
+        self.assertEqual(hi, 1.0)
+        with self.assertRaises(ValueError):
+            lift_eval.wilson(3, 0)
+
+    def test_post_condition(self):
+        s = lift_eval.score([ep(), ep(object_z=0.29),  # 1.5 cm low: fail
+                             ep(object_ee_dist=0.2),    # at height but not held: fail
+                             ep(early_done=True),       # dropped: fail
+                             ep(object_z=0.296)])       # 0.9 cm: pass
+        self.assertEqual([v["success"] for v in s["per_episode"]], [True, False, False, False, True])
+        self.assertEqual(s["successes"], 2)
+        self.assertEqual(s["episodes"], 5)
+        self.assertEqual(s["early_done"], 1)
+        self.assertEqual(s["stock_goal_successes"], 4)
+        self.assertEqual(s["wilson95"], list(lift_eval.wilson(2, 5)))
+
+    def test_no_episodes_is_an_error(self):
+        with self.assertRaises(ValueError):
+            lift_eval.score([])
 
 
 if __name__ == "__main__":

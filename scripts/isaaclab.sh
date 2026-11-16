@@ -5,6 +5,7 @@
 #
 #   robolab-job start isaaclab-check --gpu --dir <repo> -- make isaaclab.check
 #   robolab-job start isaaclab-train --gpu --dir <repo> -- make isaaclab.train TASK=... ARGS="..."
+#   robolab-job start isaaclab-eval  --gpu --dir <repo> -- make isaaclab.eval ARGS="--checkpoint ..."
 #
 #   scripts/isaaclab.sh check [--task ID] [--num-envs N] [--steps N] [--timeout SEC] [--dry-run]
 #       the stock Franka lift imports, resets and steps headless on the GPU
@@ -13,6 +14,11 @@
 #       upstream scripts/reinforcement_learning/rsl_rl/train.py --headless; logs and
 #       checkpoints land in $NAS_CHECKPOINTS/isaaclab/runs/logs/rsl_rl/<experiment>/<date>/.
 #       Success = exit 0 AND a model_*.pt written by THIS run (ISAACLAB_TRAIN_OK).
+#   scripts/isaaclab.sh eval --checkpoint /checkpoints/... [--task ID] [--episodes N]
+#                            [--seed N] [--out /checkpoints/....json] [--timeout SEC] [--dry-run]
+#       isaaclab/lift_eval.py: N episodes of the checkpoint, success = PLAN.md 4.3
+#       item 4 (lift by the goal height +-1 cm, held) + Wilson 95% CI. Paths are
+#       container paths (/checkpoints = $NAS_CHECKPOINTS). ISAACLAB_EVAL_OK = it ran.
 #
 # Exit codes: 0 ok · 1 the run failed · 2 preconditions / usage.
 
@@ -25,27 +31,44 @@ IMAGE="${ISAACLAB_IMAGE:-brainstack-isaaclab:latest}"
 NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
 DEFAULT_TASK="Isaac-Lift-Cube-Franka-v0"
 
-usage() { sed -n '2,17p' "$0"; }
+usage() { sed -n '2,23p' "$0"; }
 
 mode="${1:-}"
 [[ $# -gt 0 ]] && shift
 case "$mode" in
-    check|train) ;;
+    check|train|eval) ;;
     -h|--help) usage; exit 0 ;;
-    *) echo "usage: scripts/isaaclab.sh check|train [options] (got '${mode}')" >&2; exit 2 ;;
+    *) echo "usage: scripts/isaaclab.sh check|train|eval [options] (got '${mode}')" >&2; exit 2 ;;
 esac
 
 TASK="$DEFAULT_TASK"
 NUM_ENVS=16
 STEPS=60
 DRY_RUN=0
-if [[ $mode == check ]]; then TIMEOUT="${ISAACLAB_CHECK_TIMEOUT:-1200}"; else TIMEOUT="${ISAACLAB_TRAIN_TIMEOUT:-21600}"; fi
+CHECKPOINT=""
+EPISODES=50
+SEED=1000
+OUT=""
+case "$mode" in
+    check) TIMEOUT="${ISAACLAB_CHECK_TIMEOUT:-1200}" ;;
+    eval)  TIMEOUT="${ISAACLAB_EVAL_TIMEOUT:-1800}" ;;
+    *)     TIMEOUT="${ISAACLAB_TRAIN_TIMEOUT:-21600}" ;;
+esac
 extra=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --task)     TASK="${2:-}"; shift 2 ;;
         --timeout)  TIMEOUT="${2:-}"; shift 2 ;;
         --dry-run)  DRY_RUN=1; shift ;;
+        --checkpoint|--episodes|--seed|--out)
+            if [[ $mode == eval ]]; then
+                case "$1" in
+                    --checkpoint) CHECKPOINT="${2:-}" ;; --episodes) EPISODES="${2:-}" ;;
+                    --seed) SEED="${2:-}" ;; --out) OUT="${2:-}" ;;
+                esac
+                shift 2
+            elif [[ $mode == train ]]; then extra+=("$1"); shift
+            else echo "unknown argument for $mode: $1" >&2; exit 2; fi ;;
         --num-envs|--num_envs)
             if [[ $mode == check ]]; then NUM_ENVS="${2:-}"; else extra+=(--num_envs "${2:-}"); fi; shift 2 ;;
         --steps)
@@ -53,13 +76,20 @@ while [[ $# -gt 0 ]]; do
         --)         shift; extra+=("$@"); break ;;
         *)
             if [[ $mode == train ]]; then extra+=("$1"); shift
-            else echo "unknown argument for check: $1" >&2; exit 2; fi ;;
+            else echo "unknown argument for $mode: $1" >&2; exit 2; fi ;;
     esac
 done
 if [[ -z "$TASK" ]]; then
     echo "--task is empty (make isaaclab.train TASK=<gym id>)" >&2; exit 2
 fi
-for n in "$NUM_ENVS" "$STEPS" "$TIMEOUT"; do
+if [[ $mode == eval && $CHECKPOINT != /checkpoints/* ]]; then
+    echo "--checkpoint must be a container path under /checkpoints (= \$NAS_CHECKPOINTS), got '$CHECKPOINT'" >&2; exit 2
+fi
+if [[ $mode == eval && -z $OUT ]]; then
+    OUT="$(dirname "$CHECKPOINT")/eval_$(basename "$CHECKPOINT" .pt)_seed${SEED}_n${EPISODES}.json"
+fi
+if [[ $mode == eval && ! $SEED =~ ^[0-9]+$ ]]; then echo "not a non-negative integer: '$SEED'" >&2; exit 2; fi
+for n in "$NUM_ENVS" "$STEPS" "$TIMEOUT" "$EPISODES"; do
     [[ "$n" =~ ^[0-9]+$ && "$n" -gt 0 ]] || { echo "not a positive integer: '$n'" >&2; exit 2; }
 done
 
@@ -86,6 +116,12 @@ if [[ $mode == check ]]; then
            --task "$TASK" --num_envs "$NUM_ENVS" --steps "$STEPS")
     marker="ISAACLAB_CHECK_OK"
     echo "isaaclab check: task=$TASK num_envs=$NUM_ENVS steps=$STEPS timeout=${TIMEOUT}s image=$IMAGE"
+elif [[ $mode == eval ]]; then
+    args+=(-v "$NAS_CHECKPOINTS:/checkpoints" "$IMAGE" /opt/brainstack-isaaclab/lift_eval.py --headless
+           --task "$TASK" --checkpoint "$CHECKPOINT" --episodes "$EPISODES" --seed "$SEED" --out "$OUT")
+    marker="ISAACLAB_EVAL_OK"
+    echo "isaaclab eval: task=$TASK checkpoint=$CHECKPOINT episodes=$EPISODES seed=$SEED timeout=${TIMEOUT}s image=$IMAGE"
+    echo "               summary -> $OUT"
 else
     # train.py writes ./logs/rsl_rl/<experiment>/<timestamp>/ relative to the cwd,
     # so the cwd is the NFS run root. The stamp file makes "a checkpoint from THIS
