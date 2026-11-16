@@ -3,7 +3,7 @@
 # make test — the offline gate: the checks that must pass on any checkout with
 # no GPU and no tracking service.
 #
-#   milestones  scripts/track.py show-milestones lists all 7 roadmap gates
+#   milestones  scripts/track.py show-milestones lists all 9 roadmap gates (+ both archives)
 #   worldmodels worldmodels/test_frame_unwrap.py inside brainstack-worldmodels
 #   isaac       the make isaac.test suites inside brainstack-isaac (harvest, Z1 USD
 #               cache, the closed-loop eval on fakes) + the isaac_eval.sh wrapper test
@@ -46,9 +46,11 @@ cd "$repo_root"
 WORLDMODELS_IMAGE="${WORLDMODELS_IMAGE:-brainstack-worldmodels:latest}"
 ISAAC_IMAGE="${ISAAC_IMAGE:-brainstack-isaac:latest}"
 GROOT_IMAGE="${GROOT_IMAGE:-brainstack-groot:latest}"
-# E0..E5 — the active gates in MILESTONES.md (edge direction, 2026-11-12);
+# S0..S8 — the active gates in MILESTONES.md (v2 "Synergy", 2026-11-16, PLAN.md);
+# E0..E5 — the interim edge-direction gates, archived in the same file;
 # M0..M6 — the v1 gates, archived in the same file with their evidence.
-EXPECT_GATES=6
+EXPECT_GATES=9
+EXPECT_EDGE_GATES=6
 EXPECT_V1_GATES=7
 
 fails=0
@@ -65,15 +67,17 @@ suite_summary() { printf '%s\n' "$1" | grep -oE '[0-9]+ failed, [0-9]+ passed' |
 # 1. milestones — the roadmap table still lists every gate.
 #
 # show-milestones exits 0 as long as ANY row parses, so a deleted row is only
-# caught by counting: all six active gates and all seven archived v1 gates.
+# caught by counting: all nine active gates, all six archived interim edge gates and all
+# seven archived v1 gates.
 # --------------------------------------------------------------------------- #
 if ms="$(python3 scripts/track.py show-milestones 2>/dev/null)"; then
-    gates="$(printf '%s\n' "$ms" | grep -cE '^[[:space:]]*E[0-5][[:space:]]')"
+    gates="$(printf '%s\n' "$ms" | grep -cE '^[[:space:]]*S[0-8][[:space:]]')"
+    edge="$(python3 scripts/track.py show-milestones --gates edge 2>/dev/null | grep -cE '^[[:space:]]*E[0-5][[:space:]]')"
     v1="$(python3 scripts/track.py show-milestones --gates v1 2>/dev/null | grep -cE '^[[:space:]]*M[0-6][[:space:]]')"
-    if [ "$gates" -eq "$EXPECT_GATES" ] && [ "$v1" -eq "$EXPECT_V1_GATES" ]; then
-        pass "milestones: $gates/$EXPECT_GATES gates listed (E0-E5), v1 archive $v1/$EXPECT_V1_GATES (M0-M6)"
+    if [ "$gates" -eq "$EXPECT_GATES" ] && [ "$edge" -eq "$EXPECT_EDGE_GATES" ] && [ "$v1" -eq "$EXPECT_V1_GATES" ]; then
+        pass "milestones: $gates/$EXPECT_GATES gates listed (S0-S8), edge archive $edge/$EXPECT_EDGE_GATES (E0-E5), v1 archive $v1/$EXPECT_V1_GATES (M0-M6)"
     else
-        fail "milestones: expected $EXPECT_GATES gates (E0-E5) and $EXPECT_V1_GATES archived (M0-M6), got $gates and $v1"
+        fail "milestones: expected $EXPECT_GATES gates (S0-S8), $EXPECT_EDGE_GATES archived edge (E0-E5) and $EXPECT_V1_GATES archived v1 (M0-M6), got $gates, $edge and $v1"
         printf '%s\n' "$ms" | sed 's/^/    /'
     fi
 else

@@ -4,7 +4,7 @@
 Two jobs:
 
   log        push one run's metadata + metrics to the tracking service
-  milestones parse MILESTONES.md and publish the E0-E5 gate status to the same
+  milestones parse MILESTONES.md and publish the S0-S8 gate status to the same
              UI, so runs and roadmap gates are glanceable in one place
 
 Design constraints that shaped this:
@@ -194,19 +194,21 @@ def log_run(run_name: str,
 # --------------------------------------------------------------------------- #
 
 # Rows look like:
-#   | **E0** | Baseline on the edge | ... | `not started` | — | note |
-# E0-E5 are the active gates (edge-deployment direction, 2026-11-12). M0-M6 are the
-# v1 (flywheel) gates, kept verbatim in MILESTONES.md's archive section: parsed on
-# request (gates="v1") so their evidence stays checkable, never published as current.
-ROW = re.compile(r"^\|\s*\*{0,2}(E[0-5]|M[0-6])\*{0,2}\s*\|(.*)$")
-GATE_SETS = {"active": "E", "v1": "M", "all": "EM"}
+#   | **S0** | 2026-11-19 | Sprint infrastructure ... | `in progress` | 2026-11-16 | note |
+# S0-S8 are the active gates (v2 "Synergy", 2026-11-16, PLAN.md). E0-E5 are the interim
+# edge-direction gates (2026-11-12 -> 2026-11-16) and M0-M6 the v1 (flywheel) gates, both
+# kept verbatim in MILESTONES.md's archive sections: parsed on request (gates="edge" /
+# gates="v1") so their evidence stays checkable, never published as current.
+ROW = re.compile(r"^\|\s*\*{0,2}(S[0-8]|E[0-5]|M[0-6])\*{0,2}\s*\|(.*)$")
+GATE_SETS = {"active": "S", "edge": "E", "v1": "M", "all": "SEM"}
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def parse_milestones(path: Path = MILESTONES_MD, gates: str = "active") -> list[dict]:
     """Read the gate table out of MILESTONES.md.
 
-    gates: "active" (E0-E5, the default), "v1" (the archived M0-M6) or "all".
+    gates: "active" (S0-S8, the default), "edge" (the archived interim E0-E5),
+    "v1" (the archived M0-M6) or "all".
 
     Deliberately tolerant of column count: the table is a human document first,
     and a parser that breaks when someone adds a column is worse than one that
@@ -339,7 +341,7 @@ def main() -> int:
     sub.add_parser("ping", help="check the service is up")
     p = sub.add_parser("show-milestones", help="parse MILESTONES.md and print, no network")
     p.add_argument("--gates", choices=sorted(GATE_SETS), default="active",
-                   help="active = E0-E5 (default), v1 = archived M0-M6, all = both")
+                   help="active = S0-S8 (default), edge = archived E0-E5, v1 = archived M0-M6, all = every set")
 
     args = ap.parse_args()
 
