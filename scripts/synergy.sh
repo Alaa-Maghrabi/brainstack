@@ -58,9 +58,20 @@ case "$SPLIT" in
 esac
 [[ "$NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--name must be [A-Za-z0-9_-]+ (got '$NAME')" >&2; exit 2; }
 [[ "$TIMEOUT" =~ ^[0-9]+$ && "$TIMEOUT" -gt 0 ]] || { echo "not a positive integer: '$TIMEOUT'" >&2; exit 2; }
-# PLAN.md §3 rule 3: nothing touches a test split before PREREGISTRATION.md is approved.
-# Generating a test-split SAMPLE dataset for the schema check is allowed only under
-# prereg=none and is labelled so; it is never used to train, tune or select anything.
+# PLAN.md §3 rule 3 / DECISIONS.md D11: no data at all on a test split before
+# PREREGISTRATION.md is approved and committed (not even scripted-expert samples).
+# Refused here (the draft header is still in the file, or --prereg is none/draft) and
+# again in synergy/generate.py (splits.check_generation_allowed) before Kit boots.
+PREREG_FILE="${SYNERGY_PREREG_FILE:-$repo_root/PREREGISTRATION.md}"
+case "$SPLIT" in
+    test_*)
+        if [[ "$PREREG" == none || "$PREREG" == *[Dd]raft* ]] || [[ ! -f "$PREREG_FILE" ]] \
+           || grep -qi "DRAFT - not approved" "$PREREG_FILE"; then
+            echo "refusing --split $SPLIT: PREREGISTRATION.md is not approved (prereg=$PREREG; PLAN.md §3 rule 3, D11)." >&2
+            echo "Until the approval commit, test-split code paths are checked offline only (make synergy.test)." >&2
+            exit 2
+        fi ;;
+esac
 commit="$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 if [[ -n "$(git status --porcelain -- synergy isaac/lerobot_writer.py 2>/dev/null)" ]]; then
     commit="${commit}-dirty"

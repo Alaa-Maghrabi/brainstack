@@ -595,18 +595,80 @@ def test_wrapper_dry_run_mounts_the_tree_and_the_nas_and_validates_args():
     if not script.exists():
         raise Skip("scripts/ not mounted here (host-only case)")
     env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "NAS_DATASETS": "/tmp/nas-ds"}
-    r = subprocess.run(["bash", str(script), "gen", "--split", "test_shift", "--episodes", "3",
+    r = subprocess.run(["bash", str(script), "gen", "--split", "calib", "--episodes", "3",
                         "--name", "p0sample", "--dry-run"], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr
     out = r.stdout
-    for frag in ("/opt/brainstack-tree/synergy/generate.py", "--headless", "--split test_shift",
+    for frag in ("/opt/brainstack-tree/synergy/generate.py", "--headless", "--split calib",
                  "--episodes 3", "/tmp/nas-ds:/data", "synergy:/opt/brainstack-tree/synergy:ro",
                  "isaac:/opt/brainstack-tree/isaac:ro", "--prereg none", "--git-commit",
-                 "synergy_franka_p0sample_test_shift"):
+                 "synergy_franka_p0sample_calib"):
         assert frag in out, (frag, out)
     for bad in (["--split", "test"], ["--split", "train", "--name", "a/b"], ["--split", "train", "--bogus"]):
         r = subprocess.run(["bash", str(script), "gen", *bad, "--dry-run"], capture_output=True, text=True, env=env)
         assert r.returncode == 2, (bad, r.stdout, r.stderr)
+
+
+def test_wrapper_refuses_every_test_split_while_the_prereg_is_a_draft():
+    """D11: no data on test_* before PREREGISTRATION.md is approved — refused even in a
+    dry run, even with a non-none --prereg, while the file still carries the draft header."""
+    import subprocess
+
+    script = HERE.parent / "scripts" / "synergy.sh"
+    if not script.exists():
+        raise Skip("scripts/ not mounted here (host-only case)")
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "NAS_DATASETS": "/tmp/nas-ds"}
+    with tempfile.TemporaryDirectory() as d:
+        draft = Path(d) / "PREREG_draft.md"
+        draft.write_text("> **DRAFT - not approved (DECISIONS.md D7).**\n")
+        approved = Path(d) / "PREREG_ok.md"
+        approved.write_text("> Approved by Alaa on 2026-12-01.\n")
+        for sp in sorted(splits.TEST_SPLITS):
+            for prereg, f in (("none", approved), ("prereg-v1-draft", approved), ("prereg-v1", draft)):
+                r = subprocess.run(["bash", str(script), "gen", "--split", sp, "--prereg", prereg, "--dry-run"],
+                                   capture_output=True, text=True, env={**env, "SYNERGY_PREREG_FILE": str(f)})
+                assert r.returncode == 2 and "refusing" in r.stderr, (sp, prereg, f.name, r.stdout, r.stderr)
+                assert "docker" not in r.stdout
+            # the mechanism opens only with an approved file AND an approved version
+            r = subprocess.run(["bash", str(script), "gen", "--split", sp, "--prereg", "prereg-v1", "--dry-run"],
+                               capture_output=True, text=True, env={**env, "SYNERGY_PREREG_FILE": str(approved)})
+            assert r.returncode == 0, (sp, r.stderr)
+        for sp in sorted(splits.NON_TEST_SPLITS):
+            r = subprocess.run(["bash", str(script), "gen", "--split", sp, "--dry-run"],
+                               capture_output=True, text=True, env={**env, "SYNERGY_PREREG_FILE": str(draft)})
+            assert r.returncode == 0, (sp, r.stderr)
+
+
+def test_the_repo_prereg_is_still_a_draft_so_test_splits_are_refused_today():
+    prereg = HERE.parent / "PREREGISTRATION.md"
+    if not prereg.exists():
+        raise Skip("PREREGISTRATION.md not mounted here (host-only case)")
+    if "DRAFT - not approved" not in prereg.read_text():
+        raise Skip("PREREGISTRATION.md is approved: the D11 refusal no longer applies")
+    import subprocess
+
+    r = subprocess.run(["bash", str(HERE.parent / "scripts" / "synergy.sh"), "gen", "--split", "test_id",
+                        "--dry-run"], capture_output=True, text=True,
+                       env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "NAS_DATASETS": "/tmp/nas-ds"})
+    assert r.returncode == 2 and "refusing" in r.stderr, (r.stdout, r.stderr)
+
+
+def test_generation_guard_refuses_test_splits_without_an_approved_prereg():
+    for sp in splits.TEST_SPLITS:
+        for prereg in ("none", "", "prereg-v1-draft", "DRAFT"):
+            assert _raises(splits.SplitLeakError, splits.check_generation_allowed, sp, prereg), (sp, prereg)
+        splits.check_generation_allowed(sp, "prereg-v1")
+    for sp in splits.NON_TEST_SPLITS:
+        splits.check_generation_allowed(sp, "none")
+    assert _raises(KeyError, splits.check_generation_allowed, "test", "prereg-v1")
+
+
+def test_generate_entry_point_checks_the_guard_before_kit_boots():
+    """generate.main must call check_generation_allowed before launch_simulation."""
+    src = (HERE / "generate.py").read_text()
+    main_src = src[src.index("def main()"):src.index("def _run(")]
+    assert "check_generation_allowed(args.split, args.prereg)" in main_src
+    assert main_src.index("check_generation_allowed") < main_src.index("launch_simulation(")
 
 
 # =========================================================================== hygiene

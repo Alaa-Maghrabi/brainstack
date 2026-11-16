@@ -71,6 +71,11 @@ def main() -> int:
 
     from synergy import franka_adapter
 
+    try:   # before Kit boots: a test split never reaches the simulator unapproved (D11)
+        splits.check_generation_allowed(args.split, args.prereg)
+    except splits.SplitLeakError as exc:
+        print(f"SYNERGY_GEN_FAIL: {exc}", flush=True)
+        return 2
     out = dataset_root(args.datasets_root, args.name, args.split)
     if out.exists():
         if not args.overwrite:

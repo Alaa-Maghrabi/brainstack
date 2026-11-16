@@ -65,6 +65,19 @@ def split_of(seed: int) -> str:
     return SPLITS[seed // SEED_BLOCK]
 
 
+def check_generation_allowed(split: str, prereg_version: str) -> None:
+    """PLAN.md §3 rule 3 / DECISIONS.md D11: no data at all on a test split before
+    PREREGISTRATION.md is approved and committed — not even scripted-expert samples.
+    A real-simulator run on ``test_*`` needs an approved prereg version; until then the
+    test-split code paths are exercised offline on the fake only (which never calls this)."""
+    if split not in SPLITS:
+        raise KeyError(f"unknown split {split!r}; one of {SPLITS}")
+    if split in TEST_SPLITS and (not prereg_version or prereg_version == "none"
+                                 or "draft" in prereg_version.lower()):
+        raise SplitLeakError(f"refusing to generate {split}: PREREGISTRATION.md is not approved "
+                             f"(prereg={prereg_version!r}; PLAN.md §3 rule 3, DECISIONS.md D11)")
+
+
 def check_seed(split: str, seed: int) -> None:
     if split_of(seed) != split:
         raise SplitLeakError(f"seed {seed} belongs to {split_of(seed)!r}, not {split!r}")
