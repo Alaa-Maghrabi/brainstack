@@ -3,7 +3,8 @@
 What goes out (rule 7): the task description below and the environment code
 (eureka/lift_state.py up to its end marker). Nothing else from the repo, no split
 names, no paper text. The reflection adds the previous best reward code (LLM output)
-and its training statistics (numbers only). ``llm.check_outbound`` re-checks every
+and its training statistics (numbers only), plus a table of EVERY candidate of that
+round (reward sha256 prefix, ok / diverged / code error, success, stage diagnostics). ``llm.check_outbound`` re-checks every
 prompt before it is sent or looked up.
 """
 
@@ -113,20 +114,70 @@ def format_feedback(stats: dict, val: dict | None) -> str:
                      f"cube reached the goal height at some step: {val.get('ever_at_height', 0)}; "
                      f"median |cube height - goal height| at the end: "
                      f"{_fmt(val.get('height_err_median', float('nan')))} m")
+        lines += stage_lines(val)
     return "\n".join(lines)
 
 
-def reflection_messages(primitive: str, best_response: str, result: dict) -> list[dict]:
-    """Eureka's conversation: system, initial request, the best reply, the feedback."""
+def _pct(k, n) -> str:
+    return f"{100.0 * k / n:.1f}% ({k}/{n})" if n else "n/a"
+
+
+def stage_lines(val: dict) -> list[str]:
+    """Which stage of the task the policy reaches, from the state at every evaluation step."""
+    if val.get("ever_near") is None:
+        return []
+    n = val["episodes"]
+    return [f"stage reach: the gripper tool centre point came within 2 cm of the cube centre at some step "
+            f"in {_pct(val['ever_near'], n)} of episodes",
+            f"stage grasp: the cube was held (within 5 cm of the tool centre point while at least 2 cm above "
+            f"its start height) at some step in {_pct(val['ever_held'], n)} of episodes"]
+
+
+def format_round_table(rows: list[dict]) -> str:
+    """All candidates of the previous round, one row each (ok, diverged and broken ones)."""
+    counts = {}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    L = [f"All {len(rows)} reward functions of the previous round (statuses: "
+         + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) + "). "
+         "'diverged' = PPO became numerically unstable and stopped at the given iteration; "
+         "'code error' = the reward function failed its checks or raised.",
+         "| # | reward sha256 | status | success | reached goal height | median height error (m) "
+         "| TCP within 2 cm | held off the table |",
+         "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        status = r["status"]
+        if status == "diverged" and r.get("diverged_at_iteration") is not None:
+            status = f"diverged at iteration {r['diverged_at_iteration']}"
+        if r.get("episodes"):
+            n = r["episodes"]
+            cells = [f"{r['successes']}/{n}", _pct(r.get("ever_at_height") or 0, n),
+                     _fmt(r["height_err_median"]) if r.get("height_err_median") is not None else "-",
+                     _pct(r["ever_near"], n) if r.get("ever_near") is not None else "-",
+                     _pct(r["ever_held"], n) if r.get("ever_held") is not None else "-"]
+        else:
+            cells = ["-"] * 5
+        L.append(f"| {r['index']} | {(r.get('reward_sha256') or '-')[:12]} | {status} | " + " | ".join(cells) + " |")
+    return "\n".join(L)
+
+
+def reflection_messages(primitive: str, best_response: str, result: dict,
+                        round_table: list[dict] | None = None) -> list[dict]:
+    """Eureka's conversation: system, initial request, the best reply, the feedback, and (when
+    given) a table of every candidate of that round."""
     msgs = initial_messages(primitive)
     msgs.append({"role": "assistant", "content": best_response})
+    table = format_round_table(round_table) if round_table else ""
     if result.get("ok"):
+        feedback = format_feedback(result["stats"], result.get("val"))
         content = REFLECTION.format(
             iterations=result["iterations"], env_steps=result["env_steps"],
             points=len(next(iter(result["stats"]["components"].values()))["series"])
             if result["stats"].get("components") else 0,
-            feedback=format_feedback(result["stats"], result.get("val")), tips=TIPS)
+            feedback=feedback + ("\n\n" + table if table else ""), tips=TIPS)
     else:
         content = ERROR_FEEDBACK.format(error=result.get("error", "unknown error")[-2000:])
+        if table:
+            content = table + "\n\n" + content
     msgs.append({"role": "user", "content": content})
     return msgs

@@ -1,0 +1,115 @@
+[WARNING] _isaac_sim is present but _isaac_sim/setup_conda_env.sh is missing; Isaac Sim env vars not exported.
+[WARNING] Re-extract the Isaac Sim binary zip if you intend to use the bundled binary.
+The '--headless' CLI argument is deprecated. Omit '--viz' for default headless. If config visualizers are enabled and you want to force headless, use '--viz none'.
+[1m                            Learning iteration 0/750                            [0m 
+
+                            Total steps: 98304 
+                       Steps per second: 55996 
+                        Collection time: 1.538s 
+                          Learning time: 0.217s 
+                        Mean value loss: 0.0015
+                    Mean surrogate loss: -0.0046
+                      Mean entropy loss: 11.3614
+                            Mean reward: -0.07
+                    Mean episode length: 21.47
+                        Mean action std: 1.00
+                  Episode_Reward/eureka: -0.0109
+     Metrics/object_pose/position_error: 0.2242
+  Metrics/object_pose/orientation_error: 2.9546
+           Episode_Termination/time_out: 0.0468
+    Episode_Termination/object_dropping: 0.0000
+--------------------------------------------------------------------------------
+                         Iteration time: 1.76s
+                           Time elapsed: 00:00:01
+                                    ETA: 00:21:54
+
+################################################################################
+[1m                           Learning iteration 159/750                           [0m 
+
+                            Total steps: 15728640 
+                       Steps per second: 171533 
+                        Collection time: 0.511s 
+                          Learning time: 0.062s 
+                        Mean value loss: 2392337445186384896.0000
+                    Mean surrogate loss: 0.0243
+                      Mean entropy loss: 11.3550
+                            Mean reward: -0.10
+                    Mean episode length: 250.00
+                        Mean action std: 1.07
+                  Episode_Reward/eureka: -0.0197
+     Metrics/object_pose/position_error: 0.6424
+  Metrics/object_pose/orientation_error: 2.7684
+           Episode_Termination/time_out: 1.0000
+    Episode_Termination/object_dropping: 0.0000
+--------------------------------------------------------------------------------
+                         Iteration time: 0.57s
+                           Time elapsed: 00:01:28
+                                    ETA: 00:05:26
+
+################################################################################
+[1m                           Learning iteration 160/750                           [0m 
+
+                            Total steps: 15826944 
+                       Steps per second: 169360 
+                        Collection time: 0.520s 
+                          Learning time: 0.061s 
+                        Mean value loss: 338601200496034083814506496000.0000
+                    Mean surrogate loss: 0.0243
+                      Mean entropy loss: 11.3561
+                            Mean reward: -0.10
+                    Mean episode length: 250.00
+                        Mean action std: 1.07
+                  Episode_Reward/eureka: -0.0196
+     Metrics/object_pose/position_error: 0.6403
+  Metrics/object_pose/orientation_error: 2.7730
+           Episode_Termination/time_out: 1.0000
+    Episode_Termination/object_dropping: 0.0000
+--------------------------------------------------------------------------------
+                         Iteration time: 0.58s
+                           Time elapsed: 00:01:29
+                                    ETA: 00:05:26
+
+Traceback (most recent call last):
+  File "/opt/brainstack-tree/eureka/isaac_reward_train.py", line 94, in main
+    rc = _run(env_cfg, agent_cfg, args, code, sha)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/brainstack-tree/eureka/isaac_reward_train.py", line 149, in _run
+    runner.learn(num_learning_iterations=args.max_iterations, init_at_random_ep_len=True)
+  File "/opt/IsaacLab/_isaac_sim/kit/python/lib/python3.12/site-packages/rsl_rl/runners/on_policy_runner.py", line 108, in learn
+    loss_dict = self.alg.update()
+                ^^^^^^^^^^^^^^^^^
+  File "/opt/IsaacLab/_isaac_sim/kit/python/lib/python3.12/site-packages/rsl_rl/algorithms/ppo.py", line 256, in update
+    self.actor(
+  File "/opt/IsaacLab/_isaac_sim/kit/python/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1776, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/IsaacLab/_isaac_sim/kit/python/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1787, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/IsaacLab/_isaac_sim/kit/python/lib/python3.12/site-packages/rsl_rl/models/mlp_model.py", line 106, in forward
+    return self.distribution.sample()
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/IsaacLab/_isaac_sim/kit/python/lib/python3.12/site-packages/rsl_rl/modules/distribution.py", line 180, in sample
+    return self._distribution.sample()  # type: ignore
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/IsaacLab/_isaac_sim/kit/python/lib/python3.12/site-packages/torch/distributions/normal.py", line 81, in sample
+    return torch.normal(self.loc.expand(shape), self.scale.expand(shape))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: normal expects all elements of std >= 0.0
+
+EUREKA_TRAIN_FAIL: runtime: RuntimeError: normal expects all elements of std >= 0.0 |     return self._distribution.sample()  # type: ignore /            ^^^^^^^^^^^^^^^^^^^^^^^^^^^ /   File "/opt/IsaacLab/_isaac_sim/kit/python/lib/python3.12/site-packages/torch/distributions/normal.py", line 81, in sample /     return torch.normal(self.loc.expand(shape), self.scale.expand(shape)) /            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ / RuntimeError: normal expects all elements of std >= 0.0
+2026-11-17T02:33:42Z [6,295ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-20A86892.config.json\\\"\")"
+2026-11-17T02:33:43Z [6,657ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-20A86892.config.json\\\"\")"
+2026-11-17T02:33:43Z [7,029ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-20A86892.config.json\\\"\")"
+2026-11-17T02:33:43Z [7,411ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-20A86892.config.json\\\"\")"
+2026-11-17T02:33:44Z [7,802ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-20A86892.config.json\\\"\")"
+2026-11-17T02:33:44Z [8,204ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-20A86892.config.json\\\"\")"
+2026-11-17T02:33:44Z [8,614ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-20A86892.config.json\\\"\")"
+2026-11-17T02:33:45Z [9,036ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-20A86892.config.json\\\"\")"
+2026-11-17T02:33:45Z [9,468ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-20A86892.config.json\\\"\")"
+2026-11-17T02:33:46Z [9,910ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-20A86892.config.json\\\"\")"
+2026-11-17T02:33:47Z [10,767ms] [Warning] [omni.usd_config.extension] Enable omni.materialx.libs extension to use MaterialX
+2026-11-17T02:33:47Z [10,817ms] [Warning] [omni.platforminfo.plugin] failed to open the default display.  Can't verify X Server version.
+2026-11-17T02:33:51Z [15,059ms] [Warning] [isaaclab_physx.physics.physx_manager] TGS solver with enable_external_forces_every_iteration=False may cause noisy velocities.
+2026-11-17T02:34:12Z [36,077ms] [Warning] [usdrt.population.plugin] Last global time was not created. Did you call setEnableUsdNoticeHandling?
+[INFO] Using Python: "/opt/IsaacLab/_isaac_sim/python.sh"

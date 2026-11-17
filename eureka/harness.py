@@ -5,12 +5,14 @@
     python3 eureka/harness.py train  --run NAME --round R      # proxy PPO per candidate (GPU job)
     python3 eureka/harness.py select --run NAME                # best reward over the rounds (val only)
     python3 eureka/harness.py full   --run NAME                # winner at the stock env-step budget + eval
+    python3 eureka/harness.py stock  --run NAME [--mode full|proxy]  # stock reward, SAME trainer + PPO cfg
     python3 eureka/harness.py report --run NAME [--log]        # report.{json,md}; --log -> MLflow
     python3 eureka/harness.py status --run NAME
     python3 eureka/harness.py ledger [--primitive lift]
 
-Loop (8 candidates x 3 rounds): gen r1 -> train r1 -> gen r2 (reflection on r1's best) ->
-train r2 -> gen r3 -> train r3 -> select -> full -> report. Generation and PPO are separate
+Loop (8 candidates x 3 rounds): gen r1 -> train r1 -> gen r2 (reflection on r1's best plus
+a table of ALL r1 candidates) -> train r2 -> gen r3 -> train r3 -> select -> full [-> stock,
+the stock reward through the same trainer + PPO config] -> report. Generation and PPO are separate
 steps, never resident together (D2): ``train``/``full`` refuse while the local LLM on
 :8402 answers, ``gen`` refuses while an Isaac Lab container runs. Run ``train`` and
 ``full`` through ``robolab-job start <name> --gpu`` (which also stops the local LLM).
@@ -57,7 +59,10 @@ CONTAINER = "brainstack-eureka-train"
 STOCK = {"env_steps": 147_456_000, "num_envs": 4096, "num_steps_per_env": 24, "iterations": 1500,
          "seed": 42, "eval_seed": 1000, "eval_episodes": 50, "successes": 49,
          "success_rate": 0.98, "wilson95": [0.895, 0.996], "gpu_hours": 0.70,
-         "mlflow": "synergy/w1/franka-lift-stock / stock-ppo-seed42-t_f9cbc7ce"}
+         "mlflow": "synergy/w1/franka-lift-stock / stock-ppo-seed42-t_f9cbc7ce",
+         # rsl_rl default; the Eureka arms use "log" since t_3343dfcc (D13), so this row is NOT like
+         # for like with them: re-run the stock arm with `harness.py stock --run X --mode full`.
+         "ppo_std_type": "scalar"}
 VAL_SEED = 1_000_000          # synergy/splits.py seed_for("val", 0): fitness is val ONLY
 VAL_BLOCK = (1_000_000, 2_000_000)
 
@@ -128,6 +133,30 @@ def git_commit() -> str:
         return "unknown"
 
 
+# A PPO run that dies of numerical divergence (not of the reward code raising): rsl_rl's
+# scalar std went below 0 (lift-r1c, 7/16 candidates), or NaN reached the env/policy outputs
+# (rsl_rl check_for_nan, torch's Normal on a NaN loc/scale).
+DIVERGENCE_PATTERNS = (
+    re.compile(r"normal expects all elements of std >= 0"),
+    re.compile(r"returned by the environment contains? NaN values"),
+    re.compile(r"Expected parameter (loc|scale) .* found invalid values"),
+)
+ITERATION_LINE = re.compile(r"Learning iteration\s+(\d+)/(\d+)")
+
+
+def divergence_iteration(out: str) -> int | None:
+    """The PPO iteration a diverged run died in (0-based, rsl_rl's numbering), else None.
+
+    rsl_rl logs "Learning iteration k/N" after iteration k completed, so the run died in the
+    iteration after the last logged one (0 if none was logged)."""
+    fails = re.findall(r"^EUREKA_TRAIN_FAIL: (.*)$", out, re.M)
+    text = fails[-1] if fails else out[-20000:]
+    if not any(p.search(text) for p in DIVERGENCE_PATTERNS):
+        return None
+    done = [int(m.group(1)) for m in ITERATION_LINE.finditer(out)]
+    return done[-1] + 1 if done else 0
+
+
 def parse_train_output(rc: int, out: str) -> dict:
     res = None
     for line in out.splitlines():
@@ -136,12 +165,35 @@ def parse_train_output(rc: int, out: str) -> dict:
     if rc == 0 and res is not None and re.search(r"^EUREKA_TRAIN_OK", out, re.M):
         return res
     fails = re.findall(r"^EUREKA_TRAIN_FAIL: (.*)$", out, re.M)
+    it = divergence_iteration(out)
+    if it is not None:
+        detail = fails[-1] if fails else " / ".join(out.strip().splitlines()[-5:])
+        return {"ok": False, "status": "diverged", "error": f"diverged at iteration {it}",
+                "diverged_at_iteration": it, "detail": detail[:2000]}
     if fails:
         return {"ok": False, "error": fails[-1]}
     if rc == 124:
         return {"ok": False, "error": "timed out (proxy wall-clock cap)"}
     tail = " / ".join(out.strip().splitlines()[-5:])
     return {"ok": False, "error": f"exit {rc}, no EUREKA_TRAIN_OK marker; tail: {tail}"}
+
+
+def candidate_status(cand: dict, res: dict | None) -> str:
+    """ok | diverged | code error | timed out | failed | untrained — the reflection table's status."""
+    if not cand.get("valid", True):
+        return "code error"
+    if res is None:
+        return "untrained"
+    if res.get("ok"):
+        return "ok"
+    err = res.get("error") or ""
+    if res.get("status") == "diverged" or err.startswith("diverged at iteration"):
+        return "diverged"
+    if err.startswith(("runtime:", "invalid:", "static check:")):
+        return "code error"
+    if err.startswith("timed out"):
+        return "timed out"
+    return "failed"
 
 
 def rank_key(res: dict, index: int):
@@ -259,7 +311,8 @@ class Harness:
             src = best["best"] if best.get("best") is not None else best["feedback_from"]
             d = self.round_dir(r - 1) / f"cand_{src}"
             messages = prompts.reflection_messages(self.primitive, (d / "response.txt").read_text(),
-                                                   self._read(d / "result.json"))
+                                                   self._read(d / "result.json"),
+                                                   round_table=self.round_table(r - 1))
         llm.check_outbound(messages)        # rule 7 / rule 4, also for cache hits
         rd = self.round_dir(r)
         self._write(rd / "prompt.json", messages)
@@ -332,14 +385,31 @@ class Harness:
         self._write(rd / "generation.json", summary)
         return summary
 
+    def round_table(self, r: int) -> list[dict]:
+        """One row per candidate of round r (all of them, not only the best) for the reflection."""
+        rows = []
+        for i, d, c in self._candidates(r):
+            rp = d / "result.json"
+            res = self._read(rp) if rp.exists() else None
+            row = {"index": i, "reward_sha256": c.get("reward_sha256"), "status": candidate_status(c, res)}
+            if row["status"] == "diverged":
+                row["diverged_at_iteration"] = res.get("diverged_at_iteration")
+            if res and res.get("ok"):
+                v = res["val"]
+                row.update({k: v.get(k) for k in ("successes", "episodes", "success_rate", "ever_at_height",
+                                                   "height_err_median", "early_done", "ever_near", "ever_held")})
+            rows.append(row)
+        return rows
+
     def missing_candidates(self, r: int) -> list[int]:
         P = self.run_json()["params"]
         have = {i for i, _, _ in self._candidates(r)}
         return [i for i in range(P["samples"]) if i not in have]
 
     # ------------------------------------------------------------------ train
-    def train_argv(self, reward_host: Path, sha: str, mode: str, iterations: int, num_envs: int,
+    def train_argv(self, reward_host: Path | None, sha: str | None, mode: str, iterations: int, num_envs: int,
                    seed: int, val_seed: int, log_dir: str, stats_points: int) -> list[str]:
+        """reward_host None = the stock arm (--stock-reward): same trainer, same agent config."""
         args = ["docker", "run", "--rm", "--platform", "linux/amd64", "--gpus", "all",
                 "--shm-size", "16g", "--name", CONTAINER,
                 "-e", "ACCEPT_EULA=Y", "-e", "PRIVACY_CONSENT=Y", "-e", "OMNI_KIT_ACCEPT_EULA=YES",
@@ -349,9 +419,10 @@ class Harness:
         for c in _caches():
             args += ["-v", c]
         args += [self.image, "/opt/brainstack-tree/eureka/isaac_reward_train.py", "--headless",
-                 "--task", prompts.PRIMITIVES[self.primitive]["task"],
-                 "--reward-file", self.to_container(reward_host), "--expect-sha256", sha,
-                 "--mode", mode, "--num_envs", str(num_envs), "--max_iterations", str(iterations),
+                 "--task", prompts.PRIMITIVES[self.primitive]["task"]]
+        args += (["--stock-reward"] if reward_host is None else
+                 ["--reward-file", self.to_container(reward_host), "--expect-sha256", sha])
+        args += ["--mode", mode, "--num_envs", str(num_envs), "--max_iterations", str(iterations),
                  "--seed", str(seed), "--val-seed", str(val_seed), "--log-dir", log_dir,
                  "--stats-points", str(stats_points)]
         return args
@@ -421,12 +492,15 @@ class Harness:
             res = self._read(rp) if rp.exists() else None
             row = {"index": i, "reward_sha256": c["reward_sha256"], "cache_key": c["cache_key"],
                    "valid": c["valid"], "trained": res is not None,
-                   "ok": bool(res and res.get("ok")), "error": (res or {}).get("error")}
+                   "ok": bool(res and res.get("ok")), "error": (res or {}).get("error"),
+                   "status": candidate_status(c, res)}
             if res and res.get("ok"):
                 v = res["val"]
                 row.update({"val_success_rate": v["success_rate"], "val_successes": v["successes"],
                             "val_episodes": v["episodes"], "val_wilson95": v["wilson95"],
-                            "val_height_err_median": v.get("height_err_median")})
+                            "val_height_err_median": v.get("height_err_median"),
+                            "val_ever_near": v.get("ever_near"), "val_ever_held": v.get("ever_held"),
+                            "ppo_std_type": (res.get("ppo") or {}).get("std_type")})
                 ok.append((rank_key(res, i), i))
             rows.append(row)
         if any(not row["trained"] for row in rows):
@@ -476,39 +550,74 @@ class Harness:
         reward = self.round_dir(w["round"]) / f"cand_{w['index']}" / "reward.py"
         if sha256_text(reward.read_text()) != w["reward_sha256"]:
             raise Precondition(f"{reward} no longer matches the winner's sha256")
+        return self._full_arm(P, reward, w["reward_sha256"], "full", {"winner": w}, dry_run)
+
+    def stock(self, mode: str = "full", dry_run: bool = False) -> dict:
+        """The stock-reward arm through the SAME trainer and agent config as the candidates
+        (isaac_reward_train.py --stock-reward; DECISIONS.md D13), so the H3 equal-env-steps
+        comparison is like for like. proxy = the candidates' proxy budget + val fitness
+        (control, stock_proxy.json); full = the stock env-step budget + the stock eval
+        protocol, exactly as ``full`` does for the winner (stock_full.json)."""
+        P = self.run_json()["params"]
+        if mode == "full":
+            return self._full_arm(P, None, None, "stock_full", {"arm": "stock-reward"}, dry_run)
+        if mode != "proxy":
+            raise Precondition(f"stock --mode must be proxy or full, not {mode!r}")
         stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-        argv = self.train_argv(reward, w["reward_sha256"], "full", STOCK["iterations"], STOCK["num_envs"],
-                               STOCK["seed"], P["val_seed"], f"/eureka/ppo/{self.run}/full_{stamp}",
+        argv = self.train_argv(None, None, "proxy", P["proxy_iterations"], P["num_envs"], P["seed"],
+                               P["val_seed"], f"/eureka/ppo/{self.run}/stock_proxy_{stamp}", P["stats_points"])
+        if dry_run:
+            print("dry run: " + " ".join(argv))
+            return {"argv": argv}
+        self._gpu_preflight(P, self._proxy_estimate(P), "stock-reward proxy PPO", "stock proxy")
+        with self.ledger.unit(self.primitive, self.run, "proxy", "stock_proxy", note="stock"):
+            rc, out = self.runner(argv, P["proxy_timeout_s"],
+                                  self.repo / "logs" / "eureka" / self.run / "stock_proxy.log")
+        result = {"arm": "stock-reward", "train": parse_train_output(rc, out)}
+        self._write(self.run_dir / "stock_proxy.json", result)
+        if not result["train"].get("ok"):
+            raise RuntimeError(f"stock proxy run failed: {result['train'].get('error')}")
+        return result
+
+    def _gpu_preflight(self, P: dict, estimate_h: float, what: str, where: str) -> None:
+        if self.probes["llm_resident"]():
+            raise Precondition(f"the local LLM on :8402 is resident: run {where} through `robolab-job ... --gpu` (D2)")
+        try:
+            accounting.check_budget(self.ledger, self.primitive, estimate_h, P["cap_gpu_hours"], what=what)
+        except accounting.BudgetExceeded as exc:
+            self._budget_stop(exc, where)
+            raise
+
+    def _full_arm(self, P: dict, reward: Path | None, sha: str | None, name: str, head: dict,
+                  dry_run: bool) -> dict:
+        """Train at the stock env-step budget, then ``make isaaclab.eval`` (seed 1000 x 50);
+        writes <name>.json. reward None = the stock reward."""
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        argv = self.train_argv(reward, sha, "full", STOCK["iterations"], STOCK["num_envs"],
+                               STOCK["seed"], P["val_seed"], f"/eureka/ppo/{self.run}/{name}_{stamp}",
                                P["stats_points"])
         if dry_run:
             print("dry run: " + " ".join(argv))
             return {"argv": argv}
-        if self.probes["llm_resident"]():
-            raise Precondition("the local LLM on :8402 is resident: run full through `robolab-job ... --gpu` (D2)")
-        try:
-            accounting.check_budget(self.ledger, self.primitive, P["full_estimate_h"] + P["eval_estimate_h"],
-                                    P["cap_gpu_hours"], what="winner full run + eval")
-        except accounting.BudgetExceeded as exc:
-            self._budget_stop(exc, "full run")
-            raise
+        self._gpu_preflight(P, P["full_estimate_h"] + P["eval_estimate_h"], f"{name} run + eval", f"{name} run")
         logs = self.repo / "logs" / "eureka" / self.run
-        with self.ledger.unit(self.primitive, self.run, "full", "full", note=w["reward_sha256"]):
-            rc, out = self.runner(argv, P["full_timeout_s"], logs / "full.log")
+        with self.ledger.unit(self.primitive, self.run, "full", name, note=sha or "stock"):
+            rc, out = self.runner(argv, P["full_timeout_s"], logs / f"{name}.log")
         train = parse_train_output(rc, out)
-        result = {"winner": w, "train": train, "eval": None}
+        result = {**head, "train": train, "eval": None}
         if not train.get("ok"):
-            self._write(self.run_dir / "full.json", result)
-            raise RuntimeError(f"full run failed: {train.get('error')}")
+            self._write(self.run_dir / f"{name}.json", result)
+            raise RuntimeError(f"{name} run failed: {train.get('error')}")
         if train["env_steps"] != STOCK["env_steps"]:
-            raise RuntimeError(f"full run did {train['env_steps']} env steps, stock did {STOCK['env_steps']}")
+            raise RuntimeError(f"{name} run did {train['env_steps']} env steps, stock did {STOCK['env_steps']}")
         ckpt_host = self.from_container(train["checkpoint"])
         ckpt = self.to_checkpoints(ckpt_host)
         out_json = ckpt.rsplit("/", 1)[0] + f"/eval_{Path(ckpt).stem}_seed{STOCK['eval_seed']}_n{STOCK['eval_episodes']}.json"
         eval_argv = ["bash", str(self.repo / "scripts" / "isaaclab.sh"), "eval", "--checkpoint", ckpt,
                      "--episodes", str(STOCK["eval_episodes"]), "--seed", str(STOCK["eval_seed"]),
                      "--out", out_json]
-        with self.ledger.unit(self.primitive, self.run, "eval", "full_eval", note=ckpt):
-            rc, out = self.runner(eval_argv, P["eval_timeout_s"], logs / "full_eval.log")
+        with self.ledger.unit(self.primitive, self.run, "eval", f"{name}_eval", note=ckpt):
+            rc, out = self.runner(eval_argv, P["eval_timeout_s"], logs / f"{name}_eval.log")
         summ = None
         for line in out.splitlines():
             if line.startswith("ISAACLAB_EVAL_SUMMARY: "):
@@ -517,9 +626,9 @@ class Harness:
             summ.pop("per_episode", None)
         result["eval"] = summ
         result["eval_ok"] = rc == 0 and summ is not None
-        self._write(self.run_dir / "full.json", result)
+        self._write(self.run_dir / f"{name}.json", result)
         if not result["eval_ok"]:
-            raise RuntimeError(f"eval of {ckpt} failed (exit {rc}); see {logs / 'full_eval.log'}")
+            raise RuntimeError(f"eval of {ckpt} failed (exit {rc}); see {logs / f'{name}_eval.log'}")
         return result
 
     # ------------------------------------------------------------------ report
@@ -536,6 +645,11 @@ class Harness:
         wp, fp = self.run_dir / "winner.json", self.run_dir / "full.json"
         winner = self._read(wp) if wp.exists() else None
         full = self._read(fp) if fp.exists() else None
+        stock_run = {m: self._read(self.run_dir / f"stock_{m}.json") for m in ("proxy", "full")
+                     if (self.run_dir / f"stock_{m}.json").exists()}
+        eureka_std = ((full or {}).get("train") or {}).get("ppo", {}).get("std_type")
+        stock_std = ((stock_run.get("full") or {}).get("train") or {}).get("ppo", {}).get("std_type") \
+            if stock_run.get("full", {}).get("eval_ok") else STOCK["ppo_std_type"]
         rep = {
             "run": self.run, "primitive": self.primitive, "task": rj["task"],
             "experiment": EXPERIMENT.format(primitive=self.primitive),
@@ -552,6 +666,9 @@ class Harness:
             "budget_stop": self._read(self.run_dir / "budget_stop.json")
             if (self.run_dir / "budget_stop.json").exists() else None,
             "stock_arm": STOCK,
+            "stock_arm_this_run": stock_run or None,
+            "ppo_std_type": {"eureka_full": eureka_std, "stock_compared": stock_std,
+                             "like_for_like": eureka_std is not None and eureka_std == stock_std},
         }
         self._write(self.run_dir / "report.json", rep)
         self._write(self.run_dir / "report.md", render_md(rep))
@@ -621,11 +738,12 @@ def render_md(rep: dict) -> str:
         L += [f"**BUDGET STOP**: {rep['budget_stop']['message']}", ""]
     for rd in rep["rounds"]:
         L += [f"## Round {rd['round']} (best: {rd.get('best')})", "",
-              "| cand | reward sha256 | val success | error |", "|---|---|---|---|"]
+              "| cand | reward sha256 | status | val success | error |", "|---|---|---|---|---|"]
         for c in rd["candidates"]:
             vs = (f"{c['val_successes']}/{c['val_episodes']} = {c['val_success_rate']:.3f}"
                   if c.get("ok") else "—")
-            L.append(f"| {c['index']} | `{(c['reward_sha256'] or '-')[:12]}` | {vs} | {(c.get('error') or '')[:80]} |")
+            L.append(f"| {c['index']} | `{(c['reward_sha256'] or '-')[:12]}` | {c.get('status', '')} | {vs} | "
+                     f"{(c.get('error') or '')[:80]} |")
         L.append("")
     w = rep.get("winner")
     if w:
@@ -637,9 +755,20 @@ def render_md(rep: dict) -> str:
         L += [f"## Full run at {full['train']['env_steps']:,} env steps (stock arm: {STOCK['env_steps']:,})", "",
               f"- Eureka reward: {ev['successes']}/{ev['episodes']} = {ev['success_rate']:.2f}, "
               f"Wilson 95% [{ev['wilson95'][0]:.3f}, {ev['wilson95'][1]:.3f}] (eval seed {STOCK['eval_seed']})",
-              f"- stock reward: {STOCK['successes']}/{STOCK['eval_episodes']} = {STOCK['success_rate']:.2f}, "
-              f"Wilson 95% [{STOCK['wilson95'][0]}, {STOCK['wilson95'][1]}] ({STOCK['mlflow']})",
+              f"- stock reward (std_type {STOCK['ppo_std_type']}): {STOCK['successes']}/{STOCK['eval_episodes']} = "
+              f"{STOCK['success_rate']:.2f}, Wilson 95% [{STOCK['wilson95'][0]}, {STOCK['wilson95'][1]}] "
+              f"({STOCK['mlflow']})",
               f"- checkpoint: `{full['train']['checkpoint']}`", ""]
+    sf = (rep.get("stock_arm_this_run") or {}).get("full") or {}
+    if sf.get("eval"):
+        ev = sf["eval"]
+        L += [f"- stock reward through the Eureka trainer (this run, std_type "
+              f"{sf['train'].get('ppo', {}).get('std_type')}): {ev['successes']}/{ev['episodes']} = "
+              f"{ev['success_rate']:.2f}, Wilson 95% [{ev['wilson95'][0]:.3f}, {ev['wilson95'][1]:.3f}]", ""]
+    pst = rep.get("ppo_std_type") or {}
+    if full.get("eval") and not pst.get("like_for_like"):
+        L += [f"**NOT like for like**: Eureka arm std_type {pst.get('eureka_full')} vs stock arm "
+              f"{pst.get('stock_compared')} — run `harness.py stock --run {rep['run']} --mode full`.", ""]
     return "\n".join(L) + "\n"
 
 
@@ -648,7 +777,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="eureka/harness.py", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("gen", "train", "select", "full", "report", "status"):
+    for name in ("gen", "train", "select", "full", "stock", "report", "status"):
         p = sub.add_parser(name)
         p.add_argument("--run", required=True)
         p.add_argument("--primitive", default="lift")
@@ -662,8 +791,10 @@ def main(argv=None) -> int:
             p.add_argument("--cap-gpu-hours", dest="cap_gpu_hours", type=float, default=None)
         if name == "train":
             p.add_argument("--only", type=int, default=None)
-        if name in ("train", "full"):
+        if name in ("train", "full", "stock"):
             p.add_argument("--dry-run", action="store_true")
+        if name == "stock":
+            p.add_argument("--mode", choices=("proxy", "full"), default="full")
         if name == "report":
             p.add_argument("--log", action="store_true", help="log to MLflow via scripts/track.sh")
             p.add_argument("--task-id", default=os.environ.get("EUREKA_TASK_ID"))
@@ -704,6 +835,11 @@ def main(argv=None) -> int:
             if not a.dry_run:
                 ev = out["eval"]
                 print(f"EUREKA_FULL_OK: {ev['successes']}/{ev['episodes']} Wilson95 {ev['wilson95']}")
+        elif a.cmd == "stock":
+            out = h.stock(mode=a.mode, dry_run=a.dry_run)
+            if not a.dry_run:
+                v = out["eval"] if a.mode == "full" else out["train"]["val"]
+                print(f"EUREKA_STOCK_OK: {a.mode} {v['successes']}/{v['episodes']} Wilson95 {v['wilson95']}")
         elif a.cmd == "report":
             rep = h.report()
             print((h.run_dir / "report.md").read_text())

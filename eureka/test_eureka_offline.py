@@ -400,8 +400,12 @@ class FakeRunner:
             return 0, "ISAACLAB_EVAL_SUMMARY: " + json.dumps(s) + "\nISAACLAB_EVAL_OK: 47/50\n"
         a = dict(zip(argv[::1], argv[1::1]))
         mode = a["--mode"]
-        code = self.h.from_container(a["--reward-file"]).read_text()
-        assert sha256_text(code) == a["--expect-sha256"]
+        if "--stock-reward" in argv:                    # the stock arm: no reward file at all
+            assert "--reward-file" not in argv and "--expect-sha256" not in argv
+            code = "stock precise"
+        else:
+            code = self.h.from_container(a["--reward-file"]).read_text()
+            assert sha256_text(code) == a["--expect-sha256"]
         self.clock.advance_h(self.full_h if mode == "full" else self.proxy_h)
         if "torch.log(speed * 0.0)" in code:
             return 1, "EUREKA_TRAIN_FAIL: runtime: RewardError: total reward is not finite (NaN or inf)\n"
@@ -416,9 +420,11 @@ class FakeRunner:
                                         for c in comps},
                          "total": {"series": [1.0, 2.0], "max": 2.0, "mean": 1.5, "min": 1.0},
                          "train_success": {"series": [0.0, rate], "max": rate, "mean": rate / 2, "min": 0.0}},
+               "ppo": {"std_type": "log", "init_std": 1.0},
                "val": {"split": "val", "seed": int(a["--val-seed"]), "episodes": n,
                        "successes": int(rate * n), "success_rate": int(rate * n) / n, "wilson95": [rate - 0.01, rate + 0.01],
-                       "height_err_median": 0.01, "early_done": 0, "ever_at_height": n // 2}}
+                       "height_err_median": 0.01, "early_done": 0, "ever_at_height": n // 2,
+                       "ever_near": 3 * n // 4, "ever_held": n // 2}}
         return 0, "noise\nEUREKA_TRAIN_RESULT: " + json.dumps(res) + "\nEUREKA_TRAIN_OK: val\n"
 
 
@@ -597,6 +603,137 @@ def test_parse_train_output():
     assert "invalid" in harness.parse_train_output(1, "EUREKA_TRAIN_FAIL: invalid: bad\n")["error"]
     assert "timed out" in harness.parse_train_output(124, "")["error"]
     assert "exit 139" in harness.parse_train_output(139, "Segmentation fault\n")["error"]
+
+
+TRAIN_LOGS = HERE / "fixtures" / "train_logs"
+
+
+def test_a_diverged_ppo_run_is_recorded_as_diverged_at_its_iteration():
+    # Real lift-r1c r2 c1 log (trimmed): rsl_rl's scalar std went < 0 after iteration 160 had been logged.
+    out = (TRAIN_LOGS / "diverged_std_lift-r1c_r2_c1.log").read_text()
+    res = harness.parse_train_output(1, out)
+    assert res["ok"] is False and res["error"] == "diverged at iteration 161", res
+    assert res["status"] == "diverged" and res["diverged_at_iteration"] == 161
+    assert "std >= 0.0" in res["detail"]
+    assert harness.candidate_status({"valid": True}, res) == "diverged"
+    # NaN from the env (rsl_rl check_for_nan), no iteration logged yet -> iteration 0
+    nan = ("EUREKA_TRAIN_FAIL: runtime: ValueError: The observation group 'policy' returned by the "
+           "environment contains NaN values. This usually indicates ...\n")
+    assert harness.parse_train_output(1, nan)["error"] == "diverged at iteration 0"
+    # a reward-code crash is NOT a divergence (real lift-r1c r1 c6 log)
+    code = harness.parse_train_output(1, (TRAIN_LOGS / "code_error_lift-r1c_r1_c6.log").read_text())
+    assert code["error"].startswith("runtime: NotImplementedError") and "status" not in code, code
+    assert harness.candidate_status({"valid": True}, code) == "code error"
+    assert harness.candidate_status({"valid": False}, None) == "code error"
+    assert harness.candidate_status({"valid": True}, {"ok": False, "error": "timed out (proxy wall-clock cap)"}) \
+        == "timed out"
+
+
+def test_agent_cfg_std_cannot_go_negative_on_both_arms():
+    import importlib
+    from types import SimpleNamespace as NS
+
+    m = importlib.import_module("eureka.isaac_reward_train")
+    # the stock LiftCubePPORunnerCfg after handle_deprecated_rsl_rl_cfg: GaussianDistribution, scalar std
+    cfg = NS(actor=NS(distribution_cfg=NS(class_name="GaussianDistribution", init_std=1.0, std_type="scalar")),
+             max_iterations=1500, seed=0)
+    out = m.configure_agent(cfg, 750, 42)
+    assert out.actor.distribution_cfg.std_type == "log", "PPO std must be log-parameterised (exp > 0)"
+    assert (out.max_iterations, out.seed) == (750, 42)
+    assert m.ppo_summary(out) == {"std_type": "log", "init_std": 1.0}
+    raises(RuntimeError, m.configure_agent, NS(actor=NS(distribution_cfg=None)), 1, 0)
+    # both arms go through the same trainer + configure_agent: the stock arm only swaps the reward
+    src = (HERE / "isaac_reward_train.py").read_text()
+    assert src.count("= configure_agent(agent_cfg") == 1 and "--stock-reward" in src
+
+
+def _round_with_eight_mixed_results(h):
+    """Round 1 of 8 fixture candidates (3 fail the static check), results written by hand:
+    2 ok, 2 diverged (real r2_c1 log), 1 runtime code error (real r1_c6 log)."""
+    div = harness.parse_train_output(1, (TRAIN_LOGS / "diverged_std_lift-r1c_r2_c1.log").read_text())
+    code = harness.parse_train_output(1, (TRAIN_LOGS / "code_error_lift-r1c_r1_c6.log").read_text())
+
+    def ok(succ, near, held, err):
+        return {"ok": True, "iterations": 750, "env_steps": 73_728_000, "ppo": {"std_type": "log"},
+                "stats": {"components": {"reach": {"series": [0.1, 0.2], "max": 0.2, "mean": 0.15, "min": 0.1}},
+                          "total": {"series": [1.0, 2.0], "max": 2.0, "mean": 1.5, "min": 1.0}},
+                "val": {"episodes": 4096, "successes": succ, "success_rate": succ / 4096, "wilson95": [0.0, 0.01],
+                        "ever_at_height": 2 * succ, "height_err_median": err, "early_done": 5,
+                        "ever_near": near, "ever_held": held}}
+    plan = {}
+    valid = [i for i, _, c in h._candidates(1) if c["valid"]]
+    invalid = [i for i, _, c in h._candidates(1) if not c["valid"]]
+    assert len(valid) == 5 and len(invalid) == 3, (valid, invalid)
+    plan[valid[0]] = ok(12, 3000, 400, 0.21)
+    plan[valid[1]] = ok(0, 1024, 0, 0.354)
+    plan[valid[2]] = dict(div)
+    plan[valid[3]] = dict(div, error="diverged at iteration 42", diverged_at_iteration=42)
+    plan[valid[4]] = code
+    for i in invalid:
+        c = json.loads((h.round_dir(1) / f"cand_{i}" / "candidate.json").read_text())
+        plan[i] = {"ok": False, "error": "static check: " + "; ".join(c["errors"]), "gpu_s": 0.0}
+    for i, res in plan.items():
+        (h.round_dir(1) / f"cand_{i}" / "result.json").write_text(json.dumps(res))
+    return valid, invalid
+
+
+def test_round_2_prompt_tabulates_every_round_1_candidate_with_stage_diagnostics():
+    with tempfile.TemporaryDirectory() as d:
+        h, runner, _ = make_harness(d)
+        cfg = fixture_cfg()
+        h.gen(1, cfg, {"proxy_iterations": 10})
+        valid, invalid = _round_with_eight_mixed_results(h)
+        s1 = h._summarize_round(1)
+        assert s1["complete"] and s1["best"] == valid[0]
+        assert [c["status"] for c in s1["candidates"]].count("diverged") == 2
+        h.gen(2, cfg)                                         # runs llm.check_outbound on the prompt
+        user = json.loads((h.round_dir(2) / "prompt.json").read_text())[-1]["content"]
+        llm.check_outbound([{"role": "user", "content": user}])
+        rows = [ln for ln in user.splitlines() if ln.startswith("| ") and not ln.startswith("| #")]
+        assert len(rows) == 8, rows                            # one row per candidate, not only the best
+        for i in range(8):
+            cj = json.loads((h.round_dir(1) / f"cand_{i}" / "candidate.json").read_text())
+            sha = (cj["reward_sha256"] or "-")[:12]
+            assert any(r.startswith(f"| {i} | {sha} |") for r in rows), (i, sha)
+        by = {int(r.split("|")[1]): r for r in rows}
+        assert "| ok | 12/4096 |" in by[valid[0]] and "73.2% (3000/4096)" in by[valid[0]]
+        assert "diverged at iteration 161" in by[valid[2]] and "diverged at iteration 42" in by[valid[3]]
+        assert "| code error |" in by[valid[4]] and all("| code error |" in by[i] for i in invalid)
+        assert "statuses: code error 4, diverged 2, ok 2" in user
+        assert "0.354" in by[valid[1]]
+        # stage diagnostics for the candidate whose code is shown (state at every step, not only the end)
+        assert "stage reach: the gripper tool centre point came within 2 cm" in user
+        assert "stage grasp: the cube was held" in user and "9.8% (400/4096)" in user
+        assert "/home/" not in user and "val" not in user.split()
+
+
+def test_the_stock_arm_uses_the_same_trainer_argv_and_is_compared_like_for_like():
+    with tempfile.TemporaryDirectory() as d:
+        h, runner, _ = make_harness(d)
+        h.gen(1, fixture_cfg(), {"rounds": 1, "proxy_iterations": 10})
+        h.train(1)
+        cand = runner.calls[-1]
+        sp = h.stock("proxy", dry_run=True)["argv"]
+        assert "--stock-reward" in sp and "--reward-file" not in sp
+
+        def tail(a):
+            return [x for x in a[a.index("--mode"):] if "/eureka/ppo/" not in x]
+        assert tail(sp) == tail(cand)                         # identical budget, seeds, val seed
+        h.select()
+        h.full()
+        rep = h.report()
+        assert rep["ppo_std_type"] == {"eureka_full": "log", "stock_compared": "scalar", "like_for_like": False}
+        assert "NOT like for like" in (h.run_dir / "report.md").read_text()
+        st = h.stock("full")
+        fa = runner.calls[-2]
+        assert "--stock-reward" in fa and fa[fa.index("--max_iterations") + 1] == "1500" and st["eval_ok"]
+        assert json.loads((h.run_dir / "stock_full.json").read_text())["train"]["ppo"]["std_type"] == "log"
+        rep = h.report()
+        assert rep["ppo_std_type"]["like_for_like"] is True
+        assert "NOT like for like" not in (h.run_dir / "report.md").read_text()
+        units = [e["unit"] for e in h.ledger.entries("lift")]
+        assert {"stock_full", "stock_full_eval"} <= set(units)
+        raises(harness.Precondition, h.stock, "huge")
 
 
 def test_wrapper_targets_and_cli_exit_codes():
@@ -798,6 +935,7 @@ def test_a_dropped_cube_with_a_new_goal_scores_as_a_failure_not_a_broken_run():
     v = _run_val(torch, _FakeLiftEnv(torch, drop=1))
     assert v["episodes"] == 4 and v["successes"] == 2 and v["early_done"] == 1, v
     assert v["split"] == "val" and v["seed"] == harness.VAL_SEED and v["scored_at_step"] == 19
+    assert (v["ever_near"], v["ever_held"]) == (3, 3), v      # envs 0, 3 + env 1 before its drop; env 2 never
     v0 = _run_val(torch, _FakeLiftEnv(torch, drop=None))                     # nobody drops: same 2/4
     assert v0["successes"] == 2 and v0["early_done"] == 0
 
@@ -825,6 +963,47 @@ def test_collect_episodes_records_each_episode_against_its_own_goal():
     all_early = lift_eval.collect_episodes(obj, obj, goal0, goal, torch.ones(3, dtype=torch.bool),
                                            torch.zeros(3, dtype=torch.bool))
     assert lift_eval.score(all_early)["successes"] == 0
+
+
+def test_the_real_stock_agent_cfg_becomes_log_std_and_its_std_stays_positive():
+    torch = _torch()
+    import importlib
+    import importlib.metadata as md
+
+    try:
+        from isaaclab_rl.rsl_rl import handle_deprecated_rsl_rl_cfg
+        from isaaclab_tasks.manager_based.manipulation.lift.config.franka.agents.rsl_rl_ppo_cfg import (
+            LiftCubePPORunnerCfg)
+        from rsl_rl.modules.distribution import GaussianDistribution
+    except ImportError:
+        if REQUIRE_TORCH:
+            raise
+        raise Skip("isaaclab_rl / rsl_rl not installed here") from None
+    m = importlib.import_module("eureka.isaac_reward_train")
+    stock = handle_deprecated_rsl_rl_cfg(LiftCubePPORunnerCfg(), md.version("rsl-rl-lib"))
+    assert stock.actor.distribution_cfg.std_type == "scalar"          # rsl_rl's default: the lift-r1c failure
+    cfg = m.configure_agent(handle_deprecated_rsl_rl_cfg(LiftCubePPORunnerCfg(), md.version("rsl-rl-lib")), 750, 42)
+    dist_cfg = cfg.to_dict()["actor"]["distribution_cfg"]
+    assert dist_cfg["std_type"] == "log", dist_cfg
+    kw = {k: v for k, v in dist_cfg.items() if k != "class_name"}
+    for std_type, positive in ((dist_cfg["std_type"], True), ("scalar", False)):
+        dist = GaussianDistribution(8, **dict(kw, std_type=std_type))
+        with torch.no_grad():
+            for p in dist.parameters():
+                p.sub_(5.0)                                   # a large PPO step against the std
+        dist.update(torch.zeros(4, 8))
+        assert bool((dist._distribution.scale > 0).all()) is positive, std_type
+
+
+def test_stage_diagnostics_from_state():
+    torch = _torch()
+    from eureka import lift_state
+
+    obj = torch.tensor([[0.5, 0.0, 0.10], [0.5, 0.0, 0.10], [0.5, 0.0, 0.06], [0.5, 0.0, 0.10]])
+    ee = obj + torch.tensor([[0.0, 0.0, 0.01], [0.0, 0.0, 0.04], [0.0, 0.0, 0.01], [0.0, 0.0, 0.2]])
+    near, held = lift_state.stages(obj, ee, torch.full((4,), 0.055))
+    assert near.tolist() == [True, False, True, False]
+    assert held.tolist() == [True, True, False, False]       # env 2 is on the table; env 3 not held
 
 
 def test_isaac_trainer_imports_without_kit_and_pins_the_val_block():

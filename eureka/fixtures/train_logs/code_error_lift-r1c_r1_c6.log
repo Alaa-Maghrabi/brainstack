@@ -1,0 +1,45 @@
+[WARNING] _isaac_sim is present but _isaac_sim/setup_conda_env.sh is missing; Isaac Sim env vars not exported.
+[WARNING] Re-extract the Isaac Sim binary zip if you intend to use the bundled binary.
+The '--headless' CLI argument is deprecated. Omit '--viz' for default headless. If config visualizers are enabled and you want to force headless, use '--viz none'.
+    obs, rewards, dones, extras = self.env.step(actions.to(self.env.device))
+                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/IsaacLab/source/isaaclab_rl/isaaclab_rl/rsl_rl/vecenv_wrapper.py", line 185, in step
+    obs_dict, rew, terminated, truncated, extras = self.env.step(actions)
+                                                   ^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/IsaacLab/_isaac_sim/kit/python/lib/python3.12/site-packages/gymnasium/wrappers/common.py", line 393, in step
+    return super().step(action)
+           ^^^^^^^^^^^^^^^^^^^^
+  File "/opt/IsaacLab/_isaac_sim/kit/python/lib/python3.12/site-packages/gymnasium/core.py", line 327, in step
+    return self.env.step(action)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/IsaacLab/source/isaaclab/isaaclab/envs/manager_based_rl_env.py", line 240, in step
+    self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/IsaacLab/source/isaaclab/isaaclab/managers/reward_manager.py", line 150, in compute
+    value = term_cfg.func(self._env, **term_cfg.params) * term_cfg.weight * dt
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/brainstack-tree/eureka/isaac_reward_train.py", line 133, in eureka_reward
+    return recorder(lift_state.extract(env))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/brainstack-tree/eureka/stats.py", line 29, in __call__
+    out = self.fn(s)
+          ^^^^^^^^^^
+  File "<eureka-reward>", line 85, in compute_reward
+NotImplementedError: "bitwise_or_cuda" not implemented for 'Float'
+
+EUREKA_TRAIN_FAIL: runtime: NotImplementedError: "bitwise_or_cuda" not implemented for 'Float' |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ /   File "/opt/brainstack-tree/eureka/stats.py", line 29, in __call__ /     out = self.fn(s) /           ^^^^^^^^^^ /   File "<eureka-reward>", line 85, in compute_reward / NotImplementedError: "bitwise_or_cuda" not implemented for 'Float'
+2026-11-17T01:48:07Z [6,295ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-6E7C005A.config.json\\\"\")"
+2026-11-17T01:48:08Z [6,656ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-6E7C005A.config.json\\\"\")"
+2026-11-17T01:48:08Z [7,028ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-6E7C005A.config.json\\\"\")"
+2026-11-17T01:48:08Z [7,409ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-6E7C005A.config.json\\\"\")"
+2026-11-17T01:48:09Z [7,800ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-6E7C005A.config.json\\\"\")"
+2026-11-17T01:48:09Z [8,202ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-6E7C005A.config.json\\\"\")"
+2026-11-17T01:48:10Z [8,614ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-6E7C005A.config.json\\\"\")"
+2026-11-17T01:48:10Z [9,035ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-6E7C005A.config.json\\\"\")"
+2026-11-17T01:48:11Z [9,467ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-6E7C005A.config.json\\\"\")"
+2026-11-17T01:48:11Z [9,908ms] [Warning] [carb.omniclient.plugin]  139: OmniHub: ThreadId(02) Hub encountered error. Trying to reconnect to Hub. retry_reason="Hub failed to launch: Io(\"child exited with exit status: 1 without writing file \\\"/tmp/hub-isaac-sim-6E7C005A.config.json\\\"\")"
+2026-11-17T01:48:12Z [10,749ms] [Warning] [omni.usd_config.extension] Enable omni.materialx.libs extension to use MaterialX
+2026-11-17T01:48:12Z [10,798ms] [Warning] [omni.platforminfo.plugin] failed to open the default display.  Can't verify X Server version.
+2026-11-17T01:48:16Z [15,007ms] [Warning] [isaaclab_physx.physics.physx_manager] TGS solver with enable_external_forces_every_iteration=False may cause noisy velocities.
+2026-11-17T01:48:37Z [35,640ms] [Warning] [usdrt.population.plugin] Last global time was not created. Did you call setEnableUsdNoticeHandling?
+[INFO] Using Python: "/opt/IsaacLab/_isaac_sim/python.sh"

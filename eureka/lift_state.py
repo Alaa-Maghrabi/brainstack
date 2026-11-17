@@ -69,6 +69,18 @@ def extract(env) -> dict:
 # feedback (same definition as isaaclab/lift_eval.py, PLAN.md 4.3 #4).
 HEIGHT_TOL = 0.01
 HELD_TOL = 0.05
+REACH_TOL = 0.02    # stage diagnostic: the TCP came within 2 cm of the cube centre
+LIFT_MIN = 0.02     # "held" diagnostic counts only once the cube is >= 2 cm above its reset height
+
+
+def stages(object_pos, ee_pos, object_z0):
+    """(near, held), each (N,) bool, for the reflection's stage diagnostics (any frame, same
+    frame for all three): near = TCP within REACH_TOL of the cube centre; held = cube within
+    HELD_TOL of the TCP while at least LIFT_MIN above its height at reset (off the table)."""
+    dist = (object_pos - ee_pos).norm(dim=-1)
+    near = dist <= REACH_TOL
+    held = (dist <= HELD_TOL) & ((object_pos[:, 2] - object_z0) >= LIFT_MIN)
+    return near, held
 
 
 def success_now(s: dict):

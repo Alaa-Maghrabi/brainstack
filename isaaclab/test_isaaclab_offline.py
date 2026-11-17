@@ -200,6 +200,16 @@ class LiftEvalScoreTest(unittest.TestCase):
             lift_eval.collect_episodes(obj, obj, goal0, goal, torch.zeros(2, dtype=torch.bool),
                                        torch.zeros(2, dtype=torch.bool))
 
+    def test_checkpoint_std_type_follows_the_saved_actor(self):
+        # t_3343dfcc: Eureka arms train with std_type="log"; the stock run is "scalar". The
+        # eval's strict load needs the matching parameterisation, read from rsl_rl's own state dict.
+        from rsl_rl.modules.distribution import GaussianDistribution
+
+        for std_type in ("log", "scalar"):
+            sd = {f"distribution.{k}": v for k, v in GaussianDistribution(8, std_type=std_type).state_dict().items()}
+            self.assertEqual(lift_eval.checkpoint_std_type({"actor_state_dict": sd}), std_type)
+        self.assertIsNone(lift_eval.checkpoint_std_type({"actor_state_dict": {"mlp.0.weight": 0}}))
+
 
 if __name__ == "__main__":
     result = unittest.main(verbosity=0, exit=False).result

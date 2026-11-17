@@ -57,7 +57,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.build isaaclab.check isaaclab.train isaaclab.eval isaaclab.test isaaclab.shell \
         isaaclab.z1.test isaaclab.z1.reach \
         synergy.test synergy.gen \
-        eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.report eureka.status \
+        eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         tracking.build tracking.up tracking.down tracking.ping \
         tracking.milestones tracking.testrun
 
@@ -365,6 +365,9 @@ eureka.select: ## Eureka: best candidate over the rounds by val success — ARGS
 
 eureka.full: ## Eureka: winner at the stock 147,456,000 env steps + make isaaclab.eval (GPU job) — ARGS="--run NAME [--dry-run]"
 	ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) python3 eureka/harness.py full $(ARGS)
+
+eureka.stock: ## Eureka: the STOCK reward through the same trainer + PPO config as the candidates (H3 like for like, D13; GPU job) — ARGS="--run NAME [--mode full|proxy] [--dry-run]"
+	ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) python3 eureka/harness.py stock $(ARGS)
 
 eureka.report: ## Eureka: report.{json,md} (rounds, GPU-hours, cache hashes, success + Wilson); --log -> MLflow synergy/w2/eureka-lift — ARGS="--run NAME [--log]"
 	python3 eureka/harness.py report $(ARGS)

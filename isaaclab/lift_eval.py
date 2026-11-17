@@ -96,6 +96,18 @@ def score(episodes: list[dict], height_tol: float = HEIGHT_TOL, held_tol: float 
     }
 
 
+def checkpoint_std_type(saved: dict) -> str | None:
+    """rsl-rl-lib 5 GaussianDistribution std parameterisation stored in a checkpoint dict:
+    actor key ``distribution.log_std_param`` -> "log", ``distribution.std_param`` -> "scalar",
+    neither -> None (leave the task's config alone)."""
+    keys = list((saved.get("actor_state_dict") or {}).keys())
+    if any(k.endswith("log_std_param") for k in keys):
+        return "log"
+    if any(k.endswith("std_param") for k in keys):
+        return "scalar"
+    return None
+
+
 def collect_episodes(obj_w, ee_w, goal0, goal, early, ever) -> list[dict]:
     """Per-env episode dicts for ``score()`` from the last step's tensors (torch, at call time).
 
@@ -192,6 +204,11 @@ def _run(env_cfg, agent_cfg, args) -> int:
         env_cfg.sim.device = args.device
     agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, md.version("rsl-rl-lib"))
     agent_cfg.seed = args.seed
+    # The actor's std parameterisation must match the checkpoint's (strict load): the stock
+    # run used "scalar", Eureka runs (both arms) since t_3343dfcc use "log".
+    std_type = checkpoint_std_type(torch.load(args.checkpoint, map_location="cpu", weights_only=False))
+    if std_type is not None:
+        agent_cfg.actor.distribution_cfg.std_type = std_type
 
     env = gym.make(args.task, cfg=env_cfg)
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)  # resets once
