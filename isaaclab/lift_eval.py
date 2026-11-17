@@ -96,6 +96,42 @@ def score(episodes: list[dict], height_tol: float = HEIGHT_TOL, held_tol: float 
     }
 
 
+def collect_episodes(obj_w, ee_w, goal0, goal, early, ever) -> list[dict]:
+    """Per-env episode dicts for ``score()`` from the last step's tensors (torch, at call time).
+
+    obj_w, ee_w, goal0, goal: (N, 3) world positions (goal0 = each episode's goal at reset,
+    goal = the command now); early, ever: (N,) bool.
+
+    An env that ended early (cube dropped) auto-reset, so its final state AND its goal
+    already belong to a new episode: it is a failure (``early_done``) and is excluded from
+    the goal check. Only for an env that ran the whole horizon does a changed goal mean the
+    post-condition is ill-defined; that still raises. Every episode is recorded against its
+    own goal, ``goal0``. (Before t_4edc9cac fix round 2 one dropped cube raised for the
+    whole run: t_b3e588cb lift-r1b cand 2.)
+    """
+    import torch
+
+    obj_w, ee_w, goal0, goal, early, ever = (t.detach().cpu() for t in (obj_w, ee_w, goal0, goal, early, ever))
+    early, ever = early.bool(), ever.bool()
+    keep = ~early
+    if bool(keep.any()) and not torch.allclose(goal[keep], goal0[keep]):
+        moved = int(((goal[keep] - goal0[keep]).abs().amax(dim=-1) > 1e-5).sum())
+        raise RuntimeError(f"the goal was resampled mid-episode in {moved} env(s) that did not end early; "
+                           "the post-condition is ill-defined")
+    episodes = []
+    for i in range(goal0.shape[0]):
+        episodes.append({
+            "env": i,
+            "object_z": float(obj_w[i, 2]),
+            "goal_z": float(goal0[i, 2]),
+            "object_ee_dist": float(torch.linalg.norm(obj_w[i] - ee_w[i])),
+            "goal_dist": float(torch.linalg.norm(obj_w[i] - goal0[i])),
+            "early_done": bool(early[i]),
+            "ever_at_height": bool(ever[i]),
+        })
+    return episodes
+
+
 def _parse():
     from isaaclab_tasks.utils import add_launcher_args, setup_preset_cli
 
@@ -193,19 +229,7 @@ def _run(env_cfg, agent_cfg, args) -> int:
         obj_w = _t(obj.data.root_pos_w)[:, :3]
         ee_w = _t(ee.data.target_pos_w)[..., 0, :]
         goal = goal_w()
-    if not torch.allclose(goal, goal0):
-        raise RuntimeError("the goal was resampled mid-episode; the post-condition is ill-defined")
-    episodes = []
-    for i in range(n):
-        episodes.append({
-            "env": i,
-            "object_z": float(obj_w[i, 2]),
-            "goal_z": float(goal[i, 2]),
-            "object_ee_dist": float(torch.linalg.norm(obj_w[i] - ee_w[i])),
-            "goal_dist": float(torch.linalg.norm(obj_w[i] - goal[i])),
-            "early_done": bool(early[i]),
-            "ever_at_height": bool(ever[i]),
-        })
+    episodes = collect_episodes(obj_w, ee_w, goal0, goal, early, ever)
     summary = score(episodes)
     summary.update({
         "task": args.task,

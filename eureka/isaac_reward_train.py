@@ -213,17 +213,9 @@ def _evaluate_val(env, uenv, runner, val_seed: int, lift_eval) -> dict:
         obj_w = _t(obj.data.root_pos_w)[:, :3]
         ee_w = _t(ee.data.target_pos_w)[..., 0, :]
         goal = goal_w()
-    if not torch.allclose(goal, goal0):
-        raise RuntimeError("the goal was resampled mid-episode; the post-condition is ill-defined")
-    episodes = [{
-        "env": i,
-        "object_z": float(obj_w[i, 2]),
-        "goal_z": float(goal[i, 2]),
-        "object_ee_dist": float(torch.linalg.norm(obj_w[i] - ee_w[i])),
-        "goal_dist": float(torch.linalg.norm(obj_w[i] - goal[i])),
-        "early_done": bool(early[i]),
-        "ever_at_height": bool(ever[i]),
-    } for i in range(n)]
+    # Shared with make isaaclab.eval: a dropped cube (early end, auto-reset, new goal) is a
+    # failed episode, not a broken run; only a goal change on a full-length episode raises.
+    episodes = lift_eval.collect_episodes(obj_w, ee_w, goal0, goal, early, ever)
     summary = lift_eval.score(episodes)
     summary.pop("per_episode")
     summary.update({"split": "val", "seed": val_seed, "horizon_steps": horizon,

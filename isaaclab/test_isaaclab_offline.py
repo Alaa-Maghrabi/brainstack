@@ -173,6 +173,33 @@ class LiftEvalScoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             lift_eval.score([])
 
+    def test_a_dropped_cube_with_a_new_goal_is_a_failure_not_an_error(self):
+        # t_b3e588cb lift-r1b cand 2: an env that drops its cube ends early, auto-resets and
+        # gets a NEW goal; that used to raise "goal resampled" for the whole evaluation.
+        import torch
+
+        goal0 = torch.tensor([[0.5, 0.0, 0.30]] * 3)
+        goal = goal0.clone()
+        goal[1, 2] = 0.45
+        obj = torch.tensor([[0.5, 0.0, 0.302], [0.5, 0.0, 0.055], [0.5, 0.0, 0.30]])
+        early = torch.tensor([False, True, False])
+        eps = lift_eval.collect_episodes(obj, obj.clone(), goal0, goal, early, torch.zeros(3, dtype=torch.bool))
+        s = lift_eval.score(eps)
+        self.assertEqual([v["success"] for v in s["per_episode"]], [True, False, True])
+        self.assertEqual(s["early_done"], 1)
+        self.assertAlmostEqual(eps[1]["goal_z"], 0.30, places=5)   # scored against its own episode's goal
+
+    def test_a_goal_change_without_an_early_end_still_raises(self):
+        import torch
+
+        goal0 = torch.tensor([[0.5, 0.0, 0.30]] * 2)
+        goal = goal0.clone()
+        goal[0, 2] = 0.40
+        obj = goal0.clone()
+        with self.assertRaises(RuntimeError):
+            lift_eval.collect_episodes(obj, obj, goal0, goal, torch.zeros(2, dtype=torch.bool),
+                                       torch.zeros(2, dtype=torch.bool))
+
 
 if __name__ == "__main__":
     result = unittest.main(verbosity=0, exit=False).result

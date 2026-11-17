@@ -710,6 +710,123 @@ def test_lift_success_now_matches_lift_eval_tolerances():
     assert (lift_state.HEIGHT_TOL, lift_state.HELD_TOL) == (lift_eval.HEIGHT_TOL, lift_eval.HELD_TOL)
 
 
+class _FakeLiftEnv:
+    """Just enough of ManagerBasedRLEnv + RslRlVecEnvWrapper for _evaluate_val, on CPU.
+
+    4 envs, horizon 20. env 0 and 3 lift the cube to the goal and hold it; env 2 never lifts;
+    env ``drop`` drops its cube at step 10: done, auto-reset (cube back on the table) and a NEW
+    goal, like the real lift task. ``resample_without_done`` changes env 2's goal mid-episode
+    without an early end (the ill-defined case that must still raise).
+    """
+
+    def __init__(self, torch, drop=1, resample_without_done=False):
+        from types import SimpleNamespace as NS
+
+        self.t, self.n, self.max_episode_length, self.device = torch, 4, 20, "cpu"
+        self.num_envs = self.n
+        self.drop, self.resample = drop, resample_without_done
+        self.cmd = torch.tensor([[0.5, 0.0, 0.30]] * self.n)
+        self.obj = NS(data=NS(root_pos_w=torch.tensor([[0.5, 0.0, 0.055]] * self.n)))
+        self.ee = NS(data=NS(target_pos_w=self.obj.data.root_pos_w.clone()[:, None, :]))
+        robot = NS(data=NS(root_pos_w=torch.zeros(self.n, 3), root_quat_w=torch.tensor([[1.0, 0, 0, 0]] * self.n)))
+        self.scene = {"robot": robot, "object": self.obj, "ee_frame": self.ee}
+        self.command_manager = NS(get_command=lambda name: self.cmd)
+        self.episode_length_buf = torch.zeros(self.n, dtype=torch.long)
+        self.k = 0
+        self.unwrapped = self
+
+    def reset(self, seed=None):
+        self.k = 0
+        self.episode_length_buf.zero_()
+
+    def get_observations(self):
+        return self.t.zeros(self.n, 1)
+
+    def step(self, action):
+        t = self.t
+        self.k += 1
+        dones = t.zeros(self.n, dtype=t.bool)
+        pos = self.obj.data.root_pos_w
+        lifters = [0, 3] + ([self.drop] if self.drop is not None and self.k < 10 else [])
+        for i in lifters:
+            pos[i, 2] = min(self.cmd[i, 2].item(), pos[i, 2].item() + 0.05)
+        if self.k == 10 and self.drop is not None:
+            dones[self.drop] = True
+            pos[self.drop, 2] = 0.055                       # auto-reset: cube back on the table
+            self.cmd[self.drop, 2] = 0.45                   # and a new goal for the new episode
+        if self.resample and self.k == 12:
+            self.cmd[2, 2] = 0.40                            # no done: genuinely ill-defined
+        self.ee.data.target_pos_w = pos.clone()[:, None, :]
+        self.ee.data.target_pos_w[2, 0, 0] += 0.3            # env 2's gripper is far away
+        return self.get_observations(), t.zeros(self.n), dones, {}
+
+
+def _fake_isaaclab_math(torch):
+    import types
+
+    mods = {n: types.ModuleType(n) for n in ("isaaclab", "isaaclab.utils", "isaaclab.utils.math")}
+    mods["isaaclab.utils.math"].combine_frame_transforms = lambda p, q, x: (p + x, q)
+    return mods
+
+
+def _run_val(torch, env):
+    import importlib
+    from types import SimpleNamespace as NS
+
+    m = importlib.import_module("eureka.isaac_reward_train")
+    import lift_eval                                   # the tree copy (the trainer put isaaclab/ on sys.path)
+
+    saved = {k: sys.modules.get(k) for k in ("isaaclab", "isaaclab.utils", "isaaclab.utils.math")}
+    sys.modules.update(_fake_isaaclab_math(torch))
+    try:
+        pol = lambda obs: torch.zeros(4, 8)            # noqa: E731
+        pol.reset = lambda dones: None
+        runner = NS(get_inference_policy=lambda device: pol)
+        return m._evaluate_val(env, env, runner, harness.VAL_SEED, lift_eval)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_a_dropped_cube_with_a_new_goal_scores_as_a_failure_not_a_broken_run():
+    torch = _torch()
+    # lift-r1b cand 2 (t_b3e588cb): ~0.45% of val episodes dropped the cube, the auto-reset gave
+    # them a new goal, and the whole candidate was discarded. Now that env is just a failure.
+    v = _run_val(torch, _FakeLiftEnv(torch, drop=1))
+    assert v["episodes"] == 4 and v["successes"] == 2 and v["early_done"] == 1, v
+    assert v["split"] == "val" and v["seed"] == harness.VAL_SEED and v["scored_at_step"] == 19
+    v0 = _run_val(torch, _FakeLiftEnv(torch, drop=None))                     # nobody drops: same 2/4
+    assert v0["successes"] == 2 and v0["early_done"] == 0
+
+
+def test_a_goal_change_on_a_full_length_episode_still_raises():
+    torch = _torch()
+    exc = raises(RuntimeError, _run_val, torch, _FakeLiftEnv(torch, drop=1, resample_without_done=True))
+    assert "1 env(s) that did not end early" in str(exc)
+
+
+def test_collect_episodes_records_each_episode_against_its_own_goal():
+    torch = _torch()
+    sys.path.insert(0, str(HERE.parent / "isaaclab"))
+    import lift_eval
+
+    goal0 = torch.tensor([[0.5, 0.0, 0.30], [0.5, 0.0, 0.30], [0.5, 0.0, 0.35]])
+    goal = goal0.clone()
+    goal[1, 2] = 0.45                                                         # env 1 reset with a new goal
+    obj = torch.tensor([[0.5, 0.0, 0.302], [0.5, 0.0, 0.45], [0.5, 0.0, 0.35]])
+    early = torch.tensor([False, True, False])
+    eps = lift_eval.collect_episodes(obj, obj.clone(), goal0, goal, early, torch.tensor([True, True, True]))
+    assert [e["goal_z"] for e in eps] == [0.30000001192092896, 0.30000001192092896, 0.3499999940395355]
+    s = lift_eval.score(eps)
+    assert [e["success"] for e in s["per_episode"]] == [True, False, True]   # env 1: new episode's cube ≠ success
+    all_early = lift_eval.collect_episodes(obj, obj, goal0, goal, torch.ones(3, dtype=torch.bool),
+                                           torch.zeros(3, dtype=torch.bool))
+    assert lift_eval.score(all_early)["successes"] == 0
+
+
 def test_isaac_trainer_imports_without_kit_and_pins_the_val_block():
     _torch()
     import importlib
