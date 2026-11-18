@@ -8,7 +8,10 @@ where the NAS is /checkpoints and the tracker is reachable:
 
     docker run --rm --network host --user "$(id -u):$(id -g)" --group-add 1234 \
         -v "$PWD:/repo" -v /mnt/nas/checkpoints/brainstack:/checkpoints:ro \
-        brainstack-notebooks:latest /repo/notebooks/recorded/make_snapshot.py
+        brainstack-notebooks:latest /repo/notebooks/recorded/make_snapshot.py [--only baselines]
+
+``--only SECTION[,SECTION]`` (franka_lift, eureka, z1, baselines) refreshes those
+directories and keeps every other manifest entry as it is.
 
 It only READS the NAS and the tracker. Nothing from a test split exists there to copy
 (PREREGISTRATION.md is not approved); the script refuses any source path naming one.
@@ -104,11 +107,35 @@ def tracked_runs(experiment: str, dst_rel: str) -> None:
     note(dst_rel, f"mlflow:{experiment}", False, "metrics, params and tags of every run; no artifacts")
 
 
-def main() -> int:
+SECTIONS = ("franka_lift", "eureka", "z1", "baselines")
+
+
+def baselines() -> None:
+    # 12: the two recorded LIBERO-spatial baseline rows (desktop references, device=rtx5090).
+    # The GR00T run's seed list (init state per episode) is already in git: groot/pairing/.
+    copy("edge/e0/groot-teacher-5090/summary.json", "baselines/groot_teacher/summary.json")
+    copy("phase0-lerobot/eval/act-libero/eval_info.json", "baselines/act/eval_info.json")
+    copy("phase0-lerobot/eval/act-libero-latency/edge_budget.json", "baselines/act/latency_edge_budget.json")
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    only = tuple(argv[argv.index("--only") + 1].split(",")) if "--only" in argv else SECTIONS
+    if set(only) - set(SECTIONS):
+        sys.exit(f"--only takes {SECTIONS}, got {only}")
     if not (NAS / "eureka" / "runs" / EUREKA_RUN / "run.json").is_file():
         sys.exit(f"{NAS} is not the brainstack checkpoints share (no eureka/runs/{EUREKA_RUN}/run.json)")
-    for sub in ("franka_lift", "eureka", "z1"):
+    for sub in only:
         shutil.rmtree(HERE / sub, ignore_errors=True)
+    if only != SECTIONS:      # keep the manifest entries of the sections that are not refreshed
+        kept = json.loads((HERE / "MANIFEST.json").read_text())["files"]
+        manifest.update({rel: e for rel, e in kept.items() if rel.split("/")[0] not in only})
+    if "baselines" in only:
+        baselines()
+    if only == ("baselines",):
+        return finish()
+    if set(only) & {"franka_lift", "eureka", "z1"} != {"franka_lift", "eureka", "z1"}:
+        sys.exit("franka_lift, eureka and z1 are refreshed together (or use --only baselines)")
 
     # 03: the stock-reward lift checkpoint, 50 episodes on three seeds (per-episode rows kept)
     for name in ("eval_model_1499_seed1000_n50.json", "eval_t_f742481c_seed1000_n50.json",
@@ -140,6 +167,10 @@ def main() -> int:
         if (NAS / src).is_file():
             copy(src, dst)
 
+    return finish()
+
+
+def finish() -> int:
     out = {"snapshot_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "nas_root": "/mnt/nas/checkpoints/brainstack", "tracking_uri": TRACKING,
            "files": dict(sorted(manifest.items()))}

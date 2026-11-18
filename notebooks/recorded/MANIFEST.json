@@ -1,5 +1,23 @@
 {
   "files": {
+    "baselines/act/eval_info.json": {
+      "bytes": 55339,
+      "sha256": "b2dd2ae42506b8609423ea8a6fff3364ffe31ef8cc6a1c22da1754b07344098b",
+      "source": "nas:phase0-lerobot/eval/act-libero/eval_info.json",
+      "verbatim": true
+    },
+    "baselines/act/latency_edge_budget.json": {
+      "bytes": 6235,
+      "sha256": "e118c73a6b1380bd602db24f28e1e243213d0e2e0db2fc6c26f2673453c7fbd6",
+      "source": "nas:phase0-lerobot/eval/act-libero-latency/edge_budget.json",
+      "verbatim": true
+    },
+    "baselines/groot_teacher/summary.json": {
+      "bytes": 65342,
+      "sha256": "759a5396f3b12e6a1be9b68a86f92dec3d0dce3269e06a245d58ee0d402d3c41",
+      "source": "nas:edge/e0/groot-teacher-5090/summary.json",
+      "verbatim": true
+    },
     "eureka/ledger/gpu_hours.jsonl": {
       "bytes": 26771,
       "sha256": "8fccf0d1e922b5b2b64b35670320029defa48a2a2233fe1cb1a297f2199403d1",
@@ -649,6 +667,6 @@
     }
   },
   "nas_root": "/mnt/nas/checkpoints/brainstack",
-  "snapshot_utc": "2026-11-18T17:10:29Z",
+  "snapshot_utc": "2026-11-18T18:42:46Z",
   "tracking_uri": "http://127.0.0.1:8610"
 }
