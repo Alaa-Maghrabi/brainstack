@@ -1,0 +1,5 @@
+{
+  "error": "runtime: NotImplementedError: \"bitwise_or_cuda\" not implemented for 'Float' |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ /   File \"/opt/brainstack-tree/eureka/stats.py\", line 29, in __call__ /     out = self.fn(s) /           ^^^^^^^^^^ /   File \"<eureka-reward>\", line 85, in compute_reward / NotImplementedError: \"bitwise_or_cuda\" not implemented for 'Float'",
+  "ok": false,
+  "wall_s": 56.2
+}

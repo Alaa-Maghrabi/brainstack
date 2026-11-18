@@ -12,6 +12,8 @@ datasets/
 checkpoints/
 outputs/
 runs/
+# ...except the small recorded copy of one Eureka run that FAST notebooks read (t_1835e395)
+!notebooks/recorded/eureka/runs/
 logs/
 wandb/
 *.ckpt
@@ -38,6 +40,9 @@ venv/
 .robolab/MEMORY.md
 .robolab/journal.md
 .robolab/memory/
+
+# Jupyter autosave copies
+.ipynb_checkpoints/
 
 # Published copy: documentation other than the landing README is not included.
 *.md

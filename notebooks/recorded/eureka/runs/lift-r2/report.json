@@ -1,0 +1,1124 @@
+{
+  "accounting": {
+    "cap_gpu_hours": 12.0,
+    "gpu_hours_by_phase": {
+      "eval": 0.009,
+      "full": 0.3981,
+      "gen": 0.1201,
+      "proxy": 4.3844
+    },
+    "gpu_hours_primitive_total": 10.3405,
+    "gpu_hours_run": 4.9116,
+    "primitive": "lift",
+    "remaining_gpu_hours": 1.6595,
+    "run": "lift-r2",
+    "units": 43,
+    "usd": 0.0
+  },
+  "budget_stop": null,
+  "cache": [
+    {
+      "cache_key": "0ef0918f97052485b53740b4d16a7b1c581ae6bb0295c8213b3ccb545dcc88a3",
+      "index": 0,
+      "reward_sha256": "f95ee0ac644e7e9e19c1bafd873203c1b1a17982526a4482ab0788cfb82d8c65",
+      "round": 1
+    },
+    {
+      "cache_key": "12a5da3241d79f018465c4224358e64d68f86ee1c6cd2b64ebf7b49e2e343ffc",
+      "index": 1,
+      "reward_sha256": "b04e0a3282938b0841b4b55b6458e7de667d491c447f6d7ca29e86a1f1e5c082",
+      "round": 1
+    },
+    {
+      "cache_key": "72c675bdb17fa49faf7d24550ac4f6adbd9254b4dc26a57f70a48d32306b649d",
+      "index": 2,
+      "reward_sha256": "9b46fd28e3ea5d9d4bc54941cef1a37f29c8c9f2b43b0d9e8b3d65adac6cf15b",
+      "round": 1
+    },
+    {
+      "cache_key": "d7b08c4dda9796eeed83f3e2c3056e15d830ee0052293157e8b5194e5365338f",
+      "index": 3,
+      "reward_sha256": "e2380d9229d4ad5437ac66e9cf77daca28fb9e48f9d906d7b6921d710a989940",
+      "round": 1
+    },
+    {
+      "cache_key": "ef86a9acd58f075861555727f286608f08d55c0c408af6d5c7aca904bc0553ed",
+      "index": 4,
+      "reward_sha256": "0212957371f424ac00a936a900a07489ee654842a07b76e7bb7c6e1a275c1b34",
+      "round": 1
+    },
+    {
+      "cache_key": "e57efac13115844f1afe0e91d34e38e273912f40602d9ac49ccb5107c683fc98",
+      "index": 5,
+      "reward_sha256": "4a5d46f5c7732e653679bce3da15a25e5e5ed0213cbec6153353d25ffc0e2fd9",
+      "round": 1
+    },
+    {
+      "cache_key": "9526af6daf324fd3befc1d8fcb5cc883383b0a2068a1dc3297c4877769d757cc",
+      "index": 6,
+      "reward_sha256": "072b761907b08e8c05bc9ceac8e41801b23fe31ab342ac0640beb5f82da2fd94",
+      "round": 1
+    },
+    {
+      "cache_key": "f58bee341ca274cfa740bf35860c2a4748eee436e26bee52291f27fc904dcecd",
+      "index": 7,
+      "reward_sha256": "f928241853f6ae1c0fab2495889e4ab26ee7a6d6f9dba7b0d19458f2871019bb",
+      "round": 1
+    },
+    {
+      "cache_key": "978d8bdec860d5d6f0f3d3d078074a2aca31cd9aed57656d50675363fa54a818",
+      "index": 0,
+      "reward_sha256": "e0c4ac2684d7fe44f57f717d403c8214858b52f73ac1a1aae65e1fe0fdf8fa08",
+      "round": 2
+    },
+    {
+      "cache_key": "f7b93b8c7186ad0553ee632543119d3e9eacbf8f98ade36675de6986091c3139",
+      "index": 1,
+      "reward_sha256": "57ed9407230b254d8afdcea2478532ad12dfec5e2f3cda32286eecc6ea025cee",
+      "round": 2
+    },
+    {
+      "cache_key": "d10359468dac6e95b30fd9d0e06b0a3407f1f1176244be6f16c9ba161576c2b3",
+      "index": 2,
+      "reward_sha256": "ae1c9cb22d8dfe5f85d972f8a6899de3b7c18779b9d5e9d891ba1934334c7e7f",
+      "round": 2
+    },
+    {
+      "cache_key": "b1d4b6c93f27e8be95359dee9280f16f68b612814a0e297fb995c5ce2868832a",
+      "index": 3,
+      "reward_sha256": "b145559f55dbe71ddae255a1cd9bc783825be91ae4ea35e677b94d206e4c3de1",
+      "round": 2
+    },
+    {
+      "cache_key": "0cb75bec4781c074fe7013796da906053b028e95595a5337211d06dd5f53750d",
+      "index": 4,
+      "reward_sha256": "f7e3bf4722dfc38a81c4b28b85bceb422e23f5a38e2aca5c90775657c1de89a4",
+      "round": 2
+    },
+    {
+      "cache_key": "9e9b46e287448da34ccb3a86752e10d78796371cf591e386ad03abf8837f1c03",
+      "index": 5,
+      "reward_sha256": "20823ce2f61ffcb76e64cf9de8c0a12360a2ecb2cca4a375b3e09b3ece5a5239",
+      "round": 2
+    },
+    {
+      "cache_key": "68f15479bd5db12d2ff061573f45fe70d2eecf255d73a64aa40f3906281ebce3",
+      "index": 6,
+      "reward_sha256": "05da6f27b8eab86baf088dab4f5c254583711a99c6c73e19105ca0d0b75a3ae8",
+      "round": 2
+    },
+    {
+      "cache_key": "07aa9c20bda49ca7dbaa3c200034d5402d9f131902dc5ac46cae4d689160638e",
+      "index": 7,
+      "reward_sha256": "194b07eb06c61f8827c3dbf052a3bde922d1dd9bafa65c01d12e8539802d2fd1",
+      "round": 2
+    },
+    {
+      "cache_key": "d2959bba0a5c408ae5b4c77d0ca9cdc6c87228cd7e9c7dad3a793d3991694845",
+      "index": 0,
+      "reward_sha256": "eaa3ee36147f64f908baa53a9a5e79fe56fb9b8cd579a5c95e01f7a469d5f50d",
+      "round": 3
+    },
+    {
+      "cache_key": "8d158b7c4153e88b66c7d73dea7e70a3c4a56683447aba2cdbba14b157f5b0d1",
+      "index": 1,
+      "reward_sha256": "295caea795b83202d1ea288fb7a48100a453b0f422ce065c435ee6cbdf4ca8b2",
+      "round": 3
+    },
+    {
+      "cache_key": "fccfa1326b91dee9ea1f75ae5bf9686a4d6ad6b885d8cf781813c3c5e3f3f547",
+      "index": 2,
+      "reward_sha256": "5901fa4f5a786147769a6187ddfe87c23cfb5fdf7d2f9370c717c37306808afc",
+      "round": 3
+    },
+    {
+      "cache_key": "2caae347c765db231776ba228c258319d5fabd170be6a4c6583f434551325c6a",
+      "index": 3,
+      "reward_sha256": "9deb004eec52209479798e2d82dbb03f418ad6b7e6a8a52c0ac38efac9770902",
+      "round": 3
+    },
+    {
+      "cache_key": "0bff3e9b82375749515cbe588b2fba6cb1a0555d640a7e06a66bf8c0e876a6f1",
+      "index": 4,
+      "reward_sha256": "a4914d17b3e5d49f5e05dbe7fddb6cad5ca3b2890a4fa726d019dc70c183ea52",
+      "round": 3
+    },
+    {
+      "cache_key": "28db0ff6ce7b424e9be4a22a35b4ad2ac015c7fa8c8cd30aacaa8583bc4ccaeb",
+      "index": 5,
+      "reward_sha256": "a13a5baf42643093c57a0144da931d02938224f3c89e1a21c1d32fcd05eaf575",
+      "round": 3
+    },
+    {
+      "cache_key": "e484622a915ae43d657159b7fdcf66224446da43d84582a593225708aea16242",
+      "index": 6,
+      "reward_sha256": "41cb88b967a79cfa247dd384715b0c6d23e2216558f44dbe77b008ef80c4a84d",
+      "round": 3
+    },
+    {
+      "cache_key": "fbf98fd19972c77ea8ce27064c72e384b5e3dc5c578b07e39bc3c55ac77e8940",
+      "index": 7,
+      "reward_sha256": "8d50bb91caa54be9c1687141e01e907e9c11deac42eeefc128b3a1c4aabd2b97",
+      "round": 3
+    }
+  ],
+  "experiment": "synergy/w2/eureka-lift",
+  "fitness_split": "val",
+  "full": {
+    "eval": {
+      "checkpoint": "/checkpoints/eureka/ppo/lift-r2/full_20261117-182916/model_1499.pt",
+      "device": "cuda:0",
+      "early_done": 0,
+      "episodes": 50,
+      "eval_s": 14.8,
+      "ever_at_height": 0,
+      "height_err_median": 0.29222602024674416,
+      "height_tol": 0.01,
+      "held_tol": 0.05,
+      "horizon_steps": 250,
+      "scored_at_step": 249,
+      "seed": 1000,
+      "step_dt": 0.02,
+      "stock_goal_rate": 0.0,
+      "stock_goal_successes": 0,
+      "stock_goal_wilson95": [
+        0.0,
+        0.07134759913335872
+      ],
+      "success_rate": 0.0,
+      "successes": 0,
+      "task": "Isaac-Lift-Cube-Franka-v0",
+      "wilson95": [
+        0.0,
+        0.07134759913335872
+      ]
+    },
+    "eval_ok": true,
+    "train": {
+      "checkpoint": "/eureka/ppo/lift-r2/full_20261117-182916/model_1499.pt",
+      "env_steps": 147456000,
+      "env_steps_per_s": 107146,
+      "iterations": 1500,
+      "log_dir": "/eureka/ppo/lift-r2/full_20261117-182916",
+      "mode": "full",
+      "num_envs": 4096,
+      "num_steps_per_env": 24,
+      "ok": true,
+      "ppo": {
+        "init_std": 1.0,
+        "std_type": "log"
+      },
+      "reward": "candidate",
+      "reward_sha256": "a4914d17b3e5d49f5e05dbe7fddb6cad5ca3b2890a4fa726d019dc70c183ea52",
+      "seed": 42,
+      "stats": {
+        "components": {
+          "act_penalty": {
+            "iterations": 1500,
+            "max": -0.03764434096713861,
+            "mean": -0.04422056262371026,
+            "min": -0.07756062690168619,
+            "series": [
+              -0.07676351132492225,
+              -0.053279805618027844,
+              -0.04434937067950765,
+              -0.04046777946253618,
+              -0.03885725140571594,
+              -0.0404309982744356,
+              -0.03862522806351384,
+              -0.04175286010528604,
+              -0.044858814061929785,
+              -0.0483205004905661
+            ]
+          },
+          "approach": {
+            "iterations": 1500,
+            "max": 0.9086994777123133,
+            "mean": 0.8327324663939022,
+            "min": 0.00614020067587262,
+            "series": [
+              0.00614020067587262,
+              0.752685988942782,
+              0.83270080635945,
+              0.8590938573082288,
+              0.8634383529424667,
+              0.8421928584575653,
+              0.8887858539819717,
+              0.9000365336736044,
+              0.8935084094603857,
+              0.901203898092111
+            ]
+          },
+          "carry": {
+            "iterations": 1500,
+            "max": 0.7081238776445389,
+            "mean": 0.3906274866937636,
+            "min": 1.7011466911058075e-09,
+            "series": [
+              1.7904285815699246e-09,
+              0.0020842664622856923,
+              0.004284526784128199,
+              0.00996590192274501,
+              0.5030325365563234,
+              0.4872071221470833,
+              0.6585258121291796,
+              0.6744618862867355,
+              0.6554471453030905,
+              0.6869878669579824
+            ]
+          },
+          "fall_penalty": {
+            "iterations": 1500,
+            "max": -0.12217203776041667,
+            "mean": -0.4321761542426215,
+            "min": -0.9892679850260416,
+            "series": [
+              -0.8650614420572916,
+              -0.9439697265625,
+              -0.8327534993489584,
+              -0.53997802734375,
+              -0.3158467610677083,
+              -0.36907958984375,
+              -0.17841593424479166,
+              -0.16123453776041666,
+              -0.18121337890625,
+              -0.14337158203125
+            ]
+          },
+          "grasp": {
+            "iterations": 1500,
+            "max": 0.1016762185220917,
+            "mean": 0.06418455540756185,
+            "min": 2.6021193692012036e-13,
+            "series": [
+              3.1736525941944796e-13,
+              0.010216153731259206,
+              0.021746523212641478,
+              0.05265773180872202,
+              0.07974192841599385,
+              0.06990102988978227,
+              0.08907406063129504,
+              0.09413644826660554,
+              0.09093729841212432,
+              0.09871842122326295
+            ]
+          },
+          "hold": {
+            "iterations": 1500,
+            "max": 8.159309056547196e-07,
+            "mean": 1.6247089683392947e-07,
+            "min": 8.509421205865619e-11,
+            "series": [
+              3.4539006932288174e-09,
+              2.1349467853315485e-10,
+              8.572112903763399e-10,
+              2.170448681892978e-09,
+              5.218616176231686e-07,
+              3.184919487401553e-08,
+              1.813536195290529e-07,
+              2.539135165828081e-07,
+              1.5265761691788762e-07,
+              3.265111049681006e-07
+            ]
+          },
+          "lift": {
+            "iterations": 1500,
+            "max": 0.02881913244103392,
+            "mean": 0.014442053154327167,
+            "min": 0.00018513282581504123,
+            "series": [
+              0.0004941561637679115,
+              0.000213330128948049,
+              0.00027916114292262745,
+              0.000528624858513164,
+              0.014681083227818211,
+              0.01710771699436009,
+              0.024394660101582605,
+              0.026757646972934406,
+              0.02582770772278309,
+              0.025347520597279072
+            ]
+          },
+          "smooth_penalty": {
+            "iterations": 1500,
+            "max": -0.010341456470390161,
+            "mean": -0.013830788903533377,
+            "min": -0.01952001196332276,
+            "series": [
+              -0.019357861019670963,
+              -0.01763198897242546,
+              -0.016507591897000868,
+              -0.015127478361440202,
+              -0.012420137218820551,
+              -0.013905022797795633,
+              -0.012258804636076093,
+              -0.011328601006728908,
+              -0.011262708343565464,
+              -0.012157571812470755
+            ]
+          },
+          "vel_penalty": {
+            "iterations": 1500,
+            "max": -0.00021879139906862596,
+            "mean": -0.010214948924848108,
+            "min": -0.014852343049521247,
+            "series": [
+              -0.0026622194515463584,
+              -0.005124912422616035,
+              -0.007507323442647855,
+              -0.008644551620818675,
+              -0.010741037976307174,
+              -0.011418563080951571,
+              -0.013958428210268417,
+              -0.012965922437918683,
+              -0.011282302322797477,
+              -0.01283280085772276
+            ]
+          }
+        },
+        "reward_calls": 36000,
+        "total": {
+          "iterations": 1500,
+          "max": 2.595414330561956,
+          "mean": 1.3775373242151123,
+          "min": -1.0796387294928234,
+          "series": [
+            -0.957111838273704,
+            -0.2536808519313733,
+            -0.03997343840698401,
+            0.32255130882064503,
+            1.8245669454336166,
+            1.7018266568581264,
+            2.3923753798007965,
+            2.466328412294388,
+            2.3872525890668235,
+            2.5113838215668998
+          ]
+        },
+        "train_success": {
+          "iterations": 1500,
+          "max": 0.0,
+          "mean": 0.0,
+          "min": 0.0,
+          "series": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "task": "Isaac-Lift-Cube-Franka-v0",
+      "train_s": 1376.2,
+      "val": {
+        "early_done": 8,
+        "episodes": 4096,
+        "eval_s": 3.9,
+        "ever_at_height": 0,
+        "ever_held": 4067,
+        "ever_near": 3698,
+        "height_err_median": 0.27424295991659164,
+        "height_tol": 0.01,
+        "held_lift_min": 0.02,
+        "held_tol": 0.05,
+        "horizon_steps": 250,
+        "near_tol": 0.02,
+        "scored_at_step": 249,
+        "seed": 1000000,
+        "split": "val",
+        "stock_goal_rate": 0.0,
+        "stock_goal_successes": 0,
+        "stock_goal_wilson95": [
+          0.0,
+          0.0009369774073651883
+        ],
+        "success_rate": 0.0,
+        "successes": 0,
+        "wilson95": [
+          0.0,
+          0.0009369774073651883
+        ]
+      },
+      "val_seed": 1000000
+    },
+    "winner": {
+      "cache_key": "0bff3e9b82375749515cbe588b2fba6cb1a0555d640a7e06a66bf8c0e876a6f1",
+      "index": 4,
+      "reward_sha256": "a4914d17b3e5d49f5e05dbe7fddb6cad5ca3b2890a4fa726d019dc70c183ea52",
+      "round": 3,
+      "rounds_used": [
+        1,
+        2,
+        3
+      ],
+      "selected_by": "max val success_rate, then min median height error",
+      "val": {
+        "early_done": 10,
+        "episodes": 4096,
+        "eval_s": 3.9,
+        "ever_at_height": 0,
+        "ever_held": 3993,
+        "ever_near": 4066,
+        "height_err_median": 0.28183942660689354,
+        "height_tol": 0.01,
+        "held_lift_min": 0.02,
+        "held_tol": 0.05,
+        "horizon_steps": 250,
+        "near_tol": 0.02,
+        "scored_at_step": 249,
+        "seed": 1000000,
+        "split": "val",
+        "stock_goal_rate": 0.0,
+        "stock_goal_successes": 0,
+        "stock_goal_wilson95": [
+          0.0,
+          0.0009369774073651883
+        ],
+        "success_rate": 0.0,
+        "successes": 0,
+        "wilson95": [
+          0.0,
+          0.0009369774073651883
+        ]
+      }
+    }
+  },
+  "git_commit_at_start": "190cfddae59a",
+  "git_commit_now": "190cfddae59a",
+  "llm": {
+    "base_url": "http://127.0.0.1:8402",
+    "llm_tag": "local-qwen3.8-27b-ud-q5_k_xl",
+    "model": "qwen3.8-27b",
+    "model_info": {
+      "id": "qwen3.8-27b",
+      "model_path": "Qwen3.8-27B-UD-Q5_K_XL.gguf"
+    },
+    "provider": "local",
+    "spend_cap_usd": null,
+    "usd_per_mtok_in": null,
+    "usd_per_mtok_out": null
+  },
+  "params": {
+    "cap_gpu_hours": 12.0,
+    "enable_thinking": false,
+    "eval_estimate_h": 0.02,
+    "eval_timeout_s": 1800,
+    "full_estimate_h": 0.8,
+    "full_timeout_s": 10800,
+    "gen_estimate_h": 0.05,
+    "max_tokens": 8192,
+    "num_envs": 4096,
+    "proxy_estimate_h": 0.4,
+    "proxy_iterations": 750,
+    "proxy_timeout_s": 2700,
+    "rounds": 3,
+    "sample_seed": 0,
+    "samples": 8,
+    "seed": 42,
+    "stats_points": 10,
+    "temperature": 1.0,
+    "val_seed": 1000000
+  },
+  "ppo_std_type": {
+    "eureka_full": "log",
+    "like_for_like": false,
+    "stock_compared": "scalar"
+  },
+  "prereg": "none",
+  "primitive": "lift",
+  "rounds": [
+    {
+      "best": 7,
+      "candidates": [
+        {
+          "cache_key": "0ef0918f97052485b53740b4d16a7b1c581ae6bb0295c8213b3ccb545dcc88a3",
+          "error": null,
+          "index": 0,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "f95ee0ac644e7e9e19c1bafd873203c1b1a17982526a4482ab0788cfb82d8c65",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 0,
+          "val_height_err_median": 0.3546987231820822,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "12a5da3241d79f018465c4224358e64d68f86ee1c6cd2b64ebf7b49e2e343ffc",
+          "error": null,
+          "index": 1,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "b04e0a3282938b0841b4b55b6458e7de667d491c447f6d7ca29e86a1f1e5c082",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 0,
+          "val_height_err_median": 0.35469868313521147,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "72c675bdb17fa49faf7d24550ac4f6adbd9254b4dc26a57f70a48d32306b649d",
+          "error": "diverged at iteration 469",
+          "index": 2,
+          "ok": false,
+          "reward_sha256": "9b46fd28e3ea5d9d4bc54941cef1a37f29c8c9f2b43b0d9e8b3d65adac6cf15b",
+          "status": "diverged",
+          "trained": true,
+          "valid": true
+        },
+        {
+          "cache_key": "d7b08c4dda9796eeed83f3e2c3056e15d830ee0052293157e8b5194e5365338f",
+          "error": null,
+          "index": 3,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "e2380d9229d4ad5437ac66e9cf77daca28fb9e48f9d906d7b6921d710a989940",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 0,
+          "val_height_err_median": 0.3543837731704116,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "ef86a9acd58f075861555727f286608f08d55c0c408af6d5c7aca904bc0553ed",
+          "error": null,
+          "index": 4,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "0212957371f424ac00a936a900a07489ee654842a07b76e7bb7c6e1a275c1b34",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 0,
+          "val_height_err_median": 0.3546103974804282,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "e57efac13115844f1afe0e91d34e38e273912f40602d9ac49ccb5107c683fc98",
+          "error": null,
+          "index": 5,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "4a5d46f5c7732e653679bce3da15a25e5e5ed0213cbec6153353d25ffc0e2fd9",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 106,
+          "val_height_err_median": 0.35454457718878984,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "9526af6daf324fd3befc1d8fcb5cc883383b0a2068a1dc3297c4877769d757cc",
+          "error": "runtime: NotImplementedError: \"bitwise_or_cuda\" not implemented for 'Float' |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ /   File \"/opt/brainstack-tree/eureka/stats.py\", line 29, in __call__ /     out = self.fn(s) /           ^^^^^^^^^^ /   File \"<eureka-reward>\", line 85, in compute_reward / NotImplementedError: \"bitwise_or_cuda\" not implemented for 'Float'",
+          "index": 6,
+          "ok": false,
+          "reward_sha256": "072b761907b08e8c05bc9ceac8e41801b23fe31ab342ac0640beb5f82da2fd94",
+          "status": "code error",
+          "trained": true,
+          "valid": true
+        },
+        {
+          "cache_key": "f58bee341ca274cfa740bf35860c2a4748eee436e26bee52291f27fc904dcecd",
+          "error": null,
+          "index": 7,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "f928241853f6ae1c0fab2495889e4ab26ee7a6d6f9dba7b0d19458f2871019bb",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 7,
+          "val_height_err_median": 0.3534178836271167,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        }
+      ],
+      "complete": true,
+      "feedback_from": 7,
+      "round": 1
+    },
+    {
+      "best": 6,
+      "candidates": [
+        {
+          "cache_key": "978d8bdec860d5d6f0f3d3d078074a2aca31cd9aed57656d50675363fa54a818",
+          "error": null,
+          "index": 0,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "e0c4ac2684d7fe44f57f717d403c8214858b52f73ac1a1aae65e1fe0fdf8fa08",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 18,
+          "val_height_err_median": 0.3546218005940318,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "f7b93b8c7186ad0553ee632543119d3e9eacbf8f98ade36675de6986091c3139",
+          "error": "runtime: RuntimeError: Boolean value of Tensor with more than one value is ambiguous |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ /   File \"/opt/brainstack-tree/eureka/stats.py\", line 29, in __call__ /     out = self.fn(s) /           ^^^^^^^^^^ /   File \"<eureka-reward>\", line 58, in compute_reward / RuntimeError: Boolean value of Tensor with more than one value is ambiguous",
+          "index": 1,
+          "ok": false,
+          "reward_sha256": "57ed9407230b254d8afdcea2478532ad12dfec5e2f3cda32286eecc6ea025cee",
+          "status": "code error",
+          "trained": true,
+          "valid": true
+        },
+        {
+          "cache_key": "d10359468dac6e95b30fd9d0e06b0a3407f1f1176244be6f16c9ba161576c2b3",
+          "error": "diverged at iteration 110",
+          "index": 2,
+          "ok": false,
+          "reward_sha256": "ae1c9cb22d8dfe5f85d972f8a6899de3b7c18779b9d5e9d891ba1934334c7e7f",
+          "status": "diverged",
+          "trained": true,
+          "valid": true
+        },
+        {
+          "cache_key": "b1d4b6c93f27e8be95359dee9280f16f68b612814a0e297fb995c5ce2868832a",
+          "error": "diverged at iteration 332",
+          "index": 3,
+          "ok": false,
+          "reward_sha256": "b145559f55dbe71ddae255a1cd9bc783825be91ae4ea35e677b94d206e4c3de1",
+          "status": "diverged",
+          "trained": true,
+          "valid": true
+        },
+        {
+          "cache_key": "0cb75bec4781c074fe7013796da906053b028e95595a5337211d06dd5f53750d",
+          "error": "diverged at iteration 105",
+          "index": 4,
+          "ok": false,
+          "reward_sha256": "f7e3bf4722dfc38a81c4b28b85bceb422e23f5a38e2aca5c90775657c1de89a4",
+          "status": "diverged",
+          "trained": true,
+          "valid": true
+        },
+        {
+          "cache_key": "9e9b46e287448da34ccb3a86752e10d78796371cf591e386ad03abf8837f1c03",
+          "error": null,
+          "index": 5,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "20823ce2f61ffcb76e64cf9de8c0a12360a2ecb2cca4a375b3e09b3ece5a5239",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 0,
+          "val_height_err_median": 0.35469868313521147,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "68f15479bd5db12d2ff061573f45fe70d2eecf255d73a64aa40f3906281ebce3",
+          "error": null,
+          "index": 6,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "05da6f27b8eab86baf088dab4f5c254583711a99c6c73e19105ca0d0b75a3ae8",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 887,
+          "val_height_err_median": 0.35431074537336826,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "07aa9c20bda49ca7dbaa3c200034d5402d9f131902dc5ac46cae4d689160638e",
+          "error": null,
+          "index": 7,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "194b07eb06c61f8827c3dbf052a3bde922d1dd9bafa65c01d12e8539802d2fd1",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 0,
+          "val_height_err_median": 0.35469868313521147,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        }
+      ],
+      "complete": true,
+      "feedback_from": 6,
+      "round": 2
+    },
+    {
+      "best": 4,
+      "candidates": [
+        {
+          "cache_key": "d2959bba0a5c408ae5b4c77d0ca9cdc6c87228cd7e9c7dad3a793d3991694845",
+          "error": null,
+          "index": 0,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "eaa3ee36147f64f908baa53a9a5e79fe56fb9b8cd579a5c95e01f7a469d5f50d",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 0,
+          "val_height_err_median": 0.3540432723239064,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "8d158b7c4153e88b66c7d73dea7e70a3c4a56683447aba2cdbba14b157f5b0d1",
+          "error": null,
+          "index": 1,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "295caea795b83202d1ea288fb7a48100a453b0f422ce065c435ee6cbdf4ca8b2",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 0,
+          "val_height_err_median": 0.344850511290133,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "fccfa1326b91dee9ea1f75ae5bf9686a4d6ad6b885d8cf781813c3c5e3f3f547",
+          "error": null,
+          "index": 2,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "5901fa4f5a786147769a6187ddfe87c23cfb5fdf7d2f9370c717c37306808afc",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 8,
+          "val_ever_near": 4082,
+          "val_height_err_median": 0.35261936020106077,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "2caae347c765db231776ba228c258319d5fabd170be6a4c6583f434551325c6a",
+          "error": null,
+          "index": 3,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "9deb004eec52209479798e2d82dbb03f418ad6b7e6a8a52c0ac38efac9770902",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 0,
+          "val_height_err_median": 0.35447367560118437,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "0bff3e9b82375749515cbe588b2fba6cb1a0555d640a7e06a66bf8c0e876a6f1",
+          "error": null,
+          "index": 4,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "a4914d17b3e5d49f5e05dbe7fddb6cad5ca3b2890a4fa726d019dc70c183ea52",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 3993,
+          "val_ever_near": 4066,
+          "val_height_err_median": 0.28183942660689354,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "28db0ff6ce7b424e9be4a22a35b4ad2ac015c7fa8c8cd30aacaa8583bc4ccaeb",
+          "error": null,
+          "index": 5,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "a13a5baf42643093c57a0144da931d02938224f3c89e1a21c1d32fcd05eaf575",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 0,
+          "val_height_err_median": 0.3546987073495984,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "e484622a915ae43d657159b7fdcf66224446da43d84582a593225708aea16242",
+          "error": null,
+          "index": 6,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "41cb88b967a79cfa247dd384715b0c6d23e2216558f44dbe77b008ef80c4a84d",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 100,
+          "val_height_err_median": 0.35454457718878984,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        },
+        {
+          "cache_key": "fbf98fd19972c77ea8ce27064c72e384b5e3dc5c578b07e39bc3c55ac77e8940",
+          "error": null,
+          "index": 7,
+          "ok": true,
+          "ppo_std_type": "log",
+          "reward_sha256": "8d50bb91caa54be9c1687141e01e907e9c11deac42eeefc128b3a1c4aabd2b97",
+          "status": "ok",
+          "trained": true,
+          "val_episodes": 4096,
+          "val_ever_held": 0,
+          "val_ever_near": 0,
+          "val_height_err_median": 0.354609876871109,
+          "val_success_rate": 0.0,
+          "val_successes": 0,
+          "val_wilson95": [
+            0.0,
+            0.0009369774073651883
+          ],
+          "valid": true
+        }
+      ],
+      "complete": true,
+      "feedback_from": 4,
+      "round": 3
+    }
+  ],
+  "rounds_planned": 3,
+  "rounds_used": 3,
+  "run": "lift-r2",
+  "stock_arm": {
+    "env_steps": 147456000,
+    "eval_episodes": 50,
+    "eval_seed": 1000,
+    "gpu_hours": 0.7,
+    "iterations": 1500,
+    "mlflow": "synergy/w1/franka-lift-stock / stock-ppo-seed42-t_f9cbc7ce",
+    "num_envs": 4096,
+    "num_steps_per_env": 24,
+    "ppo_std_type": "scalar",
+    "seed": 42,
+    "success_rate": 0.98,
+    "successes": 49,
+    "wilson95": [
+      0.895,
+      0.996
+    ]
+  },
+  "stock_arm_this_run": {
+    "proxy": {
+      "arm": "stock-reward",
+      "train": {
+        "checkpoint": "/eureka/ppo/lift-r2/stock_proxy_20261117-135648/model_749.pt",
+        "env_steps": 73728000,
+        "env_steps_per_s": 75564,
+        "iterations": 750,
+        "log_dir": "/eureka/ppo/lift-r2/stock_proxy_20261117-135648",
+        "mode": "proxy",
+        "num_envs": 4096,
+        "num_steps_per_env": 24,
+        "ok": true,
+        "ppo": {
+          "init_std": 1.0,
+          "std_type": "log"
+        },
+        "reward": "stock",
+        "reward_sha256": "stock",
+        "seed": 42,
+        "stats": {
+          "components": {},
+          "reward_calls": 0,
+          "total": null,
+          "train_success": null
+        },
+        "task": "Isaac-Lift-Cube-Franka-v0",
+        "train_s": 975.7,
+        "val": {
+          "early_done": 0,
+          "episodes": 4096,
+          "eval_s": 3.8,
+          "ever_at_height": 3874,
+          "ever_held": 4095,
+          "ever_near": 4031,
+          "height_err_median": 0.0054312050342559814,
+          "height_tol": 0.01,
+          "held_lift_min": 0.02,
+          "held_tol": 0.05,
+          "horizon_steps": 250,
+          "near_tol": 0.02,
+          "scored_at_step": 249,
+          "seed": 1000000,
+          "split": "val",
+          "stock_goal_rate": 0.999267578125,
+          "stock_goal_successes": 4093,
+          "stock_goal_wilson95": [
+            0.9978486714629491,
+            0.9997508799051849
+          ],
+          "success_rate": 0.858154296875,
+          "successes": 3515,
+          "wilson95": [
+            0.8471338344820533,
+            0.8685035942989013
+          ]
+        },
+        "val_seed": 1000000
+      }
+    }
+  },
+  "task": "Isaac-Lift-Cube-Franka-v0",
+  "val_seed": 1000000,
+  "winner": {
+    "cache_key": "0bff3e9b82375749515cbe588b2fba6cb1a0555d640a7e06a66bf8c0e876a6f1",
+    "index": 4,
+    "reward_sha256": "a4914d17b3e5d49f5e05dbe7fddb6cad5ca3b2890a4fa726d019dc70c183ea52",
+    "round": 3,
+    "rounds_used": [
+      1,
+      2,
+      3
+    ],
+    "selected_by": "max val success_rate, then min median height error",
+    "val": {
+      "early_done": 10,
+      "episodes": 4096,
+      "eval_s": 3.9,
+      "ever_at_height": 0,
+      "ever_held": 3993,
+      "ever_near": 4066,
+      "height_err_median": 0.28183942660689354,
+      "height_tol": 0.01,
+      "held_lift_min": 0.02,
+      "held_tol": 0.05,
+      "horizon_steps": 250,
+      "near_tol": 0.02,
+      "scored_at_step": 249,
+      "seed": 1000000,
+      "split": "val",
+      "stock_goal_rate": 0.0,
+      "stock_goal_successes": 0,
+      "stock_goal_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "success_rate": 0.0,
+      "successes": 0,
+      "wilson95": [
+        0.0,
+        0.0009369774073651883
+      ]
+    }
+  }
+}

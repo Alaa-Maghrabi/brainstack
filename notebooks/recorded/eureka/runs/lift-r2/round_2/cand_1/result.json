@@ -1,0 +1,5 @@
+{
+  "error": "runtime: RuntimeError: Boolean value of Tensor with more than one value is ambiguous |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ /   File \"/opt/brainstack-tree/eureka/stats.py\", line 29, in __call__ /     out = self.fn(s) /           ^^^^^^^^^^ /   File \"<eureka-reward>\", line 58, in compute_reward / RuntimeError: Boolean value of Tensor with more than one value is ambiguous",
+  "ok": false,
+  "wall_s": 59.7
+}

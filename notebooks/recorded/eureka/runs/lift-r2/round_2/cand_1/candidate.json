@@ -1,0 +1,18 @@
+{
+  "cache_hit": false,
+  "cache_key": "f7b93b8c7186ad0553ee632543119d3e9eacbf8f98ade36675de6986091c3139",
+  "errors": [],
+  "index": 1,
+  "model": "qwen3.8-27b",
+  "params": {
+    "enable_thinking": false,
+    "max_tokens": 8192,
+    "sample": 1,
+    "seed": 1,
+    "temperature": 1.0
+  },
+  "response_sha256": "819465faf827a9e593dc0873480dbeb9541c4e5f8d667d2b98ac3831b984774d",
+  "reward_sha256": "57ed9407230b254d8afdcea2478532ad12dfec5e2f3cda32286eecc6ea025cee",
+  "round": 2,
+  "valid": true
+}

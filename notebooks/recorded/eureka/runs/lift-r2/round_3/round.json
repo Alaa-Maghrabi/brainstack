@@ -1,0 +1,176 @@
+{
+  "best": 4,
+  "candidates": [
+    {
+      "cache_key": "d2959bba0a5c408ae5b4c77d0ca9cdc6c87228cd7e9c7dad3a793d3991694845",
+      "error": null,
+      "index": 0,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "eaa3ee36147f64f908baa53a9a5e79fe56fb9b8cd579a5c95e01f7a469d5f50d",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 0,
+      "val_height_err_median": 0.3540432723239064,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "8d158b7c4153e88b66c7d73dea7e70a3c4a56683447aba2cdbba14b157f5b0d1",
+      "error": null,
+      "index": 1,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "295caea795b83202d1ea288fb7a48100a453b0f422ce065c435ee6cbdf4ca8b2",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 0,
+      "val_height_err_median": 0.344850511290133,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "fccfa1326b91dee9ea1f75ae5bf9686a4d6ad6b885d8cf781813c3c5e3f3f547",
+      "error": null,
+      "index": 2,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "5901fa4f5a786147769a6187ddfe87c23cfb5fdf7d2f9370c717c37306808afc",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 8,
+      "val_ever_near": 4082,
+      "val_height_err_median": 0.35261936020106077,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "2caae347c765db231776ba228c258319d5fabd170be6a4c6583f434551325c6a",
+      "error": null,
+      "index": 3,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "9deb004eec52209479798e2d82dbb03f418ad6b7e6a8a52c0ac38efac9770902",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 0,
+      "val_height_err_median": 0.35447367560118437,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "0bff3e9b82375749515cbe588b2fba6cb1a0555d640a7e06a66bf8c0e876a6f1",
+      "error": null,
+      "index": 4,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "a4914d17b3e5d49f5e05dbe7fddb6cad5ca3b2890a4fa726d019dc70c183ea52",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 3993,
+      "val_ever_near": 4066,
+      "val_height_err_median": 0.28183942660689354,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "28db0ff6ce7b424e9be4a22a35b4ad2ac015c7fa8c8cd30aacaa8583bc4ccaeb",
+      "error": null,
+      "index": 5,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "a13a5baf42643093c57a0144da931d02938224f3c89e1a21c1d32fcd05eaf575",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 0,
+      "val_height_err_median": 0.3546987073495984,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "e484622a915ae43d657159b7fdcf66224446da43d84582a593225708aea16242",
+      "error": null,
+      "index": 6,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "41cb88b967a79cfa247dd384715b0c6d23e2216558f44dbe77b008ef80c4a84d",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 100,
+      "val_height_err_median": 0.35454457718878984,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "fbf98fd19972c77ea8ce27064c72e384b5e3dc5c578b07e39bc3c55ac77e8940",
+      "error": null,
+      "index": 7,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "8d50bb91caa54be9c1687141e01e907e9c11deac42eeefc128b3a1c4aabd2b97",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 0,
+      "val_height_err_median": 0.354609876871109,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    }
+  ],
+  "complete": true,
+  "feedback_from": 4,
+  "round": 3
+}

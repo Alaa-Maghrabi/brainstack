@@ -1,0 +1,41 @@
+{
+  "cache_key": "0bff3e9b82375749515cbe588b2fba6cb1a0555d640a7e06a66bf8c0e876a6f1",
+  "index": 4,
+  "reward_sha256": "a4914d17b3e5d49f5e05dbe7fddb6cad5ca3b2890a4fa726d019dc70c183ea52",
+  "round": 3,
+  "rounds_used": [
+    1,
+    2,
+    3
+  ],
+  "selected_by": "max val success_rate, then min median height error",
+  "val": {
+    "early_done": 10,
+    "episodes": 4096,
+    "eval_s": 3.9,
+    "ever_at_height": 0,
+    "ever_held": 3993,
+    "ever_near": 4066,
+    "height_err_median": 0.28183942660689354,
+    "height_tol": 0.01,
+    "held_lift_min": 0.02,
+    "held_tol": 0.05,
+    "horizon_steps": 250,
+    "near_tol": 0.02,
+    "scored_at_step": 249,
+    "seed": 1000000,
+    "split": "val",
+    "stock_goal_rate": 0.0,
+    "stock_goal_successes": 0,
+    "stock_goal_wilson95": [
+      0.0,
+      0.0009369774073651883
+    ],
+    "success_rate": 0.0,
+    "successes": 0,
+    "wilson95": [
+      0.0,
+      0.0009369774073651883
+    ]
+  }
+}

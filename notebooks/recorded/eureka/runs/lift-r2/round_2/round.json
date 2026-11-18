@@ -1,0 +1,132 @@
+{
+  "best": 6,
+  "candidates": [
+    {
+      "cache_key": "978d8bdec860d5d6f0f3d3d078074a2aca31cd9aed57656d50675363fa54a818",
+      "error": null,
+      "index": 0,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "e0c4ac2684d7fe44f57f717d403c8214858b52f73ac1a1aae65e1fe0fdf8fa08",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 18,
+      "val_height_err_median": 0.3546218005940318,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "f7b93b8c7186ad0553ee632543119d3e9eacbf8f98ade36675de6986091c3139",
+      "error": "runtime: RuntimeError: Boolean value of Tensor with more than one value is ambiguous |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ /   File \"/opt/brainstack-tree/eureka/stats.py\", line 29, in __call__ /     out = self.fn(s) /           ^^^^^^^^^^ /   File \"<eureka-reward>\", line 58, in compute_reward / RuntimeError: Boolean value of Tensor with more than one value is ambiguous",
+      "index": 1,
+      "ok": false,
+      "reward_sha256": "57ed9407230b254d8afdcea2478532ad12dfec5e2f3cda32286eecc6ea025cee",
+      "status": "code error",
+      "trained": true,
+      "valid": true
+    },
+    {
+      "cache_key": "d10359468dac6e95b30fd9d0e06b0a3407f1f1176244be6f16c9ba161576c2b3",
+      "error": "diverged at iteration 110",
+      "index": 2,
+      "ok": false,
+      "reward_sha256": "ae1c9cb22d8dfe5f85d972f8a6899de3b7c18779b9d5e9d891ba1934334c7e7f",
+      "status": "diverged",
+      "trained": true,
+      "valid": true
+    },
+    {
+      "cache_key": "b1d4b6c93f27e8be95359dee9280f16f68b612814a0e297fb995c5ce2868832a",
+      "error": "diverged at iteration 332",
+      "index": 3,
+      "ok": false,
+      "reward_sha256": "b145559f55dbe71ddae255a1cd9bc783825be91ae4ea35e677b94d206e4c3de1",
+      "status": "diverged",
+      "trained": true,
+      "valid": true
+    },
+    {
+      "cache_key": "0cb75bec4781c074fe7013796da906053b028e95595a5337211d06dd5f53750d",
+      "error": "diverged at iteration 105",
+      "index": 4,
+      "ok": false,
+      "reward_sha256": "f7e3bf4722dfc38a81c4b28b85bceb422e23f5a38e2aca5c90775657c1de89a4",
+      "status": "diverged",
+      "trained": true,
+      "valid": true
+    },
+    {
+      "cache_key": "9e9b46e287448da34ccb3a86752e10d78796371cf591e386ad03abf8837f1c03",
+      "error": null,
+      "index": 5,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "20823ce2f61ffcb76e64cf9de8c0a12360a2ecb2cca4a375b3e09b3ece5a5239",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 0,
+      "val_height_err_median": 0.35469868313521147,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "68f15479bd5db12d2ff061573f45fe70d2eecf255d73a64aa40f3906281ebce3",
+      "error": null,
+      "index": 6,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "05da6f27b8eab86baf088dab4f5c254583711a99c6c73e19105ca0d0b75a3ae8",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 887,
+      "val_height_err_median": 0.35431074537336826,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "07aa9c20bda49ca7dbaa3c200034d5402d9f131902dc5ac46cae4d689160638e",
+      "error": null,
+      "index": 7,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "194b07eb06c61f8827c3dbf052a3bde922d1dd9bafa65c01d12e8539802d2fd1",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 0,
+      "val_height_err_median": 0.35469868313521147,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    }
+  ],
+  "complete": true,
+  "feedback_from": 6,
+  "round": 2
+}

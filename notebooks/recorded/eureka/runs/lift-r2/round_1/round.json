@@ -1,0 +1,154 @@
+{
+  "best": 7,
+  "candidates": [
+    {
+      "cache_key": "0ef0918f97052485b53740b4d16a7b1c581ae6bb0295c8213b3ccb545dcc88a3",
+      "error": null,
+      "index": 0,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "f95ee0ac644e7e9e19c1bafd873203c1b1a17982526a4482ab0788cfb82d8c65",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 0,
+      "val_height_err_median": 0.3546987231820822,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "12a5da3241d79f018465c4224358e64d68f86ee1c6cd2b64ebf7b49e2e343ffc",
+      "error": null,
+      "index": 1,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "b04e0a3282938b0841b4b55b6458e7de667d491c447f6d7ca29e86a1f1e5c082",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 0,
+      "val_height_err_median": 0.35469868313521147,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "72c675bdb17fa49faf7d24550ac4f6adbd9254b4dc26a57f70a48d32306b649d",
+      "error": "diverged at iteration 469",
+      "index": 2,
+      "ok": false,
+      "reward_sha256": "9b46fd28e3ea5d9d4bc54941cef1a37f29c8c9f2b43b0d9e8b3d65adac6cf15b",
+      "status": "diverged",
+      "trained": true,
+      "valid": true
+    },
+    {
+      "cache_key": "d7b08c4dda9796eeed83f3e2c3056e15d830ee0052293157e8b5194e5365338f",
+      "error": null,
+      "index": 3,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "e2380d9229d4ad5437ac66e9cf77daca28fb9e48f9d906d7b6921d710a989940",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 0,
+      "val_height_err_median": 0.3543837731704116,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "ef86a9acd58f075861555727f286608f08d55c0c408af6d5c7aca904bc0553ed",
+      "error": null,
+      "index": 4,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "0212957371f424ac00a936a900a07489ee654842a07b76e7bb7c6e1a275c1b34",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 0,
+      "val_height_err_median": 0.3546103974804282,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "e57efac13115844f1afe0e91d34e38e273912f40602d9ac49ccb5107c683fc98",
+      "error": null,
+      "index": 5,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "4a5d46f5c7732e653679bce3da15a25e5e5ed0213cbec6153353d25ffc0e2fd9",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 106,
+      "val_height_err_median": 0.35454457718878984,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    },
+    {
+      "cache_key": "9526af6daf324fd3befc1d8fcb5cc883383b0a2068a1dc3297c4877769d757cc",
+      "error": "runtime: NotImplementedError: \"bitwise_or_cuda\" not implemented for 'Float' |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ /   File \"/opt/brainstack-tree/eureka/stats.py\", line 29, in __call__ /     out = self.fn(s) /           ^^^^^^^^^^ /   File \"<eureka-reward>\", line 85, in compute_reward / NotImplementedError: \"bitwise_or_cuda\" not implemented for 'Float'",
+      "index": 6,
+      "ok": false,
+      "reward_sha256": "072b761907b08e8c05bc9ceac8e41801b23fe31ab342ac0640beb5f82da2fd94",
+      "status": "code error",
+      "trained": true,
+      "valid": true
+    },
+    {
+      "cache_key": "f58bee341ca274cfa740bf35860c2a4748eee436e26bee52291f27fc904dcecd",
+      "error": null,
+      "index": 7,
+      "ok": true,
+      "ppo_std_type": "log",
+      "reward_sha256": "f928241853f6ae1c0fab2495889e4ab26ee7a6d6f9dba7b0d19458f2871019bb",
+      "status": "ok",
+      "trained": true,
+      "val_episodes": 4096,
+      "val_ever_held": 0,
+      "val_ever_near": 7,
+      "val_height_err_median": 0.3534178836271167,
+      "val_success_rate": 0.0,
+      "val_successes": 0,
+      "val_wilson95": [
+        0.0,
+        0.0009369774073651883
+      ],
+      "valid": true
+    }
+  ],
+  "complete": true,
+  "feedback_from": 7,
+  "round": 1
+}

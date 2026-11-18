@@ -1,0 +1,8 @@
+{
+  "detail": "runtime: RuntimeError: normal expects all elements of std >= 0.0 |     return self._distribution.sample()  # type: ignore /            ^^^^^^^^^^^^^^^^^^^^^^^^^^^ /   File \"/opt/IsaacLab/_isaac_sim/kit/python/lib/python3.12/site-packages/torch/distributions/normal.py\", line 81, in sample /     return torch.normal(self.loc.expand(shape), self.scale.expand(shape)) /            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ / RuntimeError: normal expects all elements of std >= 0.0",
+  "diverged_at_iteration": 105,
+  "error": "diverged at iteration 105",
+  "ok": false,
+  "status": "diverged",
+  "wall_s": 148.2
+}

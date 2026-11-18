@@ -1,0 +1,59 @@
+{
+  "arm": "stock-reward",
+  "train": {
+    "checkpoint": "/eureka/ppo/lift-r2/stock_proxy_20261117-135648/model_749.pt",
+    "env_steps": 73728000,
+    "env_steps_per_s": 75564,
+    "iterations": 750,
+    "log_dir": "/eureka/ppo/lift-r2/stock_proxy_20261117-135648",
+    "mode": "proxy",
+    "num_envs": 4096,
+    "num_steps_per_env": 24,
+    "ok": true,
+    "ppo": {
+      "init_std": 1.0,
+      "std_type": "log"
+    },
+    "reward": "stock",
+    "reward_sha256": "stock",
+    "seed": 42,
+    "stats": {
+      "components": {},
+      "reward_calls": 0,
+      "total": null,
+      "train_success": null
+    },
+    "task": "Isaac-Lift-Cube-Franka-v0",
+    "train_s": 975.7,
+    "val": {
+      "early_done": 0,
+      "episodes": 4096,
+      "eval_s": 3.8,
+      "ever_at_height": 3874,
+      "ever_held": 4095,
+      "ever_near": 4031,
+      "height_err_median": 0.0054312050342559814,
+      "height_tol": 0.01,
+      "held_lift_min": 0.02,
+      "held_tol": 0.05,
+      "horizon_steps": 250,
+      "near_tol": 0.02,
+      "scored_at_step": 249,
+      "seed": 1000000,
+      "split": "val",
+      "stock_goal_rate": 0.999267578125,
+      "stock_goal_successes": 4093,
+      "stock_goal_wilson95": [
+        0.9978486714629491,
+        0.9997508799051849
+      ],
+      "success_rate": 0.858154296875,
+      "successes": 3515,
+      "wilson95": [
+        0.8471338344820533,
+        0.8685035942989013
+      ]
+    },
+    "val_seed": 1000000
+  }
+}

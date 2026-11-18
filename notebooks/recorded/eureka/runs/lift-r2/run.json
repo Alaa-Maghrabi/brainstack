@@ -1,0 +1,61 @@
+{
+  "created_utc": "2026-11-17T13:56:18Z",
+  "git_commit": "190cfddae59a",
+  "llm": {
+    "base_url": "http://127.0.0.1:8402",
+    "llm_tag": "local-qwen3.8-27b-ud-q5_k_xl",
+    "model": "qwen3.8-27b",
+    "model_info": {
+      "id": "qwen3.8-27b",
+      "model_path": "Qwen3.8-27B-UD-Q5_K_XL.gguf"
+    },
+    "provider": "local",
+    "spend_cap_usd": null,
+    "usd_per_mtok_in": null,
+    "usd_per_mtok_out": null
+  },
+  "params": {
+    "cap_gpu_hours": 12.0,
+    "enable_thinking": false,
+    "eval_estimate_h": 0.02,
+    "eval_timeout_s": 1800,
+    "full_estimate_h": 0.8,
+    "full_timeout_s": 10800,
+    "gen_estimate_h": 0.05,
+    "max_tokens": 8192,
+    "num_envs": 4096,
+    "proxy_estimate_h": 0.4,
+    "proxy_iterations": 750,
+    "proxy_timeout_s": 2700,
+    "rounds": 3,
+    "sample_seed": 0,
+    "samples": 8,
+    "seed": 42,
+    "stats_points": 10,
+    "temperature": 1.0,
+    "val_seed": 1000000
+  },
+  "prereg": "none",
+  "primitive": "lift",
+  "run": "lift-r2",
+  "split": "val",
+  "stock_arm": {
+    "env_steps": 147456000,
+    "eval_episodes": 50,
+    "eval_seed": 1000,
+    "gpu_hours": 0.7,
+    "iterations": 1500,
+    "mlflow": "synergy/w1/franka-lift-stock / stock-ppo-seed42-t_f9cbc7ce",
+    "num_envs": 4096,
+    "num_steps_per_env": 24,
+    "ppo_std_type": "scalar",
+    "seed": 42,
+    "success_rate": 0.98,
+    "successes": 49,
+    "wilson95": [
+      0.895,
+      0.996
+    ]
+  },
+  "task": "Isaac-Lift-Cube-Franka-v0"
+}
