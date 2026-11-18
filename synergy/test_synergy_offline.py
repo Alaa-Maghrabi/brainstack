@@ -517,6 +517,30 @@ def test_run_episode_keeps_an_unfinished_episode_as_a_negative():
     assert r.meta["steps"] == 20 and not r.meta["task_done"] and not r.data["task_done"].any()
 
 
+def test_recording_scene_keeps_the_states_the_runner_scored_and_changes_nothing():
+    seed = splits.seed_for("train", 3)
+    st = start_states.sample_start_state("train", seed, np.zeros(9))
+    plain = generator.run_episode(fake_sim.FakeFrankaScene(), st, st.id, "lift_then_transport", "displace_transport")
+    rec_scene = fake_sim.RecordingScene()
+    rec = generator.run_episode(rec_scene, st, st.id, "lift_then_transport", "displace_transport")
+    assert rec.meta == plain.meta
+    for k in schema.FEATURES:
+        assert np.array_equal(rec.data[k], plain.data[k], equal_nan=k in schema.NULLABLE), k
+    T = rec.meta["steps"]
+    assert len(rec_scene.states) == T + 1
+    # row i is observed BEFORE step i: states[i], except on the injection row (re-observed)
+    fs = rec.meta["failure_step"]
+    assert fs >= 0 and [i for i, _ in rec_scene.failure_states] == [fs]
+    for i in range(T):
+        seen = rec_scene.failure_states[0][1] if i == fs else rec_scene.states[i]
+        assert np.array_equal(rec.data["observation.state"][i], schema.state_vector(seen)), i
+    # the knocked-away object is no longer held on the injection row; it was one row earlier
+    assert primitives.held(rec_scene.states[fs]) and not primitives.held(rec_scene.failure_states[0][1])
+    # a second restore starts a fresh record
+    rec_scene.restore(st)
+    assert len(rec_scene.states) == 1 and rec_scene.failure_states == []
+
+
 # =========================================================================== writer (pyarrow)
 def _write(root, split, n, held=HELD_OUT, prereg="none"):
     w = schema.SynergyWriter(root, split=split, fps=50, held_out_pairs=held, prereg_version=prereg)

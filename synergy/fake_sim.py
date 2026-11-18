@@ -126,3 +126,27 @@ class FakeFrankaScene:
         self.obj_pos[2] = start_states.TABLE_Z + self.half
         yaw = primitives.rotvec_from_quat(self.obj_quat)[2]
         self.obj_quat = quat_from_rotvec(np.array([0.0, 0.0, yaw]))
+
+
+class RecordingScene(FakeFrankaScene):
+    """The fake, keeping every :class:`SimState` it hands out, so a caller can re-read
+    privileged state (``primitives.held``, a checker's ``error``) along an episode that
+    ``generator.run_episode`` drove. ``states[0]`` is the restored start state;
+    ``states[i + 1]`` is the state after control step ``i`` (the one the runner scores
+    ``postcond`` row ``i`` on). ``failure_states`` holds, per injected object offset,
+    ``(step, state)``: the perturbed scene row ``step`` observes."""
+
+    def restore(self, s: start_states.StartState):
+        out, errs = super().restore(s)
+        self.states: list[SimState] = [out]
+        self.failure_states: list[tuple[int, SimState]] = []
+        return out, errs
+
+    def step(self, action) -> SimState:
+        out = super().step(action)
+        self.states.append(out)
+        return out
+
+    def apply_failure(self, event):
+        super().apply_failure(event)
+        self.failure_states.append((len(self.states) - 1, self.observe()))
