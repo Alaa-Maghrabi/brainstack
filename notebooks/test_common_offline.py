@@ -555,6 +555,18 @@ def test_recorded_source_maps_a_nas_source_onto_the_nas_root():
 def test_the_committed_recorded_data_matches_its_manifest_and_names_no_test_split():
     man = nb.recorded_manifest()
     assert man["files"], "notebooks/recorded/MANIFEST.json lists nothing"
+    # Every manifest file must be TRACKED by git, not merely present in this working tree:
+    # a .gitignore rule (`runs/`) once kept 63 of them out of the commit, and a clean
+    # checkout then failed (t_071fc755). Asked of git itself, so an ignored file is caught.
+    listed = nb._git(["ls-files", "--", "notebooks/recorded"], nb.REPO_ROOT)
+    if listed is not None and listed.returncode == 0 and listed.stdout.strip():
+        tracked = {line[len("notebooks/recorded/"):] for line in listed.stdout.splitlines()}
+        untracked = sorted(set(man["files"]) - tracked)
+        assert not untracked, f"{len(untracked)} manifest file(s) are not committed, e.g. {untracked[:3]}"
+        assert "MANIFEST.json" in tracked
+        ignored = nb._git(["check-ignore", "--no-index", "--", *[f"notebooks/recorded/{k}" for k in man["files"]]],
+                          nb.REPO_ROOT)
+        assert ignored.returncode == 1, f".gitignore matches recorded files: {ignored.stdout.split()[:3]}"
     for top in sorted({k.split("/")[0] for k in man["files"]}):
         nb.recorded_dir(top)                                   # every file, sha256, no extras
     for rel, entry in man["files"].items():
