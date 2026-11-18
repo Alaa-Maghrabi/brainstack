@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -383,6 +384,184 @@ def test_start_gpu_job_validates_and_reports_a_missing_robolab_job():
         assert _raises(nb.GpuJobUnavailable, nb.start_gpu_job, "nb-01", ["make", "x"])
     finally:
         nb.ROBOLAB_JOB = old
+
+
+def test_gpu_step_uses_a_fresh_result_and_starts_nothing():
+    def check(d):
+        result = d / "eval.json"
+        result.write_text("{}")
+        out = nb.gpu_step("nb-03", ["make", "isaaclab.eval", "ARGS=--video"], result)
+        assert out["result"] == result and out["started_here"] is False and out["age_s"] < 60
+        assert out["argv"][:4] == [nb.ROBOLAB_JOB, "start", "nb-03", "--gpu"]
+        assert not (d / "started.txt").exists()
+    _with_job(LIST_IDLE, check)
+    _with_job(LIST_PILOT, check)            # a fresh result needs no GPU, so a pilot does not block it
+
+
+def test_gpu_step_refuses_a_stale_or_missing_result_while_a_pilot_runs():
+    for listing in (LIST_GPU, LIST_PILOT):
+        def check(d):
+            result = d / "eval.json"
+            assert _raises(nb.GpuBusy, nb.gpu_step, "nb-03", ["make", "x"], result)       # missing
+            result.write_text("{}")
+            old = time.time() - 7 * 3600
+            os.utime(result, (old, old))
+            assert _raises(nb.GpuBusy, nb.gpu_step, "nb-03", ["make", "x"], result)       # 7 h old > 6 h
+            assert not (d / "started.txt").exists()                                      # never preempts
+        _with_job(listing, check)
+
+
+def test_gpu_step_starts_the_job_waits_for_it_and_wants_a_fresh_result():
+    def check(d):
+        result = d / "out" / "eval.json"
+        # the fake job "runs" instantly: its start writes the result
+        script = Path(nb.ROBOLAB_JOB)
+        script.write_text(script.read_text() + f'mkdir -p "{result.parent}"; echo "{{}}" > "{result}"\n')
+        out = nb.gpu_step("nb-03", ["make", "isaaclab.eval", "ARGS=--video"], result, poll_s=0.01)
+        assert out["started_here"] is True and result.is_file()
+        assert (d / "started.txt").read_text().splitlines() == out["argv"][1:]
+    _with_job(LIST_IDLE, check)
+
+    def no_result(d):
+        try:
+            nb.gpu_step("nb-03", ["make", "x"], d / "never.json", poll_s=0.01)
+        except RuntimeError as exc:
+            assert "without writing a fresh" in str(exc)
+        else:
+            raise AssertionError("a job that wrote nothing was accepted")
+    _with_job(LIST_IDLE, no_result)
+
+
+def test_gpu_step_in_the_container_names_the_host_command():
+    old = nb.ROBOLAB_JOB
+    nb.ROBOLAB_JOB = "/nonexistent/robolab-job"
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                nb.gpu_step("nb-03", ["make", "isaaclab.eval", "ARGS=--seed 1000 --video"], Path(d) / "eval.json")
+            except nb.GpuJobUnavailable as exc:
+                msg = str(exc)
+            else:
+                raise AssertionError("no robolab-job, no result, and nothing was raised")
+            assert 'python3 notebooks/_common.py gpu-job nb-03 --wait 7200 -- make isaaclab.eval ' \
+                   '"ARGS=--seed 1000 --video"' in msg, msg
+            (Path(d) / "eval.json").write_text("{}")       # the host ran it: the cell now passes
+            assert nb.gpu_step("nb-03", ["make", "x"], Path(d) / "eval.json")["started_here"] is False
+    finally:
+        nb.ROBOLAB_JOB = old
+
+
+def test_waiting_queues_behind_a_pilot_and_never_preempts():
+    def check(d):
+        ticks = {"n": 0}
+
+        def sleep(_s):
+            ticks["n"] += 1
+            if ticks["n"] == 3:                     # the pilot ends after three polls
+                (d / "listing.txt").write_text(LIST_IDLE)
+
+        assert nb.wait_for_gpu_free(60.0, poll_s=1.0, sleep=sleep) == []
+        assert ticks["n"] == 3 and not (d / "started.txt").exists()
+        (d / "listing.txt").write_text(LIST_PILOT)
+        clock = iter(range(0, 1000, 10))
+        still = nb.wait_for_gpu_free(25.0, poll_s=1.0, sleep=lambda s: None, clock=lambda: next(clock))
+        assert still == ["pilot-b-pour"]            # gave up waiting; nothing was stopped
+        assert nb.wait_for_job("pilot-b-pour", 25.0, sleep=lambda s: None, clock=lambda: next(clock)) is False
+        assert nb.wait_for_job("not-running", 5.0) is True
+    _with_job(LIST_PILOT, check)
+
+
+def test_cli_gpu_job_wait_refuses_behind_a_pilot_and_runs_when_free():
+    def run(d, *args):
+        return subprocess.run([sys.executable, str(HERE / "_common.py"), "gpu-job", *args],
+                              capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, ROBOLAB_JOB=nb.ROBOLAB_JOB))
+
+    def busy(d):
+        r = run(d, "nb-03", "--wait", "0", "--", "make", "x")
+        assert r.returncode == 1 and "pilot-b-pour" in r.stderr and not (d / "started.txt").exists()
+    _with_job(LIST_PILOT, busy)
+
+    def free(d):
+        r = run(d, "nb-03", "--wait", "5", "--", "make", "isaaclab.eval", "ARGS=--video")
+        assert r.returncode == 0 and "started:" in r.stdout and "finished: nb-03" in r.stdout, r.stdout + r.stderr
+        assert (d / "started.txt").read_text().splitlines()[-1] == "ARGS=--video"
+        assert run(d, "nb-03", "--wait", "soon", "--", "make", "x").returncode == 2
+    _with_job(LIST_IDLE, free)
+
+
+# =========================================================================== recorded data
+def _recorded_tree(d: Path) -> Path:
+    root = d / "recorded"
+    (root / "z1").mkdir(parents=True)
+    (root / "z1" / "a.json").write_text('{"reach_success": 64}\n')
+    (root / "z1" / "b.json").write_text('{"x": 1}\n')
+    files = {rel: {"sha256": nb.sha256_file(root / rel), "bytes": (root / rel).stat().st_size,
+                   "source": src, "verbatim": True}
+             for rel, src in (("z1/a.json", "nas:isaaclab/z1/reach/w1_seed3.json"), ("z1/b.json", "mlflow:synergy/w1/x"))}
+    (root / "MANIFEST.json").write_text(json.dumps({"snapshot_utc": "2026-11-18T00:00:00Z", "files": files}))
+    return root
+
+
+def test_recorded_returns_only_files_that_match_the_manifest():
+    with tempfile.TemporaryDirectory() as d:
+        root = _recorded_tree(Path(d))
+        assert nb.recorded("z1/a.json", root) == root / "z1" / "a.json"
+        assert nb.recorded_dir("z1", root) == root / "z1"
+        assert _raises(nb.RecordedDataError, nb.recorded, "z1/unlisted.json", root)
+        (root / "z1" / "a.json").write_text('{"reach_success": 63}\n')          # one digit edited
+        assert _raises(nb.RecordedDataError, nb.recorded, "z1/a.json", root)
+        assert _raises(nb.RecordedDataError, nb.recorded_dir, "z1", root)
+        (root / "z1" / "a.json").unlink()
+        assert _raises(nb.RecordedDataError, nb.recorded, "z1/a.json", root)
+        assert _raises(nb.RecordedDataError, nb.recorded_dir, "nothing", root)
+        assert _raises(nb.RecordedDataError, nb.recorded, "z1/a.json", Path(d) / "no-such-root")
+
+
+def test_recorded_dir_refuses_a_file_the_manifest_does_not_list():
+    with tempfile.TemporaryDirectory() as d:
+        root = _recorded_tree(Path(d))
+        (root / "z1" / "extra.json").write_text("{}")
+        assert _raises(nb.RecordedDataError, nb.recorded_dir, "z1", root)
+
+
+def test_recorded_source_maps_a_nas_source_onto_the_nas_root():
+    with tempfile.TemporaryDirectory() as d:
+        root = _recorded_tree(Path(d))
+        old = os.environ.get("NB_NAS_ROOT")
+        os.environ["NB_NAS_ROOT"] = "/somewhere/nas"
+        try:
+            assert nb.nas_root() == Path("/somewhere/nas")
+            assert nb.recorded_source("z1/a.json", root) == Path("/somewhere/nas/isaaclab/z1/reach/w1_seed3.json")
+            assert nb.recorded_source("z1/b.json", root) is None
+            assert _raises(nb.RecordedDataError, nb.recorded_source, "z1/c.json", root)
+            # drift: the NAS source is missing, then present and equal, then edited
+            os.environ["NB_NAS_ROOT"] = str(Path(d) / "nas")
+            assert list(nb.recorded_drift("z1/", root)) == ["z1/a.json"]
+            src = Path(d) / "nas" / "isaaclab" / "z1" / "reach" / "w1_seed3.json"
+            src.parent.mkdir(parents=True)
+            src.write_bytes((root / "z1" / "a.json").read_bytes())
+            assert nb.recorded_drift("z1/", root) == {}
+            src.write_text('{"reach_success": 63}\n')
+            assert "changed since the snapshot" in nb.recorded_drift("", root)["z1/a.json"]
+            assert nb.recorded_drift("eureka/", root) == {}
+        finally:
+            if old is None:
+                del os.environ["NB_NAS_ROOT"]
+            else:
+                os.environ["NB_NAS_ROOT"] = old
+
+
+def test_the_committed_recorded_data_matches_its_manifest_and_names_no_test_split():
+    man = nb.recorded_manifest()
+    assert man["files"], "notebooks/recorded/MANIFEST.json lists nothing"
+    for top in sorted({k.split("/")[0] for k in man["files"]}):
+        nb.recorded_dir(top)                                   # every file, sha256, no extras
+    for rel, entry in man["files"].items():
+        assert not any(s in rel or s in entry["source"] for s in nb.TEST_SPLITS), rel
+        if rel.endswith((".json", ".jsonl", ".md")):
+            text = (nb.RECORDED_DIR / rel).read_text(encoding="utf-8")
+            assert not any(s in text for s in nb.TEST_SPLITS), f"{rel} names a test split"
 
 
 # =========================================================================== archive, strip, rules

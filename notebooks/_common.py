@@ -16,16 +16,22 @@ host python3 (``make test``) and inside brainstack-notebooks.
     nb.gpu_jobs_running()                    GPU jobs the lab knows about (robolab-job list)
     nb.start_gpu_job(name, cmd)              refuses while one is running, else
                                              robolab-job start <name> --gpu --dir <repo> -- cmd
+    nb.gpu_step(name, cmd, result)           a FULL notebook's GPU step: use a fresh result, else
+                                             start the job (host) or say how to (container)
+    nb.recorded(rel)                         a file of notebooks/recorded/, sha256-checked against
+                                             MANIFEST.json (what FAST mode shows instead of the NAS)
+    nb.nas_root()                            the NAS checkpoints root as seen from here
     nb.archive_executed_notebook(path)       copy an EXECUTED notebook to the NAS,
                                              /checkpoints/brainstack/notebooks/<date>/
     nb.git_commit()                          short sha, "-dirty" when tracked files differ
 
-CLI (host): python3 notebooks/_common.py status | gpu-job <name> [--dry-run] -- <cmd...>
+CLI (host): python3 notebooks/_common.py status | gpu-job <name> [--dry-run] [--wait SEC] -- <cmd...>
 """
 
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -367,9 +373,189 @@ def start_gpu_job(name: str, cmd: list[str], repo: str | os.PathLike | None = No
     return argv
 
 
+def wait_for_gpu_free(wait_s: float, poll_s: float = 15.0, sleep=time.sleep, clock=time.monotonic) -> list[str]:
+    """Queue behind whatever holds the GPU (a pilot included): poll until no GPU job is
+    listed, for at most ``wait_s`` seconds. Returns the jobs still running ([] = free).
+    Never stops or preempts anything."""
+    deadline = clock() + max(0.0, wait_s)
+    busy = gpu_jobs_running()
+    while busy and clock() < deadline:
+        sleep(poll_s)
+        busy = gpu_jobs_running()
+    return busy
+
+
+def wait_for_job(name: str, timeout_s: float, poll_s: float = 15.0, sleep=time.sleep,
+                 clock=time.monotonic) -> bool:
+    """True once GPU job ``name`` is no longer listed; False if it still runs after ``timeout_s``."""
+    deadline = clock() + max(0.0, timeout_s)
+    while name in gpu_jobs_running():
+        if clock() >= deadline:
+            return False
+        sleep(poll_s)
+    return True
+
+
+def _age_s(path: Path) -> float | None:
+    try:
+        return max(0.0, time.time() - path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def host_gpu_command(name: str, cmd: list[str], wait_s: int = 7200) -> str:
+    """The gpu-worker host command line that runs ``cmd`` as the lab's GPU job and waits for it."""
+    quoted = " ".join(f'"{a}"' if " " in a else a for a in map(str, cmd))
+    return f"python3 notebooks/_common.py gpu-job {name} --wait {wait_s} -- {quoted}"
+
+
+def gpu_step(name: str, cmd: list[str], result: str | os.PathLike, *, max_age_s: float = 6 * 3600.0,
+             wait_s: float = 0.0, timeout_s: float = 3600.0, poll_s: float = 15.0,
+             repo: str | os.PathLike | None = None) -> dict:
+    """The GPU step of a FULL notebook: ``cmd`` (an existing make target) writes ``result``.
+
+    1. If ``result`` exists and is younger than ``max_age_s``, it is used and nothing is
+       started (a notebook re-run does not redo the GPU work).
+    2. Otherwise the job is started as the lab's one GPU job through start_gpu_job
+       (``robolab-job start <name> --gpu --dir <repo> -- cmd``). That refuses while ANY GPU
+       job runs, a pilot included (PLAN.md rule 6: pilots first); with ``wait_s`` > 0 it
+       queues behind it instead, and never preempts. Then it waits for the job to end.
+    3. Where robolab-job does not exist (the notebook container: a kernel cannot start a
+       GPU job and never boots Kit itself) it raises GpuJobUnavailable with the host
+       command that produces ``result``.
+
+    Returns {"result", "age_s", "started_here", "argv"}.
+    """
+    result = Path(result)
+    argv = gpu_job_command(name, cmd, repo)
+    age = _age_s(result)
+    if age is not None and age <= max_age_s:
+        return {"result": result, "age_s": age, "started_here": False, "argv": argv}
+    why = (f"{result} is missing" if age is None
+           else f"{result} is {age / 3600:.1f} h old (limit {max_age_s / 3600:.1f} h)")
+    try:
+        busy = wait_for_gpu_free(wait_s, poll_s) if wait_s > 0 else gpu_jobs_running()
+    except GpuJobUnavailable as exc:
+        raise GpuJobUnavailable(
+            f"{why}, and a GPU job cannot be started from here (no robolab-job: this is the notebook "
+            "container). Run the step on the gpu-worker host, wait for it, then re-run this cell:\n    "
+            + host_gpu_command(name, cmd)) from exc
+    if busy:
+        raise GpuBusy(f"not starting {name!r}: GPU job(s) already running: {', '.join(busy)} "
+                      "(one GPU job at a time; pilot jobs have priority, never preempted)")
+    started = time.time()
+    start_gpu_job(name, cmd, repo)
+    if not wait_for_job(name, timeout_s, poll_s):
+        raise TimeoutError(f"GPU job {name!r} still runs after {timeout_s:.0f} s ({ROBOLAB_JOB} status {name})")
+    age = _age_s(result)
+    if age is None or result.stat().st_mtime < started - 1.0:
+        raise RuntimeError(f"GPU job {name!r} ended without writing a fresh {result} ({ROBOLAB_JOB} logs {name})")
+    return {"result": result, "age_s": age, "started_here": True, "argv": argv}
+
+
+# --------------------------------------------------------------------------- #
+# Recorded data (what FAST mode shows): notebooks/recorded/, pinned by MANIFEST.json
+# --------------------------------------------------------------------------- #
+
+RECORDED_DIR = NOTEBOOKS_DIR / "recorded"
+
+
+class RecordedDataError(RuntimeError):
+    """A recorded file is missing, unlisted or no longer matches its sha256."""
+
+
+def sha256_file(path: str | os.PathLike) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def recorded_manifest(root: str | os.PathLike | None = None) -> dict:
+    """MANIFEST.json of the recorded data: {"snapshot_utc", "nas_root", "files": {rel: {sha256,
+    bytes, source, verbatim}}} (written by notebooks/recorded/make_snapshot.py)."""
+    path = Path(root or RECORDED_DIR) / "MANIFEST.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RecordedDataError(f"{path} is not readable: {exc}") from exc
+
+
+def recorded(rel: str, root: str | os.PathLike | None = None) -> Path:
+    """Path of recorded file ``rel`` after checking it against the manifest. A file that
+    is not listed, is missing or was edited raises RecordedDataError: a FAST notebook
+    never shows numbers that are not the recorded ones."""
+    base = Path(root or RECORDED_DIR)
+    entry = recorded_manifest(base).get("files", {}).get(rel)
+    if entry is None:
+        raise RecordedDataError(f"{rel} is not listed in {base / 'MANIFEST.json'}")
+    path = base / rel
+    if not path.is_file():
+        raise RecordedDataError(f"{path} is listed in the manifest but missing")
+    got = sha256_file(path)
+    if got != entry["sha256"]:
+        raise RecordedDataError(f"{path} has sha256 {got[:12]}, the manifest says {entry['sha256'][:12]} "
+                                "(edited after the snapshot? re-run notebooks/recorded/make_snapshot.py)")
+    return path
+
+
+def recorded_dir(rel: str, root: str | os.PathLike | None = None) -> Path:
+    """A recorded directory after checking EVERY manifest file under it, and that the
+    directory holds no file the manifest does not list."""
+    base = Path(root or RECORDED_DIR)
+    prefix = rel.rstrip("/") + "/"
+    files = [k for k in recorded_manifest(base).get("files", {}) if k.startswith(prefix)]
+    if not files:
+        raise RecordedDataError(f"the manifest lists nothing under {prefix}")
+    for k in files:
+        recorded(k, base)
+    on_disk = {str(q.relative_to(base)) for q in (base / rel).rglob("*") if q.is_file()}
+    extra = sorted(on_disk - set(files))
+    if extra:
+        raise RecordedDataError(f"{prefix} holds files the manifest does not list: {extra[:5]}")
+    return base / rel
+
+
+def recorded_drift(prefix: str = "", root: str | os.PathLike | None = None) -> dict[str, str]:
+    """{rel: why} for every VERBATIM recorded file under ``prefix`` whose NAS source is
+    missing or no longer has the recorded sha256 ({} = the recorded copies still equal the
+    NAS). Needs the NAS (FULL mode); a file with no NAS source is not looked at."""
+    out = {}
+    for rel, entry in sorted(recorded_manifest(root).get("files", {}).items()):
+        if not rel.startswith(prefix) or not entry.get("verbatim") or not entry.get("source", "").startswith("nas:"):
+            continue
+        src = nas_root() / entry["source"][len("nas:"):]
+        if not src.is_file():
+            out[rel] = f"{src} is missing"
+        elif sha256_file(src) != entry["sha256"]:
+            out[rel] = f"{src} changed since the snapshot"
+    return out
+
+
+def recorded_source(rel: str, root: str | os.PathLike | None = None) -> Path | None:
+    """Where recorded file ``rel`` came from on the NAS, as a path readable from here
+    (None for a file that did not come from the NAS, e.g. a tracker export)."""
+    entry = recorded_manifest(root).get("files", {}).get(rel)
+    if entry is None:
+        raise RecordedDataError(f"{rel} is not listed in the manifest")
+    src = entry.get("source", "")
+    return nas_root() / src[len("nas:"):] if src.startswith("nas:") else None
+
+
 # --------------------------------------------------------------------------- #
 # Executed notebooks -> NAS
 # --------------------------------------------------------------------------- #
+
+def nas_root() -> Path:
+    """The brainstack checkpoints share as seen from here: /checkpoints in a container,
+    /mnt/nas/checkpoints/brainstack on the host (``NB_NAS_ROOT`` overrides)."""
+    if os.environ.get("NB_NAS_ROOT"):
+        return Path(os.environ["NB_NAS_ROOT"])
+    if Path("/checkpoints").is_dir():
+        return Path("/checkpoints")
+    return Path("/mnt/nas/checkpoints/brainstack")
+
 
 def archive_root() -> Path:
     """Where executed notebooks go. In the container the NAS path
@@ -422,16 +608,35 @@ def _main(argv: list[str]) -> int:
         cut = argv.index("--")
         head, cmd = argv[1:cut], argv[cut + 1:]
         dry = "--dry-run" in head
+        wait_s = None
+        if "--wait" in head:
+            i = head.index("--wait")
+            try:
+                wait_s = float(head[i + 1])
+            except (IndexError, ValueError):
+                print("usage: --wait needs a number of seconds", file=sys.stderr)
+                return 2
+            head = head[:i] + head[i + 2:]
         names = [a for a in head if a != "--dry-run"]
         if len(names) != 1:
-            print("usage: _common.py gpu-job <name> [--dry-run] -- <cmd...>", file=sys.stderr)
+            print("usage: _common.py gpu-job <name> [--dry-run] [--wait SEC] -- <cmd...>", file=sys.stderr)
             return 2
         try:
+            if wait_s is not None:
+                # Queue behind a running GPU job (pilots first), start, then block until it ends.
+                busy = wait_for_gpu_free(wait_s)
+                if busy:
+                    raise GpuBusy(f"GPU still held by {', '.join(busy)} after {wait_s:.0f} s; nothing started")
             started = start_gpu_job(names[0], cmd, dry_run=dry)
+            print(("dry run: " if dry else "started: ") + " ".join(started), flush=True)
+            if wait_s is not None and not dry:
+                if not wait_for_job(names[0], wait_s):
+                    print(f"still running after {wait_s:.0f} s: {ROBOLAB_JOB} status {names[0]}", file=sys.stderr)
+                    return 1
+                print(f"finished: {names[0]}")
         except (GpuBusy, GpuJobUnavailable, ValueError, RuntimeError) as exc:
             print(f"refused: {exc}", file=sys.stderr)
             return 1
-        print(("dry run: " if dry else "started: ") + " ".join(started))
         return 0
     print(__doc__.strip().splitlines()[-1], file=sys.stderr)
     return 2
