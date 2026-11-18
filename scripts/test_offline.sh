@@ -38,6 +38,10 @@
 #               the Jetson cap + OOM path on a fake torch.cuda, recorder maths,
 #               tegrastats fixtures, bind refusal — and the EdgeWrapperTest cases of
 #               scripts/test_groot_wrappers.py
+#   notebooks   notebooks/test_common_offline.py (host python3, stdlib: the test-split
+#               guard refuses today, MLflow/GPU-job/archive helpers on fakes), the strip
+#               check (no committed notebook has outputs) and every notebooks/*.ipynb
+#               through nbclient in FAST mode inside brainstack-notebooks
 #
 # Each check prints exactly one PASS/FAIL line, or SKIP when its container
 # image has not been built yet — a skip is not a failure. The script exits
@@ -419,6 +423,44 @@ elif rri_out="$(timeout 900 docker run --rm --platform linux/amd64 \
 else
     fail "reasoner: test_recover_offline.py in-image failed or the LiberoEnv cases did not run in $GROOT_IMAGE"
     printf '%s\n' "$rri_out" | grep -v 'robosuite WARNING\|task orders' | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 10. notebooks — the notebook infrastructure (notebooks/, objective t_507b2ec6, W8).
+#     Host (python3, stdlib; never SKIPs): notebooks/test_common_offline.py — the
+#     test-split guard REFUSES test_id/test_shift/test_compound on today's
+#     PREREGISTRATION.md (D7, D11), FAST/FULL flag, device=rtx5090 labelling, the MLflow
+#     logger on a loopback fake, the one-GPU-job rule on a fake robolab-job, the NAS
+#     archive, the stripper, the notebook rules, the loopback-only server wrapper — and
+#     the strip check: no committed notebook carries outputs.
+#     In brainstack-notebooks (no network, no GPU, tree read-only): every
+#     notebooks/*.ipynb through nbclient in FAST mode (NB_FULL unset), failing on any cell
+#     error, with nbstripout --verify as a cross-check. SKIPs until make notebooks.build.
+# --------------------------------------------------------------------------- #
+NOTEBOOKS_IMAGE="${NOTEBOOKS_IMAGE:-brainstack-notebooks:latest}"
+if nbc_out="$(timeout 300 python3 notebooks/test_common_offline.py 2>&1)" \
+   && printf '%s\n' "$nbc_out" | grep -q '^  ok    test_guard_refuses_every_test_split_on_the_repo_today$'; then
+    pass "notebooks: test_common_offline.py (host) ok — $(suite_summary "$nbc_out")"
+else
+    fail "notebooks: test_common_offline.py (host) failed or the guard case did not run"
+    printf '%s\n' "$nbc_out" | sed 's/^/    /' | tail -25
+fi
+if nbs_out="$(timeout 60 python3 notebooks/nbstrip.py --check notebooks 2>&1)"; then
+    pass "notebooks: strip check ok — $(printf '%s\n' "$nbs_out" | tail -1)"
+else
+    fail "notebooks: a notebook under notebooks/ carries outputs (make notebooks.strip)"
+    printf '%s\n' "$nbs_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$NOTEBOOKS_IMAGE" >/dev/null 2>&1; then
+    skip "notebooks: $NOTEBOOKS_IMAGE not built yet (make notebooks.build) — headless FAST run of notebooks/*.ipynb"
+elif nbr_out="$(timeout 900 docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" --group-add 1234 \
+        --network none -e BRAINSTACK_REPO=/repo -w /repo -v "$repo_root:/repo:ro" \
+        "$NOTEBOOKS_IMAGE" /repo/notebooks/run_notebooks.py 2>&1)" \
+     && printf '%s\n' "$nbr_out" | grep -qE '^  ok    99_smoke\.ipynb '; then
+    pass "notebooks: nbclient FAST run in-image ok — $(suite_summary "$nbr_out")"
+else
+    fail "notebooks: a notebook failed (or the smoke notebook did not run) in $NOTEBOOKS_IMAGE"
+    printf '%s\n' "$nbr_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #

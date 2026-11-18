@@ -1,0 +1,5 @@
+# Notebooks are committed WITHOUT outputs. The clean filter strips them at `git add`;
+# it is local git config, so run `make notebooks.gitfilter` once per checkout. `make test`
+# checks the result either way (notebooks/nbstrip.py --check).
+notebooks/**/*.ipynb filter=nbstripout diff=ipynb
+notebooks/*.ipynb filter=nbstripout diff=ipynb
