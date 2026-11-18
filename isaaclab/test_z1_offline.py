@@ -250,6 +250,49 @@ class EvaluateReachTest(unittest.TestCase):
 SCRIPTS = HERE.parent / "scripts"
 
 
+class IdealRolloutTest(unittest.TestCase):
+    """z1_lab.ideal_reach_rollout / gripper_joint_types (notebook 05's CPU half)."""
+
+    def test_the_gripper_has_one_fixed_and_one_revolute_jaw(self):
+        j = z1_lab.gripper_joint_types()
+        self.assertEqual({k: v["type"] for k, v in j.items()},
+                         {"gripperStator": "fixed", z1_lab.GRIPPER_JOINT: "revolute"})
+        self.assertEqual(j[z1_lab.GRIPPER_JOINT]["child"], "gripperMover")
+        self.assertEqual(j["gripperStator"]["parent"], z1_lab.EE_BODY)
+        self.assertEqual(z1_lab.JOINTS.index(z1_lab.GRIPPER_JOINT), 6)       # the 7th joint
+
+    def test_the_ideal_rollout_reaches_every_sampled_target_and_then_closes_the_jaw(self):
+        kin = z1_lab.TcpKinematics()
+        start = kin.tcp(np.array(z1_lab.HOME_ARM))
+        open_, closed = z1_lab.gripper_limits()
+        for target in z1_lab.sample_targets(np.random.default_rng(3), 6):
+            r = z1_lab.ideal_reach_rollout(start, target, reach_steps=120, grip_steps=30)
+            self.assertEqual(len(r["actions"]), 150)
+            self.assertTrue(all(len(a) == z1_lab.ACTION_DIM for a in r["actions"]))
+            self.assertTrue(bool(z1_lab.reach_success(r["pos_err_m"][119], r["rot_err_rad"][119])))
+            self.assertLess(r["pos_err_m"][-1], 1e-6)
+            self.assertLess(r["rot_err_rad"][-1], 1e-6)
+            np.testing.assert_allclose(r["T"], target, atol=1e-6)
+            # each step respects the controller's per-step clips
+            a = np.array(r["actions"])
+            self.assertLessEqual(np.linalg.norm(a[:, :3], axis=1).max(), z1_lab.REACH_MAX_DPOS_M + 1e-12)
+            self.assertLessEqual(np.linalg.norm(a[:, 3:6], axis=1).max(), z1_lab.REACH_MAX_DROT_RAD + 1e-12)
+            # jaw: open during the reach, closed afterwards
+            self.assertEqual(set(r["gripper_cmd"][:120]), {0.0})
+            self.assertEqual(set(r["gripper_cmd"][120:]), {1.0})
+            self.assertAlmostEqual(r["jaw_rad"][0], open_)
+            self.assertAlmostEqual(r["jaw_rad"][-1], closed)
+
+    def test_the_ideal_rollout_does_not_reach_in_too_few_steps(self):
+        kin = z1_lab.TcpKinematics()
+        start = kin.tcp(np.array(z1_lab.HOME_ARM))
+        target = start.copy()
+        target[:3, 3] += [0.2, 0.0, 0.0]            # 20 cm away at <= 2 cm per step
+        r = z1_lab.ideal_reach_rollout(start, target, reach_steps=5, grip_steps=0)
+        self.assertFalse(bool(z1_lab.reach_success(r["pos_err_m"][-1], r["rot_err_rad"][-1])))
+        self.assertAlmostEqual(r["pos_err_m"][-1], 0.2 - 5 * z1_lab.REACH_MAX_DPOS_M, places=9)
+
+
 @unittest.skipUnless((SCRIPTS / "z1_reach.sh").is_file(), "scripts/ not mounted (in-image run)")
 class WrapperTest(unittest.TestCase):
     def _dry(self, *extra):
@@ -268,6 +311,14 @@ class WrapperTest(unittest.TestCase):
                        "--seed 7", "--out /checkpoints/isaaclab/z1/reach/smoke_seed7.json", "--min-rate 0.9",
                        "--gpus all", "scripts/z1_reach_track.py", "--task-id t_x"]:
             self.assertIn(needle, out)
+
+    def test_trace_and_video_flags_are_forwarded_and_off_by_default(self):
+        r = self._dry("--label", "nb", "--seed", "3", "--video", "--trace")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--out /checkpoints/isaaclab/z1/reach/nb_seed3.json --video --trace", r.stdout)
+        plain = self._dry("--label", "nb").stdout
+        self.assertNotIn("--video", plain)
+        self.assertNotIn("--trace", plain)
 
     def test_bad_arguments_exit_2(self):
         for bad in (["--num-envs", "0"], ["--seed", "-1"], ["--label", "a/b"], ["--min-rate", "1.5"], ["--bogus"]):

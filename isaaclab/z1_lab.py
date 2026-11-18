@@ -155,6 +155,18 @@ def gripper_command(joint_pos) -> np.ndarray:
     return (np.asarray(joint_pos, dtype=np.float64) - offset) / scale
 
 
+def gripper_joint_types() -> dict[str, dict]:
+    """The gripper fragment's joints as the URDF declares them: {joint: {type, parent, child}}.
+    One of them is fixed (the stator jaw is part of link06) and one revolute (jointGripper,
+    the 7th joint): the Z1 gripper has a SINGLE moving jaw."""
+    out = {}
+    for e in ET.fromstring(f"<fragment>{z1_urdf.GRIPPER_FRAGMENT.read_text()}</fragment>"):
+        if e.tag == "joint":
+            out[e.get("name")] = {"type": e.get("type"), "parent": e.find("parent").get("link"),
+                                  "child": e.find("child").get("link")}
+    return out
+
+
 def _fragment_joint_xyz(name: str) -> np.ndarray:
     joints = {e.get("name"): e for e in ET.fromstring(
         f"<fragment>{z1_urdf.GRIPPER_FRAGMENT.read_text()}</fragment>") if e.tag == "joint"}
@@ -287,6 +299,42 @@ def apply_delta_pose(pos, R, action) -> tuple[np.ndarray, np.ndarray]:
     checks the controller against it): p + dpos, R(rotvec) @ R."""
     a = np.asarray(action, dtype=np.float64)
     return np.asarray(pos) + a[:3] * ARM_ACTION_SCALE, rotvec_to_matrix(a[3:6] * ARM_ACTION_SCALE) @ R
+
+
+def ideal_reach_rollout(T_start, T_target, reach_steps: int = 120, grip_steps: int = 30) -> dict:
+    """The scripted reach on an IDEAL arm, CPU only: every delta-pose action is applied
+    exactly (`apply_delta_pose`, i.e. a perfect differential IK and a perfect drive) and the
+    jaw sits at its commanded angle. It exercises the ACTION CONTRACT (what a 7-number action
+    means, and that the controller converges under it), not the simulated arm: tracking error,
+    joint limits and the IK itself are what `z1_reach_check.py` measures on the GPU.
+
+    Jaw open (command 0) for ``reach_steps`` steps, then closed (1) for ``grip_steps``.
+    Returns per-step lists: ``actions`` (7,), ``pos_err_m``, ``rot_err_rad`` (after the
+    step), ``gripper_cmd``, ``jaw_rad``; and the final 4x4 ``T``."""
+    T_start, T_target = np.asarray(T_start, dtype=np.float64), np.asarray(T_target, dtype=np.float64)
+    pos, R = T_start[:3, 3].copy(), T_start[:3, :3].copy()
+    out = {"actions": [], "pos_err_m": [], "rot_err_rad": [], "gripper_cmd": [], "jaw_rad": []}
+
+    def quat(M):
+        v = matrix_to_rotvec(M)
+        a = float(np.linalg.norm(v))
+        return np.array([0.0, 0.0, 0.0, 1.0]) if a < 1e-12 else np.concatenate([np.sin(a / 2) * v / a, [np.cos(a / 2)]])
+
+    q_target = quat(T_target[:3, :3])
+    for t in range(reach_steps + grip_steps):
+        cmd = 0.0 if t < reach_steps else 1.0
+        a = scripted_reach_action(pos, quat(R), T_target[:3, 3], q_target, cmd)[0]
+        pos, R = apply_delta_pose(pos, R, a)
+        pe, re = reach_errors(pos, quat(R), T_target[:3, 3], q_target)
+        out["actions"].append(a.tolist())
+        out["pos_err_m"].append(float(pe[0]))
+        out["rot_err_rad"].append(float(re[0]))
+        out["gripper_cmd"].append(cmd)
+        out["jaw_rad"].append(float(gripper_target(a[6])))
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, pos
+    out["T"] = T
+    return out
 
 
 # ----------------------------------------------------------- URDF kinematics
