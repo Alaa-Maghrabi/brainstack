@@ -324,8 +324,9 @@ def measure_torch(fn, warmup: int = 10, iters: int = 50, device: str = "cuda") -
 
 def measure_standins(parts=None, precision: str = "fp16", tokens: dict | None = None, warmup: int = 10,
                      iters: int = 50, device: str = "cuda") -> dict:
-    """Each contract part as a size stand-in on ``device``, one at a time, then all
-    resident together: parameters, weights memory, peak allocated memory, pass latency.
+    """Each contract part as a size stand-in on ``device``, loaded one after another and
+    kept resident: parameters, weights memory, pass latency, and the peak allocated memory
+    during that part's timed calls (CUMULATIVE: it includes the parts loaded before it).
     ``tokens``: sequence length per part (default: 256 image patches, 64 text tokens, 16
     for the heads, a 16-action chunk + 16 condition tokens, 16 latent tokens)."""
     import torch
