@@ -350,6 +350,22 @@ def active_sets_of(active: np.ndarray) -> list[tuple[str, ...]]:
 
 
 # --------------------------------------------------------------------------- generator labels
+def generator_features(state_rows, family: str, plan_meta: dict) -> np.ndarray:
+    """Decision-model features for generator episodes: the 39-number privileged state
+    (``schema.state_vector`` rows), the task family (one-hot over ``generator.FAMILIES``)
+    and the plan's parameters (the numbers the instruction carries). (N, 39 + F + P)."""
+    from synergy import generator
+
+    rows = np.atleast_2d(np.asarray(state_rows, float))
+    fam_names = list(generator.FAMILIES)
+    task = np.zeros(len(fam_names))
+    task[fam_names.index(family)] = 1.0
+    plan = np.zeros(primitives.PARAM_DIM)
+    for stage in plan_meta["stages"]:
+        plan += primitives.pack_params(stage["params"])
+    return np.concatenate([rows, np.tile(task, (len(rows), 1)), np.tile(plan, (len(rows), 1))], axis=1)
+
+
 def generator_dataset(split: str, n_episodes: int, held_out_pairs=None, failure_fraction: float = 0.5,
                       max_steps: int = 600) -> dict:
     """Real generator episodes on the kinematic fake, as decision-model rows. Features:
@@ -369,12 +385,7 @@ def generator_dataset(split: str, n_episodes: int, held_out_pairs=None, failure_
         res = generator.run_episode(scene, start, start.id, spec["family"], spec["failure_type"], max_steps=max_steps)
         d = res.data
         steps = len(d["action"])
-        task = np.zeros(len(fam_names))
-        task[fam_names.index(spec["family"])] = 1.0
-        plan = np.zeros(primitives.PARAM_DIM)
-        for stage in res.meta["plan"]["stages"]:
-            plan += primitives.pack_params(stage["params"])
-        x = np.concatenate([d["observation.state"], np.tile(task, (steps, 1)), np.tile(plan, (steps, 1))], axis=1)
+        x = generator_features(d["observation.state"], spec["family"], res.meta["plan"])
         failing = np.asarray(d["failure_injected"]).reshape(-1).astype(float)
         rows["X"] += list(x)
         rows["active"] += list(d["active_primitives"])

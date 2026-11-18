@@ -23,6 +23,12 @@ var ``BRAINSTACK_REAL_<PART>="package.module:function"``):
 ``forward_model``  -> ``{"model": ForwardModel, "scale": per-dim residual std,
                       "calib": [episodes], "val_nominal": [episodes],
                       "val_failures": [episodes]}`` with ``toy_forward.Episode`` items.
+``loop``           -> ``{"nominal": [runs], "failures": {correction: [runs]}, "env": str}``
+                      with ``toy_loop.LoopRun`` items: the whole loop (real selector,
+                      executor and forward model) on Isaac Lab, privileged state, ``val``
+                      episodes, the same induced failures under each of
+                      ``toy_loop.CORRECTIONS``. The entry point READS finished runs (the
+                      GPU job wrote them); it never boots a simulator in the kernel.
 
 Data handed over by an entry point must come from train / val / calib only: the
 notebooks call the test-split guard, and no entry point may read ``test_*`` before
@@ -41,8 +47,9 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
-PARTS = ("executor", "selector", "forward_model")
+PARTS = ("executor", "selector", "forward_model", "loop")
 REAL_ENTRY = {
+    "loop": "synergy.loop:notebook_probe",                  # the three real modules on Isaac Lab (notebook 10)
     "executor": "synergy.executor:notebook_probe",          # Pilot B (PLAN.md §9.3)
     "selector": "synergy.selector:notebook_probe",          # Pilot C (PLAN.md §9.4)
     "forward_model": "synergy.forward_model:notebook_probe",  # late Phase 1 (PLAN.md §4.7)

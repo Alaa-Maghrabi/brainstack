@@ -112,11 +112,12 @@ def rollouts(world: ToyWorld, split: str, n: int, steps: int = 40, failure: str 
 
 # --------------------------------------------------------------------------- model
 class RidgeForwardModel:
-    """z' ~ W^T [1, z, a, tanh(P [z, a])]."""
+    """z' ~ W^T [1, z, a, tanh(P [z, a])]. ``n_inputs``: latent size + action-chunk size
+    (default: the toy world's)."""
 
-    def __init__(self, n_features: int = 32, seed: int = 0):
+    def __init__(self, n_features: int = 32, seed: int = 0, n_inputs: int = LATENT + HORIZON * ACTION):
         rng = np.random.default_rng(seed)
-        self._P = rng.standard_normal((LATENT + HORIZON * ACTION, n_features)) * 0.3
+        self._P = rng.standard_normal((n_inputs, n_features)) * 0.3
         self.W = None
 
     def _phi(self, z, a):
@@ -143,8 +144,8 @@ def fit(train_episodes, n_features: int = 32, ridge: float = 1e-3, seed: int = 0
     if len(train_episodes) < 5:
         raise ValueError("need at least 5 training rollouts")
     cut = len(train_episodes) - max(1, len(train_episodes) // 5)
-    model = RidgeForwardModel(n_features, seed)
     z, a, nxt = _pairs(train_episodes[:cut])
+    model = RidgeForwardModel(n_features, seed, n_inputs=z.shape[1] + a.shape[1])
     f = model._phi(z, a)
     model.W = np.linalg.solve(f.T @ f + ridge * len(f) * np.eye(f.shape[1]), f.T @ nxt)
     z, a, nxt = _pairs(train_episodes[cut:])
