@@ -89,13 +89,15 @@ RUN mkdir -p /isaac-sim/kit/cache /isaac-sim/kit/data /isaac-sim/kit/logs /works
          /isaac-sim/kit/data /isaac-sim/kit/logs /workspace
 
 RUN mkdir -p /opt/brainstack-isaaclab
-COPY --chown=isaac-sim:isaac-sim lift_check.py lift_eval.py test_isaaclab_offline.py /opt/brainstack-isaaclab/
+COPY --chown=isaac-sim:isaac-sim lift_check.py lift_eval.py rollout.py test_isaaclab_offline.py \
+     test_rollout_offline.py /opt/brainstack-isaaclab/
 
 USER isaac-sim
 
 # GPU-free build gate: the pairing, torch + sm_120, rsl_rl, and the offline suite
 # (task registry, versions). A broken install fails here, not on the GPU.
-RUN "${ISAACLAB_PATH}/isaaclab.sh" -p /opt/brainstack-isaaclab/test_isaaclab_offline.py
+RUN "${ISAACLAB_PATH}/isaaclab.sh" -p /opt/brainstack-isaaclab/test_isaaclab_offline.py \
+    && "${ISAACLAB_PATH}/isaaclab.sh" -p /opt/brainstack-isaaclab/test_rollout_offline.py --require-video
 
 WORKDIR /workspace
 ENTRYPOINT ["/opt/IsaacLab/isaaclab.sh", "-p"]

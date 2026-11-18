@@ -2,6 +2,7 @@
 
     isaaclab.sh -p z1_reach_check.py --headless [--num_envs 32] [--rounds 2]
                 [--reach-steps 120] [--grip-steps 30] [--seed 0] [--out /checkpoints/....json]
+                [--trace] [--video]
 
 One Kit boot, env `Brainstack-Reach-Z1-IK-Rel-v0` (z1_env.py):
 
@@ -18,6 +19,11 @@ One Kit boot, env `Brainstack-Reach-Z1-IK-Rel-v0` (z1_env.py):
   3. gripper  the jaw must sit at the open angle after the reach, then reach the closed
               angle after --grip-steps steps of command 1 (pose held meanwhile)
   4. limits   no joint ever leaves its URDF limits (+1 mrad)
+
+``--trace`` writes ``<out>.trace.json`` (TCP position / rotation error, jaw angle and jaw
+command of the first 4 envs at every control step of every round, rollout.py); ``--video``
+also records the Kit perspective camera aimed at env 0 to ``<out>.mp4`` and implies
+``--trace``. Neither changes the targets, the controller or the verdict.
 
 Prints ``Z1_REACH_SUMMARY: {json}``, ``Z1_REACH_TRACKING: {json}`` (metrics/params for
 MLflow `synergy/w1/z1-reach-ik`), then ``Z1_REACH_OK`` or ``Z1_REACH_FAIL: <reasons>``
@@ -37,6 +43,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import rollout  # noqa: E402  (Kit-free at import time)
 import z1_lab  # noqa: E402  (Isaac-Lab-free)
 
 
@@ -51,8 +58,15 @@ def _parse():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--min-rate", type=float, default=z1_lab.MIN_REACH_RATE)
     p.add_argument("--out", default=None, help="write the summary JSON here (container path)")
+    p.add_argument("--trace", action="store_true", help="write <out>.trace.json (first 4 envs, every step)")
+    p.add_argument("--video", action="store_true", help="record env 0 to <out>.mp4 (implies --trace)")
     add_launcher_args(p)
     args, hydra_args = setup_preset_cli(p)
+    if (args.video or args.trace) and not args.out:
+        p.error("--trace / --video write next to --out: give --out")
+    if args.video:
+        args.trace = True
+        args.enable_cameras = True      # as upstream play.py --video: RTX in a headless Kit
     sys.argv = [sys.argv[0]] + hydra_args
     return args
 
@@ -128,7 +142,9 @@ def _run(env_cfg, args, t0: float) -> int:
     _, gaps = z1_env.prepare_z1_urdf()
 
     boot_s = time.time() - t0
-    env = gym.make(z1_env.TASK_ID, cfg=env_cfg)
+    if args.video and getattr(env_cfg, "video_recorder", None) is not None:
+        env_cfg.video_recorder.window_width, env_cfg.video_recorder.window_height = rollout.VIDEO_SIZE
+    env = gym.make(z1_env.TASK_ID, cfg=env_cfg, render_mode="rgb_array" if args.video else None)
     uenv = env.unwrapped
     robot = uenv.scene["robot"]
     stats: dict = {
@@ -165,6 +181,18 @@ def _run(env_cfg, args, t0: float) -> int:
     pos_errs, rot_errs, pos_after_grip, rot_after_grip = [], [], [], []
     open_err, closed_err, limit_violation, finite = 0.0, 0.0, 0.0, True
     steps_to_tol = []
+    trace = rollout.Trace("z1_reach", float(uenv.step_dt), args.num_envs, {
+        "task": z1_env.TASK_ID, "seed": args.seed, "rounds": args.rounds, "reach_steps": args.reach_steps,
+        "grip_steps": args.grip_steps, "pos_tol_m": z1_lab.REACH_POS_TOL_M,
+        "rot_tol_deg": z1_lab.REACH_ROT_TOL_DEG, "jaw_open_rad": float(open_),
+        "jaw_closed_rad": float(closed)}) if args.trace else None
+    sink, video_error = None, None
+    if args.video:
+        try:
+            rollout.aim_camera(uenv, "z1_reach")
+            sink = rollout.FrameSink(fps=1.0 / float(uenv.step_dt))
+        except Exception as exc:  # the video is an extra: the check still runs
+            video_error = f"{type(exc).__name__}: {exc}"
     t_run = time.time()
     with torch.inference_mode():
         for rnd in range(args.rounds):
@@ -178,6 +206,15 @@ def _run(env_cfg, args, t0: float) -> int:
                 q = robot.data.joint_pos.torch
                 finite = finite and bool(torch.isfinite(q).all())
                 limit_violation = max(limit_violation, float(torch.clamp(torch.maximum(lo - q, q - hi), min=0).max()))
+                if trace is not None:
+                    tcp_t, cmd_t = tcp_and_command()
+                    pe_t, re_t = z1_lab.reach_errors(tcp_t[:, :3], tcp_t[:, 3:], cmd_t[:, :3], cmd_t[:, 3:])
+                    trace.add(pos_err_m=pe_t, rot_err_rad=re_t, jaw_rad=q[:, grip_idx], gripper_cmd=gripper)
+                if sink is not None and video_error is None:
+                    try:
+                        sink.offer(uenv.render())
+                    except Exception as exc:
+                        video_error = f"{type(exc).__name__}: {exc}"
                 if t < args.reach_steps:
                     tcp, cmd = tcp_and_command()
                     pe, re = z1_lab.reach_errors(tcp[:, :3], tcp[:, 3:], cmd[:, :3], cmd[:, 3:])
@@ -227,6 +264,19 @@ def _run(env_cfg, args, t0: float) -> int:
         stats["gpu_name"] = torch.cuda.get_device_name(0)
     except Exception as exc:  # informative only
         stats["gpu_mem_note"] = repr(exc)
+
+    if trace is not None:
+        video_path, trace_path = rollout.sidecar_paths(args.out)
+        stats["trace"] = str(trace.write(trace_path))
+        if args.video:
+            if video_error is None:
+                try:
+                    stats["video"] = sink.write(video_path)
+                except Exception as exc:
+                    video_error = f"{type(exc).__name__}: {exc}"
+            if video_error is not None:
+                stats["video_error"] = video_error
+                print(f"Z1_REACH_VIDEO_FAIL: {video_error}", flush=True)
 
     problems = z1_lab.evaluate_reach(stats, min_rate=args.min_rate)
     tracking = {

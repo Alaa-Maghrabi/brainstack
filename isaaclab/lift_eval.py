@@ -3,6 +3,7 @@
     isaaclab.sh -p lift_eval.py --headless --checkpoint /checkpoints/.../model_1499.pt
                                 [--task Isaac-Lift-Cube-Franka-v0] [--episodes 50]
                                 [--seed 1000] [--out /checkpoints/.../eval.json]
+                                [--trace] [--video]
 
 One episode per env, all ``--episodes`` envs in parallel, one reset from
 ``--seed``, the task's own randomisation (cube pose, commanded goal), the
@@ -23,6 +24,13 @@ Also reported, never used for the verdict: the stock task's own goal criterion
 (3-D distance to the goal < 0.05 m, its reward's success_threshold) and
 "ever reached the height" during the episode.
 
+``--trace`` writes ``<out>.trace.json``: object height, goal height, object-to-TCP
+distance and the early-end flag of the first 4 envs at every control step (rollout.py).
+``--video`` also records the Kit perspective camera aimed at env 0 to ``<out>.mp4`` (plus
+``<out>.mp4.filmstrip.jpg``); it implies ``--trace`` and turns the cameras on. Neither
+changes the policy, the seed or the scoring; a failed render is reported as
+``video_error`` in the summary and never changes the verdict.
+
 Prints ``ISAACLAB_EVAL_SUMMARY: {json}`` then ``ISAACLAB_EVAL_OK`` when the
 evaluation RAN (a 0/50 policy still prints OK: the score is the result, not a
 pass/fail). The pure part (``wilson``, ``score``) is importable without Kit.
@@ -36,6 +44,9 @@ import math
 import os
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rollout  # noqa: E402  (Kit-free at import time)
 
 DEFAULT_TASK = "Isaac-Lift-Cube-Franka-v0"
 HEIGHT_TOL = 0.01   # m, PLAN.md 4.3 item 4
@@ -153,8 +164,15 @@ def _parse():
     parser.add_argument("--episodes", type=int, default=50)
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--out", default=None, help="write the summary JSON here")
+    parser.add_argument("--trace", action="store_true", help="write <out>.trace.json (first 4 envs, every step)")
+    parser.add_argument("--video", action="store_true", help="record env 0 to <out>.mp4 (implies --trace)")
     add_launcher_args(parser)
     args, hydra_args = setup_preset_cli(parser)
+    if (args.video or args.trace) and not args.out:
+        parser.error("--trace / --video write next to --out: give --out")
+    if args.video:
+        args.trace = True
+        args.enable_cameras = True      # as upstream play.py --video: RTX in a headless Kit
     sys.argv = [sys.argv[0]] + hydra_args
     return args
 
@@ -210,7 +228,9 @@ def _run(env_cfg, agent_cfg, args) -> int:
     if std_type is not None:
         agent_cfg.actor.distribution_cfg.std_type = std_type
 
-    env = gym.make(args.task, cfg=env_cfg)
+    if args.video and getattr(env_cfg, "video_recorder", None) is not None:
+        env_cfg.video_recorder.window_width, env_cfg.video_recorder.window_height = rollout.VIDEO_SIZE
+    env = gym.make(args.task, cfg=env_cfg, render_mode="rgb_array" if args.video else None)
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)  # resets once
     uenv = env.unwrapped
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
@@ -234,6 +254,16 @@ def _run(env_cfg, agent_cfg, args) -> int:
     early = torch.zeros(n, dtype=torch.bool, device=uenv.device)
     ever = torch.zeros(n, dtype=torch.bool, device=uenv.device)
     obs = env.get_observations()
+    trace = rollout.Trace("lift", float(uenv.step_dt), n, {
+        "task": args.task, "checkpoint": args.checkpoint, "seed": args.seed, "episodes": n,
+        "height_tol": HEIGHT_TOL, "held_tol": HELD_TOL}) if args.trace else None
+    sink, video_error = None, None
+    if args.video:
+        try:
+            rollout.aim_camera(uenv, "lift")
+            sink = rollout.FrameSink(fps=1.0 / float(uenv.step_dt), every=2)
+        except Exception as exc:  # the video is an extra: the evaluation still runs
+            video_error = f"{type(exc).__name__}: {exc}"
     # Step horizon-1 times: the horizon-th step times out and auto-resets, which
     # would overwrite the final state we score.
     with torch.inference_mode():
@@ -243,6 +273,15 @@ def _run(env_cfg, agent_cfg, args) -> int:
             early |= dones.bool()
             at_h = (_t(obj.data.root_pos_w)[:, 2] - goal0[:, 2]).abs() <= HEIGHT_TOL
             ever |= at_h & ~early
+            if trace is not None:
+                o = _t(obj.data.root_pos_w)[:, :3]
+                trace.add(object_z=o[:, 2], goal_z=goal0[:, 2], early_done=early,
+                          object_ee_dist=torch.linalg.norm(o - _t(ee.data.target_pos_w)[..., 0, :], dim=-1))
+            if sink is not None and video_error is None:
+                try:
+                    sink.offer(uenv.render())
+                except Exception as exc:
+                    video_error = f"{type(exc).__name__}: {exc}"
         obj_w = _t(obj.data.root_pos_w)[:, :3]
         ee_w = _t(ee.data.target_pos_w)[..., 0, :]
         goal = goal_w()
@@ -258,6 +297,18 @@ def _run(env_cfg, agent_cfg, args) -> int:
         "device": str(uenv.device),
         "eval_s": round(time.time() - t0, 1),
     })
+    if trace is not None:
+        video_path, trace_path = rollout.sidecar_paths(args.out)
+        summary["trace"] = str(trace.write(trace_path))
+        if args.video:
+            if video_error is None:
+                try:
+                    summary["video"] = sink.write(video_path)
+                except Exception as exc:
+                    video_error = f"{type(exc).__name__}: {exc}"
+            if video_error is not None:
+                summary["video_error"] = video_error
+                print(f"ISAACLAB_EVAL_VIDEO_FAIL: {video_error}", flush=True)
     text = json.dumps(summary, sort_keys=True)
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

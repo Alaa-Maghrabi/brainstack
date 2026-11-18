@@ -7,10 +7,12 @@
 #
 #   scripts/z1_reach.sh [--num-envs N] [--rounds R] [--reach-steps N] [--grip-steps N]
 #                       [--seed S] [--min-rate F] [--label NAME] [--log] [--task-id T]
-#                       [--timeout SEC] [--dry-run]
+#                       [--trace] [--video] [--timeout SEC] [--dry-run]
 #       Runs from the TREE (isaaclab/ + isaac/ bind-mounted read-only, no image rebuild).
 #       Summary JSON -> $NAS_CHECKPOINTS/isaaclab/z1/reach/<label>_seed<S>.json
 #       (/checkpoints/... in the container). Success = Z1_REACH_OK in the output.
+#       --trace: per-step errors + jaw angle of the first 4 envs -> <label>_seed<S>.trace.json;
+#       --video: also the Kit camera on env 0 -> <label>_seed<S>.mp4 (isaaclab/rollout.py).
 #       --log: on success AND failure, log the run to MLflow synergy/w1/z1-reach-ik
 #       through scripts/track.sh (tags: git commit, split=none, seed, prereg=none).
 #
@@ -24,7 +26,7 @@ cd "$repo_root"
 IMAGE="${ISAACLAB_IMAGE:-brainstack-isaaclab:latest}"
 NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
 
-usage() { sed -n '2,17p' "$0"; }
+usage() { sed -n '2,19p' "$0"; }
 
 NUM_ENVS=32
 ROUNDS=2
@@ -37,6 +39,7 @@ LOG=0
 TASK_ID=""
 TIMEOUT="${Z1_REACH_TIMEOUT:-1800}"
 DRY_RUN=0
+rollout_flags=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --num-envs|--num_envs) NUM_ENVS="${2:-}"; shift 2 ;;
@@ -47,6 +50,7 @@ while [[ $# -gt 0 ]]; do
         --min-rate)    MIN_RATE="${2:-}"; shift 2 ;;
         --label)       LABEL="${2:-}"; shift 2 ;;
         --log)         LOG=1; shift ;;
+        --trace|--video) rollout_flags+=("$1"); shift ;;
         --task-id)     TASK_ID="${2:-}"; shift 2 ;;
         --timeout)     TIMEOUT="${2:-}"; shift 2 ;;
         --dry-run)     DRY_RUN=1; shift ;;
@@ -90,6 +94,7 @@ script=(/opt/brainstack-tree/isaaclab/z1_reach_check.py --headless
         --num_envs "$NUM_ENVS" --rounds "$ROUNDS" --reach-steps "$REACH_STEPS"
         --grip-steps "$GRIP_STEPS" --seed "$SEED" --out "/checkpoints/$out_rel")
 [[ -n "$MIN_RATE" ]] && script+=(--min-rate "$MIN_RATE")
+script+=("${rollout_flags[@]}")
 args+=("$IMAGE" "${script[@]}")
 marker="Z1_REACH_OK"
 echo "z1 reach: envs=$NUM_ENVS rounds=$ROUNDS reach_steps=$REACH_STEPS grip_steps=$GRIP_STEPS seed=$SEED commit=$commit"

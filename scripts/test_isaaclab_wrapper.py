@@ -167,6 +167,16 @@ class IsaacLabWrapperTest(unittest.TestCase):
         self.assertEqual(self.run_wrapper("eval", "--checkpoint", "/checkpoints/m.pt", "--bogus").returncode, 2)
         self.assertEqual(self.run_wrapper("check", "--checkpoint", "/checkpoints/m.pt").returncode, 2)
 
+    def test_eval_trace_and_video_flags_reach_lift_eval_only_in_eval_mode(self):
+        r = self.run_wrapper("eval", "--checkpoint", "/checkpoints/m.pt", "--out", "/checkpoints/e.json",
+                             "--video", "--trace", FAKE_OUTPUT="ISAACLAB_EVAL_OK")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.run_args()[-4:], ["--out", "/checkpoints/e.json", "--video", "--trace"])
+        r = self.run_wrapper("eval", "--checkpoint", "/checkpoints/m.pt", FAKE_OUTPUT="ISAACLAB_EVAL_OK")
+        self.assertNotIn("--video", self.run_args())      # off unless asked for
+        self.assertNotIn("--trace", self.run_args())
+        self.assertEqual(self.run_wrapper("check", "--video").returncode, 2)
+
     def test_eval_without_marker_fails(self):
         r = self.run_wrapper("eval", "--checkpoint", "/checkpoints/m.pt", FAKE_OUTPUT="ISAACLAB_EVAL_FAIL: x")
         self.assertEqual(r.returncode, 1)

@@ -15,10 +15,13 @@
 #       checkpoints land in $NAS_CHECKPOINTS/isaaclab/runs/logs/rsl_rl/<experiment>/<date>/.
 #       Success = exit 0 AND a model_*.pt written by THIS run (ISAACLAB_TRAIN_OK).
 #   scripts/isaaclab.sh eval --checkpoint /checkpoints/... [--task ID] [--episodes N]
-#                            [--seed N] [--out /checkpoints/....json] [--timeout SEC] [--dry-run]
+#                            [--seed N] [--out /checkpoints/....json] [--trace] [--video]
+#                            [--timeout SEC] [--dry-run]
 #       isaaclab/lift_eval.py: N episodes of the checkpoint, success = PLAN.md 4.3
 #       item 4 (lift by the goal height +-1 cm, held) + Wilson 95% CI. Paths are
 #       container paths (/checkpoints = $NAS_CHECKPOINTS). ISAACLAB_EVAL_OK = it ran.
+#       --trace: per-step state of the first 4 envs -> <out>.trace.json; --video: also the
+#       Kit camera on env 0 -> <out>.mp4 (isaaclab/rollout.py). Scoring is unchanged.
 #
 # Exit codes: 0 ok · 1 the run failed · 2 preconditions / usage.
 
@@ -31,7 +34,7 @@ IMAGE="${ISAACLAB_IMAGE:-brainstack-isaaclab:latest}"
 NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
 DEFAULT_TASK="Isaac-Lift-Cube-Franka-v0"
 
-usage() { sed -n '2,23p' "$0"; }
+usage() { sed -n '2,26p' "$0"; }
 
 mode="${1:-}"
 [[ $# -gt 0 ]] && shift
@@ -49,6 +52,7 @@ CHECKPOINT=""
 EPISODES=50
 SEED=1000
 OUT=""
+rollout_flags=()
 case "$mode" in
     check) TIMEOUT="${ISAACLAB_CHECK_TIMEOUT:-1200}" ;;
     eval)  TIMEOUT="${ISAACLAB_EVAL_TIMEOUT:-1800}" ;;
@@ -67,6 +71,10 @@ while [[ $# -gt 0 ]]; do
                     --seed) SEED="${2:-}" ;; --out) OUT="${2:-}" ;;
                 esac
                 shift 2
+            elif [[ $mode == train ]]; then extra+=("$1"); shift
+            else echo "unknown argument for $mode: $1" >&2; exit 2; fi ;;
+        --trace|--video)
+            if [[ $mode == eval ]]; then rollout_flags+=("$1"); shift
             elif [[ $mode == train ]]; then extra+=("$1"); shift
             else echo "unknown argument for $mode: $1" >&2; exit 2; fi ;;
         --num-envs|--num_envs)
@@ -118,7 +126,7 @@ if [[ $mode == check ]]; then
     echo "isaaclab check: task=$TASK num_envs=$NUM_ENVS steps=$STEPS timeout=${TIMEOUT}s image=$IMAGE"
 elif [[ $mode == eval ]]; then
     args+=(-v "$NAS_CHECKPOINTS:/checkpoints" "$IMAGE" /opt/brainstack-isaaclab/lift_eval.py --headless
-           --task "$TASK" --checkpoint "$CHECKPOINT" --episodes "$EPISODES" --seed "$SEED" --out "$OUT")
+           --task "$TASK" --checkpoint "$CHECKPOINT" --episodes "$EPISODES" --seed "$SEED" --out "$OUT" "${rollout_flags[@]}")
     marker="ISAACLAB_EVAL_OK"
     echo "isaaclab eval: task=$TASK checkpoint=$CHECKPOINT episodes=$EPISODES seed=$SEED timeout=${TIMEOUT}s image=$IMAGE"
     echo "               summary -> $OUT"

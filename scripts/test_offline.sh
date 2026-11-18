@@ -139,6 +139,24 @@ else
     fail "isaaclab: test_isaaclab_offline.py failed in $ISAACLAB_IMAGE"
     printf '%s\n' "$il_out" | sed 's/^/    /' | tail -25
 fi
+# rollout.py (trace + video for `make isaaclab.eval --video` / `isaaclab.z1.reach --video`):
+# the trace cases on the host; the mp4 writer where imageio-ffmpeg lives, on the TREE.
+if ro_out="$(timeout 120 python3 isaaclab/test_rollout_offline.py 2>&1)"; then
+    pass "isaaclab: test_rollout_offline.py (host) ok — $(suite_summary "$ro_out")"
+else
+    fail "isaaclab: test_rollout_offline.py (host) failed"
+    printf '%s\n' "$ro_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "isaaclab: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — rollout video writer"
+elif roi_out="$(timeout 300 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/isaaclab/test_rollout_offline.py --require-video 2>&1)"; then
+    pass "isaaclab: test_rollout_offline.py in-image (video) ok — $(suite_summary "$roi_out")"
+else
+    fail "isaaclab: test_rollout_offline.py in-image failed in $ISAACLAB_IMAGE"
+    printf '%s\n' "$roi_out" | sed 's/^/    /' | tail -25
+fi
 if ilw_out="$(timeout 120 python3 scripts/test_isaaclab_wrapper.py 2>&1)"; then
     pass "isaaclab: test_isaaclab_wrapper.py ok — $(printf '%s\n' "$ilw_out" | grep -oE 'Ran [0-9]+ tests')"
 else

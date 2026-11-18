@@ -324,6 +324,9 @@ isaaclab.eval: ## Isaac Lab RSL-RL checkpoint eval (GPU): N episodes, PLAN.md 4.
 isaaclab.test: ## Offline Isaac Lab checks (no GPU): pairing, torch sm_120, rsl_rl, task registry in-image + wrapper argv on the host
 	docker run --rm --platform linux/amd64 $(ISAACLAB_IMAGE) \
 		/opt/brainstack-isaaclab/test_isaaclab_offline.py
+	python3 isaaclab/test_rollout_offline.py
+	docker run --rm --platform linux/amd64 -v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_rollout_offline.py --require-video
 	python3 scripts/test_isaaclab_wrapper.py
 
 isaaclab.z1.test: ## Offline Z1 + gripper Isaac Lab checks (no GPU): URDF facts, gripper map, TCP, reachable targets, IK convention, wrapper — host, then the Isaac Lab configs + gym id in the image on the TREE
