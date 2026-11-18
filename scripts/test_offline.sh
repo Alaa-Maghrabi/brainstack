@@ -175,6 +175,9 @@ fi
 #     (Wilson, paired bootstrap, McNemar, Clopper-Pearson coverage, ECE, effect size).
 #     Plus synergy/test_status_offline.py (host, stdlib): the MILESTONES/DECISIONS
 #     parsers and the notebook-00 environment probes (never raise on missing targets).
+#     Plus synergy/test_toy_offline.py (host, numpy): the toy stand-ins behind notebooks
+#     07-09 (contract.py real-module loader + no-text check, toy_executor fusion F1/F2/F3,
+#     toy_decision conformal sets + decision rule, toy_forward surprise threshold).
 # --------------------------------------------------------------------------- #
 if st_out="$(timeout 120 python3 synergy/test_stats_offline.py 2>&1)"; then
     pass "synergy: test_stats_offline.py (host) ok — $(suite_summary "$st_out")"
@@ -187,6 +190,12 @@ if su_out="$(timeout 120 python3 synergy/test_status_offline.py 2>&1)"; then
 else
     fail "synergy: test_status_offline.py (host) failed"
     printf '%s\n' "$su_out" | sed 's/^/    /' | tail -25
+fi
+if ty_out="$(timeout 300 python3 synergy/test_toy_offline.py 2>&1)"; then
+    pass "synergy: test_toy_offline.py (host) ok — $(suite_summary "$ty_out")"
+else
+    fail "synergy: test_toy_offline.py (host) failed"
+    printf '%s\n' "$ty_out" | sed 's/^/    /' | tail -25
 fi
 if sy_out="$(timeout 300 python3 synergy/test_synergy_offline.py 2>&1)"; then
     pass "synergy: test_synergy_offline.py (host) ok — $(suite_summary "$sy_out")"
