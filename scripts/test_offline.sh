@@ -155,12 +155,20 @@ fi
 #     v3 write + read-back per split, the writer's leak refusals). SKIPs without the image.
 #     Plus synergy/test_stats_offline.py (host, numpy): the PLAN.md 8 statistics
 #     (Wilson, paired bootstrap, McNemar, Clopper-Pearson coverage, ECE, effect size).
+#     Plus synergy/test_status_offline.py (host, stdlib): the MILESTONES/DECISIONS
+#     parsers and the notebook-00 environment probes (never raise on missing targets).
 # --------------------------------------------------------------------------- #
 if st_out="$(timeout 120 python3 synergy/test_stats_offline.py 2>&1)"; then
     pass "synergy: test_stats_offline.py (host) ok — $(suite_summary "$st_out")"
 else
     fail "synergy: test_stats_offline.py (host) failed"
     printf '%s\n' "$st_out" | sed 's/^/    /' | tail -25
+fi
+if su_out="$(timeout 120 python3 synergy/test_status_offline.py 2>&1)"; then
+    pass "synergy: test_status_offline.py (host) ok — $(suite_summary "$su_out")"
+else
+    fail "synergy: test_status_offline.py (host) failed"
+    printf '%s\n' "$su_out" | sed 's/^/    /' | tail -25
 fi
 if sy_out="$(timeout 300 python3 synergy/test_synergy_offline.py 2>&1)"; then
     pass "synergy: test_synergy_offline.py (host) ok — $(suite_summary "$sy_out")"

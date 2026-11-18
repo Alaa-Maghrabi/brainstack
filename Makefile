@@ -339,8 +339,9 @@ isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
 		--entrypoint bash $(ISAACLAB_IMAGE)
 
-synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/leakage, post-conditions, start states, failures, schema, stats.py — host python3, then in the Isaac Lab image on the TREE with pyarrow (dataset write/read-back)
+synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/leakage, post-conditions, start states, failures, schema, stats.py, status.py (MILESTONES/DECISIONS parsers + env probes) — host python3, then in the Isaac Lab image on the TREE with pyarrow (dataset write/read-back)
 	python3 synergy/test_stats_offline.py
+	python3 synergy/test_status_offline.py
 	python3 synergy/test_synergy_offline.py
 	docker run --rm --platform linux/amd64 \
 		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
