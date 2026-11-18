@@ -26,7 +26,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from eureka import accounting, harness, llm, prompts, reward_code  # noqa: E402
+from eureka import accounting, browse, harness, llm, prompts, reward_code  # noqa: E402
 from eureka.cache import CacheCorrupt, RewardCache, cache_key, sha256_text  # noqa: E402
 
 FIXTURES = HERE / "fixtures" / "lift_v0"
@@ -1012,6 +1012,161 @@ def test_isaac_trainer_imports_without_kit_and_pins_the_val_block():
 
     m = importlib.import_module("eureka.isaac_reward_train")
     assert m.VAL_BLOCK == harness.VAL_BLOCK and m.DEFAULT_TASK == prompts.PRIMITIVES["lift"]["task"]
+
+
+# =========================================================================== browse (read-only views)
+def _finished_run(d):
+    """The 8 x 3 fixture loop with the full run and the report, as make_harness leaves it."""
+    h, runner, clock = make_harness(d)
+    cfg = fixture_cfg()
+    for r in (1, 2, 3):
+        h.gen(r, cfg, {"proxy_iterations": 10} if r == 1 else None)
+        h.train(r)
+    h.select()
+    h.full()
+    return h, h.report()
+
+
+def _tree_digest(root: Path) -> dict:
+    return {str(p.relative_to(root)): sha256_text(p.read_text()) for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def test_browse_lists_and_verifies_every_cache_record_without_writing():
+    with tempfile.TemporaryDirectory() as d:
+        h, rep = _finished_run(d)
+        before = _tree_digest(h.root)
+        rows = browse.cache_listing(h.root)
+        assert len(rows) == len({c["cache_key"] for c in rep["cache"]}) and rows, len(rows)
+        assert all(r["verified"] and not r["problem"] for r in rows), [r["problem"] for r in rows]
+        assert {r["provider"] for r in rows} == {"fixture"} and {r["first_run"] for r in rows} == {"lift-t1"}
+        assert all(len(r["key"]) == 64 and r["params"]["temperature"] == 1.0 and r["prompt_chars"] > 100 for r in rows)
+        rec = browse.record(h.root, rows[0]["key"])
+        assert sha256_text(rec["response_text"]) == rows[0]["response_sha256"]
+        raises(KeyError, browse.record, h.root, "0" * 64)
+        browse.run_cache_check(h.root, "lift-t1")
+        browse.candidate_rows(h.root, "lift-t1")
+        browse.reflection_tables(h.root, "lift-t1")
+        browse.ledger_summary(h.root)
+        browse.split_audit(h.root, "lift-t1")
+        assert _tree_digest(h.root) == before          # nothing was written or touched
+
+
+def test_browse_flags_a_tampered_record_and_a_swapped_reward_file():
+    with tempfile.TemporaryDirectory() as d:
+        h, rep = _finished_run(d)
+        check = browse.run_cache_check(h.root, "lift-t1")
+        assert len(check) == 24
+        assert all(r["record_verified"] and r["reward_matches_record"] and r["prompt_matches_record"]
+                   and r["model_matches_run"] for r in check)
+        assert all(r["reward_file_matches"] in (True, None) for r in check)
+        valid = next(r for r in check if r["reward_file_matches"])
+        # 1. a reward.py edited after the fact no longer hashes to the candidate's sha256
+        rp = h.round_dir(valid["round"]) / f"cand_{valid['index']}" / "reward.py"
+        rp.write_text(rp.read_text() + "\n# edited\n")
+        again = {(r["round"], r["index"]): r for r in browse.run_cache_check(h.root, "lift-t1")}
+        assert again[(valid["round"], valid["index"])]["reward_file_matches"] is False
+        # 2. a cache record whose reward code was edited is refused, by the listing and by the run check
+        cp = h.cache.path(valid["cache_key"])
+        rec = json.loads(cp.read_text())
+        rec["reward_code"] = rec["reward_code"] + "\n# edited\n"
+        cp.write_text(json.dumps(rec))
+        bad = [r for r in browse.cache_listing(h.root) if not r["verified"]]
+        assert [r["key"] for r in bad] == [valid["cache_key"]] and "reward_sha256" in bad[0]["problem"]
+        hit = [r for r in browse.run_cache_check(h.root, "lift-t1") if r["cache_key"] == valid["cache_key"]]
+        assert hit and all(r["record_found"] and not r["record_verified"] and r["problem"] for r in hit)
+        raises(CacheCorrupt, browse.record, h.root, valid["cache_key"])
+        assert any("reward_sha256" in p for p in browse.split_audit(h.root, "lift-t1"))
+
+
+def test_browse_candidate_rows_and_reflection_tables_match_the_report():
+    with tempfile.TemporaryDirectory() as d:
+        h, rep = _finished_run(d)
+        rows = browse.candidate_rows(h.root, "lift-t1")
+        assert len(rows) == 24 and {r["round"] for r in rows} == {1, 2, 3}
+        by = {(r["round"], r["index"]): r for r in rows}
+        for rd in rep["rounds"]:
+            for c in rd["candidates"]:
+                row = by[(rd["round"], c["index"])]
+                assert row["status"] == c["status"] and row["reward_sha256"] == c["reward_sha256"]
+                assert row.get("successes") == c.get("val_successes")
+                assert row["best_of_round"] == (c["index"] == rd["best"])
+        assert sum(r["best_of_round"] for r in rows) == 3
+        tables = browse.reflection_tables(h.root, "lift-t1")
+        assert sorted(tables) == [1, 2, 3] and all("| # | reward sha256 | status |" in t for t in tables.values())
+        assert tables[1].count("\n") == 2 + 8              # header + rule + all 8 candidates
+        assert browse.reflection_prompt_carries_table(h.root, "lift-t1", 2)
+        assert browse.reflection_prompt_carries_table(h.root, "lift-t1", 3)
+        (h.round_dir(1) / "cand_0" / "result.json").write_text(json.dumps({"ok": False, "error": "timed out"}))
+        assert not browse.reflection_prompt_carries_table(h.root, "lift-t1", 2)   # the prompt predates the edit
+
+
+def test_browse_ledger_summary_splits_the_cap_per_run():
+    with tempfile.TemporaryDirectory() as d:
+        h, rep = _finished_run(d)
+        h.ledger.append({"primitive": "lift", "run": "lift-other", "phase": "proxy", "unit": "x",
+                         "started_utc": "2099-01-01T00:00:00Z", "gpu_s": 3600.0, "usd": 0.0})
+        h.ledger.append({"primitive": "push", "run": "push-1", "phase": "proxy", "unit": "x",
+                         "started_utc": "2099-01-01T00:00:00Z", "gpu_s": 7200.0, "usd": 0.0})
+        s = browse.ledger_summary(h.root, "lift", cap=12.0)
+        assert [r["run"] for r in s["runs"]] == ["lift-t1", "lift-other"]
+        assert abs(sum(r["gpu_hours_run"] for r in s["runs"]) - s["gpu_hours_primitive_total"]) < 1e-3
+        assert abs(s["gpu_hours_primitive_total"] - (rep["accounting"]["gpu_hours_primitive_total"] + 1.0)) < 1e-3
+        assert s["within_cap"] and abs(s["share_of_cap"] - s["gpu_hours_primitive_total"] / 12.0) < 1e-9
+        assert not browse.ledger_summary(h.root, "lift", cap=1.0)["within_cap"]
+        assert browse.ledger_summary(h.root, "push")["gpu_hours_primitive_total"] == 2.0
+
+
+def test_browse_equal_steps_compares_at_the_stock_budget_and_keeps_the_like_for_like_flag():
+    with tempfile.TemporaryDirectory() as d:
+        h, rep = _finished_run(d)
+        e = browse.equal_steps(rep)
+        assert e["equal_env_steps"] and e["env_steps_eureka"] == e["env_steps_stock"] == 147_456_000
+        assert e["eureka"]["episodes"] == e["stock"]["episodes"] == 50 and e["eval_seed"] == 1000
+        assert e["stock"]["successes"] == 49 and e["stock"]["ppo_std_type"] == "scalar"
+        assert e["like_for_like"] == rep["ppo_std_type"]["like_for_like"]
+        assert e["stock_same_trainer_proxy"] is None
+        assert e["wilson_intervals_separated"] is False          # 47/50 vs 49/50 overlap
+        zero = json.loads(json.dumps(rep))
+        zero["full"]["eval"].update(successes=0, success_rate=0.0, wilson95=[0.0, 0.071])
+        assert browse.equal_steps(zero)["wilson_intervals_separated"] is True
+        short = json.loads(json.dumps(rep))
+        short["full"]["train"]["env_steps"] = 73_728_000
+        assert browse.equal_steps(short)["equal_env_steps"] is False
+        none = json.loads(json.dumps(rep))
+        none["full"] = None
+        assert browse.equal_steps(none)["eureka"] is None and not browse.equal_steps(none)["equal_env_steps"]
+
+
+def test_browse_split_audit_is_clean_on_val_and_names_every_test_split_leak():
+    with tempfile.TemporaryDirectory() as d:
+        h, rep = _finished_run(d)
+        assert browse.split_audit(h.root, "lift-t1") == []
+        assert [browse.split_of_seed(s) for s in (0, 1_000_000, 2_000_000, 3_000_000, 5_999_999)] == \
+            ["train", "val", "calib", "test_id", "test_compound"]
+        raises(ValueError, browse.split_of_seed, 6_000_000)
+        rj = h.run_dir / "run.json"
+        run = json.loads(rj.read_text())
+        # 1. the run declares a test split
+        rj.write_text(json.dumps({**run, "split": "test_id"}))
+        assert any("declares split 'test_id'" in p for p in browse.split_audit(h.root, "lift-t1"))
+        # 2. the fitness seed sits in a test block
+        rj.write_text(json.dumps({**run, "params": {**run["params"], "val_seed": 3_000_007}}))
+        assert any("test_id block" in p for p in browse.split_audit(h.root, "lift-t1"))
+        rj.write_text(json.dumps(run))
+        # 3. a candidate was scored on a test-block seed
+        res = h.round_dir(2) / "cand_1" / "result.json"
+        keep = res.read_text()
+        r = json.loads(keep)
+        r["val"] = {**r["val"], "split": "val", "seed": 4_000_000}
+        res.write_text(json.dumps(r))
+        assert any("round 2 candidate 1 was scored" in p for p in browse.split_audit(h.root, "lift-t1"))
+        res.write_text(keep)
+        # 4. a prompt names a test split
+        pp = h.round_dir(3) / "prompt.json"
+        msgs = json.loads(pp.read_text())
+        msgs[-1]["content"] += "\nNow do it for the test_shift tasks."
+        pp.write_text(json.dumps(msgs))
+        assert any("round 3 prompt" in p and "test-split" in p for p in browse.split_audit(h.root, "lift-t1"))
 
 
 if __name__ == "__main__":
