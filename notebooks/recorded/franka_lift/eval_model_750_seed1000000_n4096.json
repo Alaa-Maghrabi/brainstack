@@ -1,0 +1,28 @@
+{
+  "checkpoint": "/checkpoints/isaaclab/runs/logs/rsl_rl/franka_lift/2026-11-16_16-29-37_stock-t_f9cbc7ce/model_750.pt",
+  "device": "cuda:0",
+  "early_done": 0,
+  "episodes": 4096,
+  "eval_s": 38.5,
+  "ever_at_height": 3327,
+  "height_err_median": 0.008036136627197266,
+  "height_tol": 0.01,
+  "held_tol": 0.05,
+  "horizon_steps": 250,
+  "scored_at_step": 249,
+  "seed": 1000000,
+  "step_dt": 0.02,
+  "stock_goal_rate": 0.999755859375,
+  "stock_goal_successes": 4095,
+  "stock_goal_wilson95": [
+    0.9986182969663738,
+    0.9999569018847606
+  ],
+  "success_rate": 0.64013671875,
+  "successes": 2622,
+  "task": "Isaac-Lift-Cube-Franka-v0",
+  "wilson95": [
+    0.6253132067107798,
+    0.6546976209103981
+  ]
+}

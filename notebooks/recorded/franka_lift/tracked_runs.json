@@ -1,0 +1,59 @@
+{
+  "experiment": "synergy/w1/franka-lift-stock",
+  "experiment_id": "3",
+  "runs": [
+    {
+      "metrics": {
+        "early_done": 0.0,
+        "env_steps": 147456000.0,
+        "episodes": 50.0,
+        "eval_wall_clock_s": 34.0,
+        "gpu_hours": 0.698,
+        "height_err_median_m": 0.00169,
+        "stock_goal_rate": 1.0,
+        "stock_goal_wilson95_lo": 0.9287,
+        "success_rate": 0.98,
+        "successes": 49.0,
+        "train_final_mean_reward": 148.55,
+        "train_gpu_hours": 0.689,
+        "train_steps_per_s": 168376.0,
+        "train_wall_clock_s": 2480.0,
+        "wilson95_hi": 0.9965,
+        "wilson95_lo": 0.895
+      },
+      "params": {
+        "checkpoint": "/checkpoints/isaaclab/runs/logs/rsl_rl/franka_lift/2026-11-16_16-29-37_stock-t_f9cbc7ce/model_1499.pt",
+        "env_step_budget": "147456000",
+        "eval_episodes": "50",
+        "eval_success": "PLAN.md 4.3 item 4: |object_z-goal_z|<=0.01 m, object-TCP<=0.05 m, no early termination, at step 249/250",
+        "isaaclab": "v3.0.0-beta2.patch1",
+        "isaacsim": "6.0.1.0",
+        "max_iterations": "1500",
+        "num_envs": "4096",
+        "num_steps_per_env": "24",
+        "ppo_cfg": "stock",
+        "reward": "stock",
+        "task": "Isaac-Lift-Cube-Franka-v0",
+        "trainer": "rsl_rl-5.0.1"
+      },
+      "run_id": "8fd78dbffba14c378210a6da67b6bfc5",
+      "run_name": "stock-ppo-seed42-t_f9cbc7ce",
+      "start_time_ms": 1794849450425,
+      "status": "FINISHED",
+      "tags": {
+        "arm": "stock-reward",
+        "eval_seed": "1000",
+        "git_commit": "c2cacec47a64",
+        "gpu": "RTX 5090",
+        "host": "alaa-B650E-AORUS-ELITE-X-AX-ICE",
+        "mlflow.runName": "stock-ppo-seed42-t_f9cbc7ce",
+        "phase": "S0",
+        "prereg": "none",
+        "seed": "42",
+        "split": "train+eval-stock-dist",
+        "status": "pass",
+        "task_id": "t_f9cbc7ce"
+      }
+    }
+  ]
+}

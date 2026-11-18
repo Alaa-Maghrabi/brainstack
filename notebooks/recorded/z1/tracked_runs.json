@@ -1,0 +1,51 @@
+{
+  "experiment": "synergy/w1/z1-reach-ik",
+  "experiment_id": "4",
+  "runs": [
+    {
+      "metrics": {
+        "gripper_closed_err_max_rad": 3.271465402576723e-06,
+        "gripper_open_err_max_rad": 1.430511474609375e-06,
+        "held_through_grip": 64.0,
+        "joint_limit_violation_max_rad": 0.0,
+        "pos_err_cm_max": 0.06931400475413742,
+        "pos_err_cm_median": 0.0021313455727493386,
+        "reach_rate": 1.0,
+        "reach_success": 64.0,
+        "reach_total": 64.0,
+        "rot_err_deg_max": 0.052634733296768973,
+        "rot_err_deg_median": 0.003727831417959535,
+        "run_s": 5.3
+      },
+      "params": {
+        "control_hz": "30.0",
+        "grip_steps": "30",
+        "ik_method": "dls",
+        "min_rate": "0.95",
+        "num_envs": "32",
+        "reach_steps": "120",
+        "rounds": "2",
+        "seed": "3",
+        "task": "Brainstack-Reach-Z1-IK-Rel-v0",
+        "tcp_offset": "0.185,0.0,-0.009",
+        "urdf_commit": "f10d1c6add85785542fed20fc5e3b4e66a13f64b"
+      },
+      "run_id": "4bc0dcacfdab449f8a9a09495ed184f1",
+      "run_name": "z1-reach-w1-seed3",
+      "start_time_ms": 1794855545468,
+      "status": "FINISHED",
+      "tags": {
+        "embodiment": "z1-gripper",
+        "git_commit": "37b1385e892b",
+        "host": "alaa-B650E-AORUS-ELITE-X-AX-ICE",
+        "mlflow.runName": "z1-reach-w1-seed3",
+        "phase": "S3",
+        "prereg": "none",
+        "seed": "3",
+        "split": "none",
+        "status": "pass",
+        "task_id": "t_b4ce3d75"
+      }
+    }
+  ]
+}

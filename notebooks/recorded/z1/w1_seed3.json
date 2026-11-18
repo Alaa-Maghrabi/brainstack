@@ -1,0 +1,463 @@
+{
+  "stats": {
+    "task": "Brainstack-Reach-Z1-IK-Rel-v0",
+    "num_envs": 32,
+    "rounds": 2,
+    "seed": 3,
+    "reach_steps": 120,
+    "grip_steps": 30,
+    "device": "cuda:0",
+    "physics_dt": 0.016666666666666666,
+    "step_dt": 0.03333333333333333,
+    "action_dim": 7,
+    "joint_names": [
+      "joint1",
+      "joint2",
+      "joint3",
+      "joint4",
+      "joint5",
+      "joint6",
+      "jointGripper"
+    ],
+    "body_names": [
+      "world",
+      "link01",
+      "link02",
+      "link03",
+      "link04",
+      "link05",
+      "link06",
+      "gripperMover"
+    ],
+    "tcp_offset": [
+      0.185,
+      0.0,
+      -0.009
+    ],
+    "urdf_source": {
+      "repo": "https://github.com/unitreerobotics/unitree_ros",
+      "path": "robots/z1_description/xacro/z1.urdf + robot.xacro (UnitreeGripper:=true)",
+      "commit": "f10d1c6add85785542fed20fc5e3b4e66a13f64b",
+      "licence": "BSD-3-Clause",
+      "provenance": "isaac/assets/z1/PROVENANCE.md"
+    },
+    "urdf_gaps": {
+      "source": "/opt/brainstack-tree/isaac/assets/z1/z1.urdf",
+      "mesh_root": null,
+      "links_visuals_substituted": [
+        "link00",
+        "link01",
+        "link02",
+        "link03",
+        "link04",
+        "link05",
+        "link06",
+        "gripperStator",
+        "gripperMover"
+      ],
+      "links_left_invisible": [],
+      "links_collision_added": [
+        "link01",
+        "link05"
+      ],
+      "links_without_collision": [],
+      "gripper": true,
+      "gripper_links": [
+        "gripperStator",
+        "gripperMover"
+      ],
+      "links_collision_substituted": [
+        "gripperStator",
+        "gripperMover"
+      ]
+    },
+    "target_ranges": {
+      "pos_x": [
+        0.3,
+        0.4
+      ],
+      "pos_y": [
+        -0.15,
+        0.15
+      ],
+      "pos_z": [
+        0.12,
+        0.28
+      ],
+      "roll": [
+        -0.7853981633974483,
+        0.7853981633974483
+      ],
+      "pitch": [
+        0.5235987755982988,
+        1.0471975511965976
+      ],
+      "yaw": [
+        -0.4,
+        0.4
+      ]
+    },
+    "pos_tol_m": 0.02,
+    "rot_tol_deg": 10.0,
+    "joint_limits_sim": {
+      "joint1": [
+        -2.6179938316345215,
+        2.6179938316345215
+      ],
+      "joint2": [
+        0.0,
+        2.96705961227417
+      ],
+      "joint3": [
+        -2.879793167114258,
+        0.0
+      ],
+      "joint4": [
+        -1.5184364318847656,
+        1.5184364318847656
+      ],
+      "joint5": [
+        -1.3439035415649414,
+        1.3439035415649414
+      ],
+      "joint6": [
+        -2.7925267219543457,
+        2.7925267219543457
+      ],
+      "jointGripper": [
+        -1.5707963705062866,
+        0.0
+      ]
+    },
+    "collision_shapes": {
+      "link01": 1,
+      "link02": 3,
+      "link03": 2,
+      "link04": 1,
+      "link05": 1,
+      "link06": 4,
+      "gripperMover": 3
+    },
+    "links_without_collision": [],
+    "reach_total": 64,
+    "reach_success": 64,
+    "reach_rate": 1.0,
+    "pos_err_cm": {
+      "mean": 0.0036603659651279377,
+      "median": 0.0021313455727493386,
+      "max": 0.06931400475413742
+    },
+    "rot_err_deg": {
+      "mean": 0.007796540750898279,
+      "median": 0.003727831417959535,
+      "max": 0.052634733296768973
+    },
+    "held_through_grip": 64,
+    "steps_to_tolerance": {
+      "median": 37.5,
+      "max": 79,
+      "never": 0
+    },
+    "gripper_open_err_max": 1.430511474609375e-06,
+    "gripper_closed_err_max": 3.271465402576723e-06,
+    "joint_limit_violation_max": 0.0,
+    "finite": true,
+    "boot_s": 14.7,
+    "run_s": 5.3,
+    "per_target": [
+      {
+        "pos_err_cm": 0.003,
+        "rot_err_deg": 0.053
+      },
+      {
+        "pos_err_cm": 0.004,
+        "rot_err_deg": 0.008
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.02
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.007
+      },
+      {
+        "pos_err_cm": 0.003,
+        "rot_err_deg": 0.005
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.016
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.002
+      },
+      {
+        "pos_err_cm": 0.0,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.069,
+        "rot_err_deg": 0.039
+      },
+      {
+        "pos_err_cm": 0.004,
+        "rot_err_deg": 0.004
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.013
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.006,
+        "rot_err_deg": 0.007
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.006
+      },
+      {
+        "pos_err_cm": 0.0,
+        "rot_err_deg": 0.011
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.004
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.002
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.002
+      },
+      {
+        "pos_err_cm": 0.003,
+        "rot_err_deg": 0.011
+      },
+      {
+        "pos_err_cm": 0.003,
+        "rot_err_deg": 0.022
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.006
+      },
+      {
+        "pos_err_cm": 0.0,
+        "rot_err_deg": 0.022
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.01
+      },
+      {
+        "pos_err_cm": 0.006,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.01,
+        "rot_err_deg": 0.045
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.002
+      },
+      {
+        "pos_err_cm": 0.004,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.007
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.004
+      },
+      {
+        "pos_err_cm": 0.007,
+        "rot_err_deg": 0.031
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.009
+      },
+      {
+        "pos_err_cm": 0.005,
+        "rot_err_deg": 0.003
+      },
+      {
+        "pos_err_cm": 0.009,
+        "rot_err_deg": 0.003
+      },
+      {
+        "pos_err_cm": 0.004,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.004
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.0
+      },
+      {
+        "pos_err_cm": 0.0,
+        "rot_err_deg": 0.011
+      },
+      {
+        "pos_err_cm": 0.003,
+        "rot_err_deg": 0.003
+      },
+      {
+        "pos_err_cm": 0.003,
+        "rot_err_deg": 0.007
+      },
+      {
+        "pos_err_cm": 0.004,
+        "rot_err_deg": 0.014
+      },
+      {
+        "pos_err_cm": 0.005,
+        "rot_err_deg": 0.003
+      },
+      {
+        "pos_err_cm": 0.007,
+        "rot_err_deg": 0.006
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.003
+      },
+      {
+        "pos_err_cm": 0.003,
+        "rot_err_deg": 0.002
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.004,
+        "rot_err_deg": 0.002
+      },
+      {
+        "pos_err_cm": 0.006,
+        "rot_err_deg": 0.002
+      },
+      {
+        "pos_err_cm": 0.004,
+        "rot_err_deg": 0.007
+      },
+      {
+        "pos_err_cm": 0.003,
+        "rot_err_deg": 0.002
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.007
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.007
+      },
+      {
+        "pos_err_cm": 0.003,
+        "rot_err_deg": 0.003
+      },
+      {
+        "pos_err_cm": 0.007,
+        "rot_err_deg": 0.005
+      },
+      {
+        "pos_err_cm": 0.002,
+        "rot_err_deg": 0.005
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.002
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.001
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.015
+      },
+      {
+        "pos_err_cm": 0.0,
+        "rot_err_deg": 0.002
+      },
+      {
+        "pos_err_cm": 0.001,
+        "rot_err_deg": 0.001
+      }
+    ],
+    "gpu_mem_max_gib": 0.008,
+    "gpu_name": "NVIDIA GeForce RTX 5090"
+  },
+  "tracking": {
+    "metrics": {
+      "reach_rate": 1.0,
+      "reach_success": 64,
+      "reach_total": 64,
+      "pos_err_cm_median": 0.0021313455727493386,
+      "pos_err_cm_max": 0.06931400475413742,
+      "rot_err_deg_median": 0.003727831417959535,
+      "rot_err_deg_max": 0.052634733296768973,
+      "held_through_grip": 64,
+      "gripper_open_err_max_rad": 1.430511474609375e-06,
+      "gripper_closed_err_max_rad": 3.271465402576723e-06,
+      "joint_limit_violation_max_rad": 0.0,
+      "run_s": 5.3
+    },
+    "params": {
+      "task": "Brainstack-Reach-Z1-IK-Rel-v0",
+      "num_envs": 32,
+      "rounds": 2,
+      "seed": 3,
+      "reach_steps": 120,
+      "grip_steps": 30,
+      "control_hz": 30.0,
+      "ik_method": "dls",
+      "tcp_offset": [
+        0.185,
+        0.0,
+        -0.009
+      ],
+      "urdf_commit": "f10d1c6add85785542fed20fc5e3b4e66a13f64b",
+      "min_rate": 0.95
+    },
+    "status": "pass"
+  },
+  "problems": []
+}
