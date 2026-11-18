@@ -1,0 +1,12 @@
+# Notebook tooling added on top of brainstack-isaaclab (docker/notebooks.Dockerfile).
+# Installed under a constraints file frozen from the base image, so these can only ADD
+# packages. matplotlib and scipy are already in the base; listed so a base that drops
+# them fails the build instead of a notebook.
+jupyterlab>=4.2,<5
+nbclient>=0.10,<1
+nbformat>=5.10,<6
+papermill>=2.6,<3
+nbstripout>=0.7,<1
+ipykernel>=6.29,<8
+matplotlib
+scipy

@@ -36,6 +36,9 @@ ISAAC_IMAGE    ?= brainstack-isaac:latest
 # Isaac Lab v3.0.0-beta2.patch1, a sibling image built FROM $(ISAAC_IMAGE)
 # (DECISIONS.md D1/D8). See isaaclab/README.md.
 ISAACLAB_IMAGE ?= brainstack-isaaclab:latest
+# JupyterLab + nbclient/papermill/nbstripout as a thin layer FROM $(ISAACLAB_IMAGE)
+# (docker/notebooks.Dockerfile). Served on 127.0.0.1:8605 only. See notebooks/README.md.
+NOTEBOOKS_IMAGE ?= brainstack-notebooks:latest
 TASK           ?= Isaac-Lift-Cube-Franka-v0
 # TRACKING_URI has no default here: scripts/track.py probes nas then 127.0.0.1.
 # It is forwarded only when the caller set it (env, .env or `make X=...`).
@@ -58,6 +61,8 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.z1.test isaaclab.z1.reach \
         synergy.test synergy.gen \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
+        notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
+        notebooks.run notebooks.strip notebooks.strip.check notebooks.gitfilter notebooks.shell \
         tracking.build tracking.up tracking.down tracking.ping \
         tracking.milestones tracking.testrun
 
@@ -71,7 +76,7 @@ verify: ## Check the environment: repo layout, NFS, Blackwell GPU stack, base im
 	@BRAINSTACK_BASE_IMAGE=$(BASE_IMAGE) scripts/verify.sh
 
 test: ## Offline gate, no GPU: milestones gates + worldmodels & isaac test suites
-	@WORLDMODELS_IMAGE=$(WORLDMODELS_IMAGE) ISAAC_IMAGE=$(ISAAC_IMAGE) \
+	@WORLDMODELS_IMAGE=$(WORLDMODELS_IMAGE) ISAAC_IMAGE=$(ISAAC_IMAGE) NOTEBOOKS_IMAGE=$(NOTEBOOKS_IMAGE) \
 		bash scripts/test_offline.sh
 
 base.build: ## Build the shared Blackwell base image (linux/amd64)
@@ -343,6 +348,48 @@ synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/le
 
 synergy.gen: ## Synergy Phase 0 sample dataset for ONE split on the Franka (GPU) — ARGS="--split train [--episodes 8] [--name p0sample] [--overwrite]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy.sh gen $(ARGS)
+
+# Notebooks (objective t_507b2ec6, W8; notebooks/README.md). JupyterLab binds 127.0.0.1:8605
+# ONLY (token auth, token in ~/.config/brainstack/notebooks.token, never in git); from the
+# laptop: ssh -N -L 8605:127.0.0.1:8605 gpu-worker. Isaac Sim/Kit is never booted in a kernel.
+NOTEBOOKS_ENV = NOTEBOOKS_IMAGE=$(NOTEBOOKS_IMAGE) ISAACLAB_IMAGE=$(ISAACLAB_IMAGE)
+
+notebooks.build: ## Build the notebooks image: jupyterlab + nbclient + papermill + nbstripout FROM brainstack-isaaclab (pins unchanged, asserted)
+	@$(NOTEBOOKS_ENV) bash scripts/notebooks.sh build
+
+notebooks: ## Serve JupyterLab on 127.0.0.1:8605 (detached container, token auth, repo mounted at /repo); prints the URL + the laptop SSH tunnel. Stop: make notebooks.stop
+	@$(NOTEBOOKS_ENV) bash scripts/notebooks.sh up
+
+notebooks.stop: ## Stop the JupyterLab container
+	@$(NOTEBOOKS_ENV) bash scripts/notebooks.sh down
+
+notebooks.status: ## Is JupyterLab up on 127.0.0.1:8605?
+	@$(NOTEBOOKS_ENV) bash scripts/notebooks.sh status
+
+notebooks.url: ## Print the JupyterLab URL with the token (do not paste it anywhere public)
+	@$(NOTEBOOKS_ENV) bash scripts/notebooks.sh url
+
+notebooks.test: ## Headless FAST run (NB_FULL unset, CPU) of every notebooks/*.ipynb via nbclient in the container; fails on any cell error; + _common.py unit tests + strip check
+	@$(NOTEBOOKS_ENV) bash scripts/notebooks.sh test $(ARGS)
+
+notebooks.run: ## Execute ONE notebook headless and archive the executed copy to the NAS — NB=notebooks/<x>.ipynb [NB_FULL=1 (GPU: run it through robolab-job start <name> --gpu)]
+	@$(NOTEBOOKS_ENV) $(if $(NB_FULL),NB_FULL=$(NB_FULL)) bash scripts/notebooks.sh run "$(NB)" $(ARGS)
+
+notebooks.strip: ## Strip outputs from every notebook under notebooks/ in place (host python3, stdlib)
+	@python3 notebooks/nbstrip.py --in-place notebooks
+
+notebooks.strip.check: ## Fail if any committed-to-be notebook under notebooks/ carries outputs or execution counts (host python3, stdlib)
+	@python3 notebooks/nbstrip.py --check notebooks
+
+notebooks.gitfilter: ## Install the local git clean filter so `git add notebooks/*.ipynb` stages stripped notebooks (.gitattributes names it; the filter lives in .git/config)
+	git config --local filter.nbstripout.clean "python3 notebooks/nbstrip.py --filter"
+	git config --local filter.nbstripout.smudge cat
+	git config --local filter.nbstripout.required true
+	git config --local diff.ipynb.textconv "python3 notebooks/nbstrip.py --textconv"
+
+notebooks.shell: ## Interactive shell in the notebooks image, repo mounted, no GPU
+	docker run --rm -it --platform linux/amd64 -v $(CURDIR):/repo -w /repo \
+		--entrypoint bash $(NOTEBOOKS_IMAGE)
 
 # Eureka harness (PLAN.md 4.4, S0 W2; eureka/README.md). gen talks to the LLM (no GPU job);
 # train/full are GPU jobs: robolab-job start <name> --gpu --dir <repo> -- make eureka.train ARGS=...
