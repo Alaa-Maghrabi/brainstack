@@ -178,6 +178,9 @@ fi
 #     Plus synergy/test_toy_offline.py (host, numpy): the toy stand-ins behind notebooks
 #     07-09 (contract.py real-module loader + no-text check, toy_executor fusion F1/F2/F3,
 #     toy_decision conformal sets + decision rule, toy_forward surprise threshold).
+#     Plus synergy/test_system_offline.py (host, numpy): the modules behind notebooks
+#     10-12 (toy_loop end-to-end loop + correction arms, budget.py PLAN 4.8 parser and
+#     memory arithmetic, baselines.py paired GR00T / ACT rows from notebooks/recorded/).
 # --------------------------------------------------------------------------- #
 if st_out="$(timeout 120 python3 synergy/test_stats_offline.py 2>&1)"; then
     pass "synergy: test_stats_offline.py (host) ok — $(suite_summary "$st_out")"
@@ -196,6 +199,12 @@ if ty_out="$(timeout 300 python3 synergy/test_toy_offline.py 2>&1)"; then
 else
     fail "synergy: test_toy_offline.py (host) failed"
     printf '%s\n' "$ty_out" | sed 's/^/    /' | tail -25
+fi
+if ts_out="$(timeout 300 python3 synergy/test_system_offline.py 2>&1)"; then
+    pass "synergy: test_system_offline.py (host) ok — $(suite_summary "$ts_out")"
+else
+    fail "synergy: test_system_offline.py (host) failed"
+    printf '%s\n' "$ts_out" | sed 's/^/    /' | tail -25
 fi
 if sy_out="$(timeout 300 python3 synergy/test_synergy_offline.py 2>&1)"; then
     pass "synergy: test_synergy_offline.py (host) ok — $(suite_summary "$sy_out")"
