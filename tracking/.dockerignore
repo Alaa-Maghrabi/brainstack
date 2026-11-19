@@ -1,3 +1,5 @@
-# The Dockerfile COPYs nothing from this directory (MLflow is installed from PyPI at a pinned version),
-# so the build context is empty by design. Un-ignore a path here before COPYing it.
+# The Dockerfile COPYs only requirements.lock from this directory (MLflow is installed from
+# PyPI at a pinned version, constrained by that lock), so the build context is that one
+# file by design. Un-ignore a path here before COPYing it.
 *
+!requirements.lock

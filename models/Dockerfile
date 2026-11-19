@@ -23,7 +23,11 @@ ENV PYTHONUNBUFFERED=1 \
     HF_HUB_DISABLE_TELEMETRY=1 \
     HOME=/tmp
 
-RUN pip install --no-cache-dir \
+# requirements.lock is the full resolved set (`make deps.lock`), used as a constraint so
+# a rebuild installs exactly the recorded transitive versions. To bump a pin: change it
+# here, cut the lock back to its comment header, `make models.build deps.lock`, commit both.
+COPY requirements.lock /tmp/requirements.lock
+RUN pip install --no-cache-dir --constraint /tmp/requirements.lock \
         "huggingface_hub[hf_xet]==1.24.0" \
         "PyYAML==6.0.2"
 

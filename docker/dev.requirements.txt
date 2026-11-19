@@ -1,0 +1,5 @@
+# Developer tooling for `make lint` / `make format` (docker/dev.Dockerfile).
+# Exact pins: a linter that moves under the tree changes what "clean" means.
+# Bump on purpose, re-run `make lint format.check`, commit the fallout together.
+ruff==0.17.5
+shellcheck-py==0.10.0.1

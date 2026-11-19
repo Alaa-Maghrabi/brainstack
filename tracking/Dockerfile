@@ -39,7 +39,11 @@ ENV PYTHONUNBUFFERED=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir "mlflow==${MLFLOW_VERSION}"
+# requirements.lock is the full resolved set (`make deps.lock`), used as a constraint so
+# a rebuild installs exactly the recorded transitive versions. To bump MLflow: change the
+# ARG, cut the lock back to its comment header, `make tracking.build deps.lock`, commit both.
+COPY requirements.lock /tmp/requirements.lock
+RUN pip install --no-cache-dir --constraint /tmp/requirements.lock "mlflow==${MLFLOW_VERSION}"
 
 RUN python -c "import mlflow; print('mlflow', mlflow.__version__)"
 
