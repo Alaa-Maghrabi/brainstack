@@ -46,6 +46,11 @@ venv/
 # Jupyter autosave copies
 .ipynb_checkpoints/
 
+# scratch/ is per-task working space (probe scripts, copied outputs, logs). New files there
+# are ignored so a finished task leaves `git status` clean; the scripts already committed
+# stay tracked. To keep a script for the record: git add -f scratch/<task id>/<file>
+scratch/*
+
 # Published copy: documentation other than the landing README is not included.
 *.md
 !.github/README.md
