@@ -4,6 +4,8 @@
 # no GPU and no tracking service.
 #
 #   milestones  scripts/track.py show-milestones lists all 9 roadmap gates (+ both archives)
+#   tracking    scripts/test_track_offline.py (host python3, stdlib — TRACKING_URI
+#               resolution: explicit > .env > probe nas then 127.0.0.1)
 #   worldmodels worldmodels/test_frame_unwrap.py inside brainstack-worldmodels
 #   isaac       the make isaac.test suites inside brainstack-isaac (harvest, Z1 USD
 #               cache, the closed-loop eval on fakes) + the isaac_eval.sh wrapper test
@@ -276,6 +278,17 @@ elif z1i_out="$(timeout 600 docker run --rm --platform linux/amd64 \
 else
     fail "z1: test_z1_offline.py in-image failed or skipped cases in $ISAACLAB_IMAGE"
     printf '%s\n' "$z1i_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 1b. tracking — how track.py resolves TRACKING_URI (explicit > .env > probe nas
+#     then 127.0.0.1), on a fake probe. Pure stdlib, host-only, so it never SKIPs.
+# --------------------------------------------------------------------------- #
+if tk_out="$(timeout 120 python3 scripts/test_track_offline.py 2>&1)"; then
+    pass "tracking: test_track_offline.py ok — $(printf '%s\n' "$tk_out" | grep -oE 'Ran [0-9]+ tests')"
+else
+    fail "tracking: test_track_offline.py failed"
+    printf '%s\n' "$tk_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #
