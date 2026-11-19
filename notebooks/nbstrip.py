@@ -30,6 +30,12 @@ def strip(nb: dict) -> dict:
     """Return ``nb`` with every output and run trace removed (mutates and returns it)."""
     for key in NB_META_DROP:
         nb.get("metadata", {}).pop(key, None)
+    info = nb.get("metadata", {}).get("language_info")
+    if isinstance(info, dict) and "name" in info:
+        # JupyterLab rewrites this block with the kernel's exact Python version, lexer and
+        # exporter on every save, so merely opening a notebook showed up in `git status`.
+        # Those are run-time facts, not content: keep the language name only.
+        nb["metadata"]["language_info"] = {"name": info["name"]}
     for i, cell in enumerate(nb.get("cells", [])):
         if _wants_ids(nb):
             cell["id"] = str(i)

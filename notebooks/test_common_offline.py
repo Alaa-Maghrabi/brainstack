@@ -616,6 +616,12 @@ def test_nbstrip_detects_strips_and_is_idempotent():
     assert len(reasons) == 4 and "f3a9c1d2" in reasons[0] and "output" in reasons[1], reasons
     clean = nbstrip.strip(json.loads(json.dumps(dirty)))
     assert nbstrip.dirty_reasons(clean) == [] and clean["cells"][1]["id"] == "1"
+    # JupyterLab's save rewrites language_info with the kernel's version: strip keeps the name
+    # only, and --check does not call that block "not stripped" (it is no output).
+    saved = _nb(executed=False)
+    saved["metadata"]["language_info"] = {"name": "python", "version": "3.12.13", "pygments_lexer": "ipython3"}
+    assert nbstrip.dirty_reasons(saved) == []
+    assert nbstrip.strip(saved)["metadata"]["language_info"] == {"name": "python"}
     old_format = dict(_nb(executed=False), nbformat_minor=4)      # < 4.5: cells carry no id
     for cell in old_format["cells"]:
         del cell["id"]
