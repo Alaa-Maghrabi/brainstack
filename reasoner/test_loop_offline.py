@@ -1024,8 +1024,13 @@ class WrapperTest(unittest.TestCase):
         self.assertIn("WARNING: start_frame_mismatches=3", r.stderr)
 
     def test_passthrough_and_osmesa_and_override(self):
+        # A port the kernel just handed out, not a literal: the wrapper's preflight refuses a
+        # busy host port, and 8605 (used here before) is JupyterLab's (`make notebooks`).
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = str(probe.getsockname()[1])
         r = self.run_script("--episodes", "2", "--tasks", "0,3", "--steps-per-subgoal", "40", "--seed", "11",
-                            "--mujoco-gl", "osmesa", "--port", "8605", "--max-new-tokens", "256",
+                            "--mujoco-gl", "osmesa", "--port", port, "--max-new-tokens", "256",
                             "--policy", "/checkpoints/groot/finetune/groot-n1.7-libero-20k/checkpoint-20000",
                             "--output", "/checkpoints/reasoner/loop/custom")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1039,8 +1044,8 @@ class WrapperTest(unittest.TestCase):
             self.assertEqual(self.flag(argv, "--output"), "/checkpoints/reasoner/loop/custom")
             self.assertIn("MUJOCO_GL=osmesa", argv)
             self.assertIn("PYOPENGL_PLATFORM=osmesa", argv)
-        self.assertEqual(self.flag(run_, "--port"), "8605")
-        self.assertEqual(self.flag(serve, "-p"), "127.0.0.1:8605:8604")
+        self.assertEqual(self.flag(run_, "--port"), port)
+        self.assertEqual(self.flag(serve, "-p"), f"127.0.0.1:{port}:8604")
 
     def test_video_flags_reach_plan_and_run_containers(self):
         out = "/checkpoints/reasoner/loop/groot-n1.7-libero-20k/checkpoint-20000"
