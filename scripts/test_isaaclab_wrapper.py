@@ -134,7 +134,7 @@ class IsaacLabWrapperTest(unittest.TestCase):
         for writes, want in ((False, False), (True, True)):
             body = "#!/usr/bin/env bash\n"
             if writes:
-                body += f"mkdir -p logs/rsl_rl/exp/new && echo w > logs/rsl_rl/exp/new/model_5.pt\n"
+                body += "mkdir -p logs/rsl_rl/exp/new && echo w > logs/rsl_rl/exp/new/model_5.pt\n"
             _exe(fake_lab / "isaaclab.sh", body)
             out = subprocess.run(["bash", "-c", script, "x"], capture_output=True, text=True, timeout=30)
             self.assertEqual("ISAACLAB_TRAIN_OK" in out.stdout, want, out.stdout + out.stderr)

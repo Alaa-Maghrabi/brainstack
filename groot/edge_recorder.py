@@ -43,7 +43,6 @@ import re
 import subprocess
 import sys
 import threading
-import time
 from typing import Any, Callable, Iterable
 
 DEVICE_ENV = "BRAINSTACK_EDGE_DEVICE"

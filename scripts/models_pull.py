@@ -320,7 +320,7 @@ def check_ngc(man: dict, key: str | None) -> bool:
             blocked(f"{img['name']} — NGC_API_KEY is not set, cannot authenticate")
         info(f"request: {url}")
         info("         create the key, then put it in .env as NGC_API_KEY=nvapi-...")
-        info(f"         then: docker login nvcr.io -u '$oauthtoken' -p \"$NGC_API_KEY\"")
+        info("         then: docker login nvcr.io -u '$oauthtoken' -p \"$NGC_API_KEY\"")
         return False
 
     all_ok = True
