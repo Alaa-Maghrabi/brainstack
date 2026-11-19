@@ -147,7 +147,7 @@ def _run(env_cfg, agent_cfg, args, code: str, sha: str) -> int:
     import importlib.metadata as md
 
     import gymnasium as gym
-    import torch
+    import torch  # noqa: F401  (unused here; kept so the import order of the recorded runs is unchanged)
     from rsl_rl.runners import OnPolicyRunner
 
     from isaaclab.managers import RewardTermCfg

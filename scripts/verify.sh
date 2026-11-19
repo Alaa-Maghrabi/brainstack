@@ -127,7 +127,7 @@ have_gpu_hw=0
 [[ -e /proc/driver/nvidia/version ]] && have_gpu_hw=1
 
 gpu_gate() {  # FAIL on a machine that has NVIDIA hardware, warn on one that doesn't
-    if (( have_gpu_hw )); then fail "$@"; else warn "$@ (no NVIDIA hardware here)"; fi
+    if (( have_gpu_hw )); then fail "$@"; else warn "$* (no NVIDIA hardware here)"; fi
 }
 
 have_docker=0

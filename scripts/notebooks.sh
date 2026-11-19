@@ -103,7 +103,7 @@ up)
     if running; then
         echo "JupyterLab is already running ($NAME)."
     else
-        if ss -ltn 2>/dev/null | grep -q "[:.]$PORT[[:space:]]"; then
+        if ss -ltn 2>/dev/null | grep -q "[:.]${PORT}[[:space:]]"; then
             echo "port $PORT is already in use by something else (ss -ltnp | grep $PORT)." >&2
             exit 2
         fi
@@ -131,7 +131,7 @@ up)
         exit 1
     fi
     # Belt and braces: the listener must be the loopback address.
-    listen="$(ss -ltn 2>/dev/null | grep "[:.]$PORT[[:space:]]" | awk '{print $4}' | tr '\n' ' ')"
+    listen="$(ss -ltn 2>/dev/null | grep "[:.]${PORT}[[:space:]]" | awk '{print $4}' | tr '\n' ' ')"
     for addr in $listen; do
         if [[ "$addr" != "$HOST:$PORT" ]]; then
             echo "FATAL: port $PORT is listening on $addr, not only $HOST — stopping." >&2
