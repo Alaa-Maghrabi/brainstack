@@ -23,12 +23,29 @@ REMOTE_IMAGE   ?= $(REGISTRY)/$(IMAGE_NAME)
 
 STACKS := phase0-lerobot openvla worldmodels isaac groot reasoner tracking
 
+# OCI labels stamped on EVERY image at build time. They go in as `docker build --label`
+# and not as LABEL lines in the Dockerfiles on purpose: a --label only rewrites the image
+# config, so the revision/date can change on every build without invalidating one cached
+# layer of a 30 GiB stack. Values must stay free of spaces (scripts/notebooks.sh
+# word-splits BRAINSTACK_BUILD_LABELS). No licenses label: the
+# repo has no LICENSE file yet.
+GIT_REVISION   := $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
+GIT_VERSION    := $(shell git describe --tags --always --dirty 2>/dev/null || echo unknown)
+BUILD_DATE     := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+OCI_LABELS     := --label org.opencontainers.image.source=http://$(REGISTRY)/mag/brainstack \
+                  --label org.opencontainers.image.vendor=brainstack \
+                  --label org.opencontainers.image.revision=$(GIT_REVISION) \
+                  --label org.opencontainers.image.version=$(GIT_VERSION) \
+                  --label org.opencontainers.image.created=$(BUILD_DATE)
+
 LEROBOT_IMAGE  ?= brainstack-lerobot:latest
 WORLDMODELS_IMAGE ?= brainstack-worldmodels:latest
 OPENVLA_IMAGE  ?= brainstack-openvla:latest
 GROOT_IMAGE    ?= brainstack-groot:latest
 REASONER_IMAGE ?= brainstack-reasoner:latest
 TRACKING_IMAGE ?= brainstack-tracking:latest
+MODELS_IMAGE   ?= brainstack-models:latest
+TEX_IMAGE      ?= brainstack-tex:latest
 # This project's OWN Isaac Sim 6.0.1.0 / Python 3.12 environment. It is the one
 # stack that does NOT build FROM $(BASE_IMAGE) — isaacsim 6.0 requires python
 # 3.12 and the base is 3.11. See isaac/README.md.
@@ -64,7 +81,8 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
         notebooks.run notebooks.strip notebooks.strip.check notebooks.gitfilter notebooks.shell \
         tracking.build tracking.up tracking.down tracking.ping \
-        tracking.milestones tracking.testrun
+        tracking.milestones tracking.testrun \
+        models.build docker.build docker.build.all docker.smoke docker.images
 
 help: ## List available targets
 	@echo "brainstack — targets:"
@@ -80,7 +98,7 @@ test: ## Offline gate, no GPU: milestones gates + worldmodels & isaac test suite
 		bash scripts/test_offline.sh
 
 base.build: ## Build the shared Blackwell base image (linux/amd64)
-	docker build --platform linux/amd64 \
+	docker build --platform linux/amd64 $(OCI_LABELS) \
 		-t $(BASE_IMAGE) \
 		-t $(REMOTE_IMAGE):$(BASE_TAG) \
 		-t $(REMOTE_IMAGE):latest \
@@ -116,6 +134,11 @@ smoke: ## End-to-end smoke test across the stacks (stub until phase 1)
 	@echo "  Phase 1 wires this to a LeRobot capture -> dataset -> replay round trip."
 	@echo "  See README.md for the phase roadmap."
 
+models.build: ## Build the model-puller tool image (python-slim, no CUDA; models.pull also builds it on first use)
+	docker build --platform linux/amd64 $(OCI_LABELS) \
+		-t $(MODELS_IMAGE) \
+		models/
+
 models.pull: ## Fetch manifest weights onto NFS. Usage: models.pull [NAME=x|ARGS=...]
 	@scripts/models_pull.sh $(NAME) $(ARGS)
 
@@ -129,7 +152,7 @@ models.check: ## Dry run: confirm access to every entry (incl. NGC) without down
 	@scripts/models_pull.sh --all --dry-run
 
 lerobot.build: ## Build the phase0-lerobot image (LeRobot + SmolVLA + LIBERO)
-	docker build --platform linux/amd64 \
+	docker build --platform linux/amd64 $(OCI_LABELS) \
 		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
 		-t $(LEROBOT_IMAGE) \
 		-t $(REGISTRY)/mag/brainstack-lerobot:latest \
@@ -139,7 +162,7 @@ lerobot.smoke: ## SmolVLA smoke test: one action-chunk inference, no training
 	@scripts/lerobot_smoke.sh $(ARGS)
 
 openvla.build: ## Build the OpenVLA image (transformers 4.40.1 — see openvla/README.md)
-	docker build --platform linux/amd64 \
+	docker build --platform linux/amd64 $(OCI_LABELS) \
 		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
 		-t $(OPENVLA_IMAGE) \
 		-t $(REGISTRY)/mag/brainstack-openvla:latest \
@@ -155,7 +178,7 @@ openvla.shell: ## Interactive shell in the OpenVLA image, NFS mounted
 		-e HF_HOME=/checkpoints/hf $(OPENVLA_IMAGE) bash
 
 groot.build: ## Build the GR00T N1.7-3B image (pinned Isaac-GR00T commit — see groot/README.md)
-	docker build --platform linux/amd64 \
+	docker build --platform linux/amd64 $(OCI_LABELS) \
 		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
 		-t $(GROOT_IMAGE) \
 		-t $(REGISTRY)/mag/brainstack-groot:latest \
@@ -204,7 +227,7 @@ groot.shell: ## Interactive shell in the GR00T image, NFS mounted
 		-e HF_HOME=/checkpoints/hf $(GROOT_IMAGE) bash
 
 reasoner.build: ## Build the Cosmos-Reason2-2B reasoner image (phase 5 — see reasoner/README.md)
-	docker build --platform linux/amd64 \
+	docker build --platform linux/amd64 $(OCI_LABELS) \
 		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
 		-t $(REASONER_IMAGE) \
 		-t $(REGISTRY)/mag/brainstack-reasoner:latest \
@@ -236,7 +259,7 @@ reasoner.shell: ## Interactive shell in the reasoner image, NFS mounted
 		-e HF_HOME=/checkpoints/hf $(REASONER_IMAGE) bash
 
 tracking.build: ## Build the tracking image (MLflow, CPU-only, NAS-resident)
-	docker build --platform linux/amd64 \
+	docker build --platform linux/amd64 $(OCI_LABELS) \
 		-t $(TRACKING_IMAGE) \
 		-t $(REGISTRY)/mag/brainstack-tracking:latest \
 		tracking/
@@ -268,7 +291,7 @@ isaac.check: ## Isaac readiness: versions, backend policy, optional headless sce
 
 isaac.build: ## Build brainstack's OWN Isaac Sim 6.0.1 image (python 3.12, isolated)
 	@# ~10 GiB pull from nvcr.io on first build. Public image, no NGC key needed.
-	docker build --platform linux/amd64 \
+	docker build --platform linux/amd64 $(OCI_LABELS) \
 		-t $(ISAAC_IMAGE) \
 		-t $(REGISTRY)/mag/brainstack-isaac:latest \
 		isaac/
@@ -306,7 +329,7 @@ isaac.shell: ## Interactive shell in brainstack's Isaac image (GPU attached)
 		--entrypoint bash $(ISAAC_IMAGE)
 
 isaaclab.build: ## Build Isaac Lab v3.0.0-beta2.patch1 FROM brainstack-isaac (sibling image, Sim 6.0.1 unchanged); runs the offline suite as a build gate
-	docker build --platform linux/amd64 \
+	docker build --platform linux/amd64 $(OCI_LABELS) \
 		--build-arg ISAAC_IMAGE=$(ISAAC_IMAGE) \
 		-t $(ISAACLAB_IMAGE) \
 		-t $(REGISTRY)/mag/brainstack-isaaclab:latest \
@@ -358,7 +381,7 @@ synergy.gen: ## Synergy Phase 0 sample dataset for ONE split on the Franka (GPU)
 # Notebooks (objective t_507b2ec6, W8; notebooks/README.md). JupyterLab binds 127.0.0.1:8605
 # ONLY (token auth, token in ~/.config/brainstack/notebooks.token, never in git); from the
 # laptop: ssh -N -L 8605:127.0.0.1:8605 gpu-worker. Isaac Sim/Kit is never booted in a kernel.
-NOTEBOOKS_ENV = NOTEBOOKS_IMAGE=$(NOTEBOOKS_IMAGE) ISAACLAB_IMAGE=$(ISAACLAB_IMAGE)
+NOTEBOOKS_ENV = NOTEBOOKS_IMAGE=$(NOTEBOOKS_IMAGE) ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) BRAINSTACK_BUILD_LABELS="$(OCI_LABELS)"
 
 notebooks.build: ## Build the notebooks image: jupyterlab + nbclient + papermill + nbstripout FROM brainstack-isaaclab (pins unchanged, asserted)
 	@$(NOTEBOOKS_ENV) bash scripts/notebooks.sh build
@@ -429,7 +452,7 @@ eureka.status: ## Eureka: run state + GPU-hours — ARGS="--run NAME"; ledger: p
 	python3 eureka/harness.py status $(ARGS)
 
 wm.build: ## Build the worldmodels image (V-JEPA 2 + Cosmos 3)
-	docker build --platform linux/amd64 \
+	docker build --platform linux/amd64 $(OCI_LABELS) \
 		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
 		-t $(WORLDMODELS_IMAGE) \
 		-t $(REGISTRY)/mag/brainstack-worldmodels:latest \
@@ -468,6 +491,25 @@ lerobot.shell: ## Interactive shell in the phase0-lerobot image, NFS mounted
 		-e HF_LEROBOT_HOME=/data/lerobot -e HF_HOME=/checkpoints/hf \
 		-e OUTPUT_DIR=/checkpoints/phase0-lerobot -e MUJOCO_GL=egl \
 		$(LEROBOT_IMAGE) bash
+
+# Whole-project docker targets. Per-image builds stay `<stack>.build`; these are the
+# aggregate entry points. docker.build is the CPU tool/service images only (minutes);
+# docker.build.all adds the GPU stacks in dependency order (hours uncached, ~200 GiB).
+DOCKER_IMAGES_ENV = BASE_IMAGE=$(BASE_IMAGE) LEROBOT_IMAGE=$(LEROBOT_IMAGE) OPENVLA_IMAGE=$(OPENVLA_IMAGE) \
+	WORLDMODELS_IMAGE=$(WORLDMODELS_IMAGE) GROOT_IMAGE=$(GROOT_IMAGE) REASONER_IMAGE=$(REASONER_IMAGE) \
+	ISAAC_IMAGE=$(ISAAC_IMAGE) ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) NOTEBOOKS_IMAGE=$(NOTEBOOKS_IMAGE) \
+	TRACKING_IMAGE=$(TRACKING_IMAGE) MODELS_IMAGE=$(MODELS_IMAGE) TEX_IMAGE=$(TEX_IMAGE)
+
+docker.build: models.build tracking.build ## Build the CPU-only tool/service images: brainstack-models, -tracking, -tex (no GPU, minutes)
+	$(MAKE) -C paper/abstract image IMAGE=$(TEX_IMAGE) BUILD_LABELS="$(OCI_LABELS)"
+
+docker.build.all: base.build lerobot.build openvla.build wm.build groot.build reasoner.build isaac.build isaaclab.build notebooks.build docker.build ## Build EVERY image in dependency order (base -> stacks, isaac -> isaaclab -> notebooks, then the CPU images); hours when uncached
+
+docker.smoke: ## Per built image, no GPU / no network: run its basic command (exit 0) + scan env, history and filesystem for baked secrets; un-built image = SKIP — ARGS="[--only models,tracking] [--no-fs-scan] [--strict-labels]"
+	@$(DOCKER_IMAGES_ENV) python3 scripts/docker_smoke.py $(ARGS)
+
+docker.images: ## List the brainstack images: size, user, git revision label, build date
+	@$(DOCKER_IMAGES_ENV) python3 scripts/docker_smoke.py --list
 
 nas.dirs: ## Create this project's subpaths on the NFS mounts
 	@set -e; for d in "$(NAS_PROJECTS)" "$(NAS_DATASETS)" "$(NAS_CHECKPOINTS)"; do \

@@ -89,7 +89,11 @@ build)
         echo "$BASE not built — run 'make isaaclab.build' first." >&2
         exit 2
     fi
-    exec docker build --platform linux/amd64 --build-arg "ISAACLAB_IMAGE=$BASE" \
+    # BRAINSTACK_BUILD_LABELS: the Makefile's OCI --label flags (space-free values,
+    # word-split on purpose).
+    # shellcheck disable=SC2086
+    exec docker build --platform linux/amd64 ${BRAINSTACK_BUILD_LABELS:-} \
+        --build-arg "ISAACLAB_IMAGE=$BASE" \
         -f docker/notebooks.Dockerfile -t "$IMAGE" docker/
     ;;
 
