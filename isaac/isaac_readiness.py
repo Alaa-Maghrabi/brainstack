@@ -25,7 +25,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 
@@ -77,10 +76,10 @@ class Report:
         return 0
 
 
-def run(cmd: list[str], timeout: int = 300) -> tuple[int, str]:
+def run(cmd: list[str], timeout: int = 300, env: dict[str, str] | None = None) -> tuple[int, str]:
     """Bounded so a wedged Isaac boot reports instead of hanging the check."""
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
         return p.returncode, (p.stdout + p.stderr).strip()
     except FileNotFoundError:
         return 127, f"{cmd[0]}: not found"
@@ -205,7 +204,7 @@ def launch_scene(R: Report, python: str, timeout: int) -> None:
         return
 
     env = dict(os.environ, OMNI_KIT_ACCEPT_EULA="YES")
-    rc, out = run([python, scene], timeout=timeout)
+    rc, out = run([python, scene], timeout=timeout, env=env)
     tail = "\n".join(out.splitlines()[-25:])
     print("\n".join(f"        {l}" for l in tail.splitlines()))
 
