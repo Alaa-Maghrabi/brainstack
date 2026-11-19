@@ -1,0 +1,3 @@
+# The Dockerfile COPYs nothing from this directory (MLflow is installed from PyPI at a pinned version),
+# so the build context is empty by design. Un-ignore a path here before COPYing it.
+*

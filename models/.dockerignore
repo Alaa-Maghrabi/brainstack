@@ -1,0 +1,3 @@
+# The Dockerfile COPYs nothing from this directory (script + manifest are bind-mounted at run time),
+# so the build context is empty by design. Un-ignore a path here before COPYing it.
+*

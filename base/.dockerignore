@@ -1,3 +1,25 @@
-README.md
+# Build context = this directory. The Dockerfile COPYs named files only; this keeps
+# the rest (and anything secret-shaped) out of the context sent to the daemon.
+# A denylist, not an allowlist: a new source file must never be silently missing
+# from the image.
+
+# secrets — never in a build context
+.env
+.env.*
+*.pem
+*.key
+*token*
+*credentials*
+
+# python / tooling droppings
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# not image content
+.dockerignore
+Dockerfile
+*.Dockerfile
+docker-compose.yml
+README.md
