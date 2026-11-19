@@ -6,6 +6,8 @@
 #   milestones  scripts/track.py show-milestones lists all 9 roadmap gates (+ both archives)
 #   tracking    scripts/test_track_offline.py (host python3, stdlib — TRACKING_URI
 #               resolution: explicit > .env > probe nas then 127.0.0.1)
+#   repo tools  scripts/test_repo_tools_offline.py (host python3, stdlib — repo_lint on
+#               throw-away git repos, deps_lock on a fake image, the brainstack_log formats)
 #   worldmodels worldmodels/test_frame_unwrap.py inside brainstack-worldmodels
 #   isaac       the make isaac.test suites inside brainstack-isaac (harvest, Z1 USD
 #               cache, the closed-loop eval on fakes) + the isaac_eval.sh wrapper test
@@ -289,6 +291,18 @@ if tk_out="$(timeout 120 python3 scripts/test_track_offline.py 2>&1)"; then
 else
     fail "tracking: test_track_offline.py failed"
     printf '%s\n' "$tk_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 1c. repo tools — what `make lint` and `make deps.check` are built on: the secrets /
+#     Makefile / ARCHITECTURE.md checks, lock round trip and drift, log formats.
+#     Pure stdlib, host-only, so it never SKIPs.
+# --------------------------------------------------------------------------- #
+if rt_out="$(timeout 120 python3 scripts/test_repo_tools_offline.py 2>&1)"; then
+    pass "repo tools: test_repo_tools_offline.py ok — $(printf '%s\n' "$rt_out" | grep -oE 'Ran [0-9]+ tests')"
+else
+    fail "repo tools: test_repo_tools_offline.py failed"
+    printf '%s\n' "$rt_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #

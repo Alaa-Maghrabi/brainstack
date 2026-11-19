@@ -1,0 +1,170 @@
+# brainstack — ruff configuration (lint + format). Run through `make lint` / `make format`,
+# which use the pinned ruff in the brainstack-dev image (docker/dev.requirements.txt);
+# there is no host venv and none is wanted.
+#
+# Lint is enforced on the WHOLE tracked tree. The formatter is adopted as a RATCHET:
+# files written before it (the `[format] exclude` list at the bottom) are left exactly as
+# they are; every other file, and every new file, must be formatter-clean. Why not one
+# big reformat (ARCHITECTURE.md "Conventions", 2026-11-19):
+#   * eureka/lift_state.py is read verbatim into the Eureka prompt (eureka/prompts.py
+#     env_code), so its text is part of every reward-cache key — reformatting it orphans
+#     the recorded cache. It stays excluded for good.
+#   * a 129-file rewrite in the middle of the S0–S2 sprint conflicts with every lane's
+#     open worktree and makes each GPU image's COPY'd sources differ from the tree
+#     until that image is rebuilt.
+# To adopt a file: delete its line below, `make format`, commit that alone.
+
+line-length = 100
+# The shared base image is CPython 3.11 (AGENTS.md); the Isaac chain and the host are 3.12.
+target-version = "py311"
+# scratch/ is per-task working files and evidence scripts, never imported by the project.
+extend-exclude = ["scratch"]
+
+[lint]
+# ruff's defaults (pycodestyle import/statement/runtime errors + pyflakes) plus:
+#   PLE   pylint errors (real bugs: bad __all__, misplaced bare raise, ...)
+#   B006  mutable default argument
+#   T10   a debugger statement left in
+select = ["E4", "E7", "E9", "F", "PLE", "B006", "T10"]
+# House style in this tree, not defects:
+#   E702  `a = 1; b = 2` one-liners in the wrapper tests and plotting cells
+#   E731  small named lambdas
+#   E741  `l` as a short loop name in maths-heavy code
+ignore = ["E702", "E731", "E741"]
+
+[format]
+# Notebooks are committed stripped through notebooks/nbstrip.py; the formatter does not
+# touch them (ruff still LINTS them).
+exclude = [
+    "*.ipynb",
+    # --- formatter baseline: pre-adoption files, see the header. Shrink, never grow. ---
+    "base/gpu_verify.py",
+    "eureka/accounting.py",
+    "eureka/browse.py",
+    "eureka/cache.py",
+    "eureka/harness.py",
+    "eureka/isaac_reward_train.py",
+    "eureka/lift_state.py",
+    "eureka/llm.py",
+    "eureka/prompts.py",
+    "eureka/reward_code.py",
+    "eureka/stats.py",
+    "eureka/test_eureka_offline.py",
+    "groot/edge_budget.py",
+    "groot/edge_recorder.py",
+    "groot/eval_libero.py",
+    "groot/eval_paired.py",
+    "groot/failure_modes.py",
+    "groot/finetune_libero.py",
+    "groot/finetune_z1.py",
+    "groot/libero_observation.py",
+    "groot/libero_v3.py",
+    "groot/policy_client.py",
+    "groot/serve_check.py",
+    "groot/serve_policy.py",
+    "groot/smoke_groot.py",
+    "groot/test_edge_offline.py",
+    "groot/test_eval_paired_offline.py",
+    "groot/test_failure_modes_offline.py",
+    "groot/test_libero_v3_offline.py",
+    "groot/test_policy_client_offline.py",
+    "groot/test_z1_v3_offline.py",
+    "groot/z1_observation.py",
+    "groot/z1_v3.py",
+    "isaac/brain_loop.py",
+    "isaac/domain_randomization.py",
+    "isaac/eval_loop.py",
+    "isaac/frames.py",
+    "isaac/isaac_readiness.py",
+    "isaac/lerobot_writer.py",
+    "isaac/pick_place_fake.py",
+    "isaac/pick_place_task.py",
+    "isaac/policy_wire.py",
+    "isaac/push_task.py",
+    "isaac/replay_policy.py",
+    "isaac/sim_arrays.py",
+    "isaac/smolvla_server.py",
+    "isaac/test_brain_offline.py",
+    "isaac/test_eval_offline.py",
+    "isaac/test_harvest_offline.py",
+    "isaac/test_pick_place_offline.py",
+    "isaac/test_z1_cache_offline.py",
+    "isaac/trivial_scene.py",
+    "isaac/z1_brain.py",
+    "isaac/z1_eval.py",
+    "isaac/z1_harvest.py",
+    "isaac/z1_scene.py",
+    "isaac/z1_urdf.py",
+    "isaaclab/lift_check.py",
+    "isaaclab/lift_eval.py",
+    "isaaclab/rollout.py",
+    "isaaclab/test_isaaclab_offline.py",
+    "isaaclab/test_rollout_offline.py",
+    "isaaclab/test_z1_offline.py",
+    "isaaclab/z1_env.py",
+    "isaaclab/z1_lab.py",
+    "isaaclab/z1_mdp.py",
+    "isaaclab/z1_reach_check.py",
+    "notebooks/_common.py",
+    "notebooks/full_steps.py",
+    "notebooks/nbstrip.py",
+    "notebooks/recorded/make_snapshot.py",
+    "notebooks/run_notebooks.py",
+    "notebooks/test_common_offline.py",
+    "openvla/smoke_openvla.py",
+    "paper/abstract/check_abstract.py",
+    "phase0-lerobot/act_prep.py",
+    "phase0-lerobot/smoke_smolvla.py",
+    "reasoner/edge_s2.py",
+    "reasoner/loop_libero.py",
+    "reasoner/plan_frames.py",
+    "reasoner/recover_libero.py",
+    "reasoner/smoke_reasoner.py",
+    "reasoner/subgoal_plan.py",
+    "reasoner/subgoals.py",
+    "reasoner/test_edge_s2_offline.py",
+    "reasoner/test_loop_offline.py",
+    "reasoner/test_recover_offline.py",
+    "reasoner/test_subgoals_offline.py",
+    "scripts/docker_smoke.py",
+    "scripts/lerobot_train_curve.py",
+    "scripts/models_pull.py",
+    "scripts/test_groot_wrappers.py",
+    "scripts/test_isaac_brain_wrapper.py",
+    "scripts/test_isaac_eval_wrapper.py",
+    "scripts/test_isaac_harvest_wrapper.py",
+    "scripts/test_isaaclab_wrapper.py",
+    "scripts/test_lerobot_wrappers.py",
+    "scripts/track.py",
+    "scripts/tracking_testrun.py",
+    "scripts/z1_gripper_collision.py",
+    "scripts/z1_reach_track.py",
+    "synergy/README.md",
+    "synergy/baselines.py",
+    "synergy/budget.py",
+    "synergy/contract.py",
+    "synergy/failures.py",
+    "synergy/fake_sim.py",
+    "synergy/franka_adapter.py",
+    "synergy/generate.py",
+    "synergy/generator.py",
+    "synergy/primitives.py",
+    "synergy/schema.py",
+    "synergy/splits.py",
+    "synergy/start_states.py",
+    "synergy/stats.py",
+    "synergy/status.py",
+    "synergy/test_stats_offline.py",
+    "synergy/test_status_offline.py",
+    "synergy/test_synergy_offline.py",
+    "synergy/test_system_offline.py",
+    "synergy/test_toy_offline.py",
+    "synergy/toy_decision.py",
+    "synergy/toy_executor.py",
+    "synergy/toy_forward.py",
+    "synergy/toy_loop.py",
+    "worldmodels/smoke_cosmos.py",
+    "worldmodels/smoke_vjepa2.py",
+    "worldmodels/test_frame_unwrap.py",
+    "worldmodels/wm_common.py",
+]

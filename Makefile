@@ -1,8 +1,10 @@
 # brainstack — task runner
 #
-# `make verify` is the one target that must always work. The rest are stubs that
-# later phases fill in; they exit 0 with a clear "not implemented yet" message so
-# nothing downstream mistakes a stub for a failure.
+# Target names are `<stack>.<verb>[.<detail>]`, lower case (`make lint` checks it), plus
+# the bare project-wide ones: install, verify, test, lint, format, smoke, help.
+# `make verify` (GPU) and `make test` (offline) are the gates. `make smoke` is still a
+# stub: it exits 0 with a clear "not implemented yet" message so nothing downstream
+# mistakes it for a failure.
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
@@ -20,8 +22,6 @@ IMAGE_NAME     ?= mag/brainstack-base
 BASE_TAG       ?= cu128-torch2.8.0
 BASE_IMAGE     ?= brainstack-base:latest
 REMOTE_IMAGE   ?= $(REGISTRY)/$(IMAGE_NAME)
-
-STACKS := phase0-lerobot openvla worldmodels isaac groot reasoner tracking
 
 # OCI labels stamped on EVERY image at build time. They go in as `docker build --label`
 # and not as LABEL lines in the Dockerfiles on purpose: a --label only rewrites the image
@@ -46,6 +46,8 @@ REASONER_IMAGE ?= brainstack-reasoner:latest
 TRACKING_IMAGE ?= brainstack-tracking:latest
 MODELS_IMAGE   ?= brainstack-models:latest
 TEX_IMAGE      ?= brainstack-tex:latest
+# ruff + shellcheck, pinned (docker/dev.Dockerfile): the toolbox behind lint/format.
+DEV_IMAGE      ?= brainstack-dev:latest
 # This project's OWN Isaac Sim 6.0.1.0 / Python 3.12 environment. It is the one
 # stack that does NOT build FROM $(BASE_IMAGE) — isaacsim 6.0 requires python
 # 3.12 and the base is 3.11. See isaac/README.md.
@@ -64,12 +66,13 @@ TRACKING_URI_PASS = $(if $(TRACKING_URI),TRACKING_URI=$(TRACKING_URI))
 # Inspected read-only by isaac.check; belongs to the RoboLab project, never modified.
 ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
 
-.PHONY: help verify test smoke nas.dirs gitea.push base.build base.push base.shell \
+.PHONY: help install lint format format.check dev.build deps.lock deps.check \
+        verify test smoke nas.dirs gitea.push base.build base.push base.shell \
         models.pull models.list models.status models.check \
         lerobot.build lerobot.smoke lerobot.shell lerobot.eval lerobot.train \
         wm.build wm.smoke.vjepa2 wm.smoke.cosmos wm.shell wm.rollout.sim \
         openvla.build openvla.smoke openvla.shell \
-        groot.build groot.smoke groot.shell groot.train groot.finetune_z1 groot.eval groot.test \
+        groot.build groot.smoke groot.shell groot.train groot.finetune_z1 groot.eval groot.eval.paired groot.test \
         groot.serve groot.serve.check edge.test \
         reasoner.build reasoner.smoke reasoner.test reasoner.shell reasoner.loop reasoner.recover reasoner.edge \
         isaac.check isaac.build isaac.check.own isaac.shell \
@@ -88,12 +91,41 @@ help: ## List available targets
 	@echo "brainstack — targets:"
 	@grep -hE '^[a-zA-Z0-9._-]+:.*?## ' $(MAKEFILE_LIST) \
 		| sort \
-		| awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
+		| awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-22s\033[0m %s\n", $$1, $$2}'
+
+install: ## Set up a checkout: check host prerequisites, build the CPU tool images + the lint toolbox, install the notebook git filter. No venv, nothing system-wide
+	@command -v docker >/dev/null 2>&1 || { echo "install: docker not found — the environment is a set of images (README.md)"; exit 1; }
+	@docker info >/dev/null 2>&1 || { echo "install: the docker daemon is not reachable from this shell"; exit 1; }
+	@python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else "install: host python3 >= 3.11 needed for the offline tests, found " + sys.version.split()[0])'
+	@echo "install: docker + host python3 ok"
+	$(MAKE) docker.build
+	@if git rev-parse --git-dir >/dev/null 2>&1; then $(MAKE) --no-print-directory notebooks.gitfilter; fi
+	@[ -f .env ] || echo "install: no .env yet — only needed for gated models / NGC: cp .env.example .env and fill it in (never commit it)"
+	@echo "install: done. CPU tool images are built. GPU stacks: make base.build && make <stack>.build (or docker.build.all, hours)."
+	@echo "install: next — make lint · make test · make docker.images"
+
+dev.build: ## Build the lint/format toolbox image (ruff + shellcheck, pinned in docker/dev.requirements.txt; lint/format also build it on first use)
+	@DEV_IMAGE=$(DEV_IMAGE) BRAINSTACK_BUILD_LABELS="$(OCI_LABELS)" bash scripts/dev.sh build
+
+lint: ## Static checks, no GPU: ruff check + formatter check + shellcheck (errors) in brainstack-dev, then bash -n, secrets hygiene, Makefile target names, ARCHITECTURE.md references (scripts/repo_lint.py)
+	@DEV_IMAGE=$(DEV_IMAGE) bash scripts/dev.sh lint
+
+format: ## Format Python in place with ruff (ruff.toml: pre-adoption files are excluded and left untouched — a ratchet, see ARCHITECTURE.md)
+	@DEV_IMAGE=$(DEV_IMAGE) bash scripts/dev.sh format
+
+format.check: ## Fail if `make format` would change a file (also part of make lint)
+	@DEV_IMAGE=$(DEV_IMAGE) bash scripts/dev.sh format-check
+
+deps.lock: ## Write every BUILT image's full resolved package set to the lock file beside its Dockerfile (<stack>/requirements.lock) — ARGS="[--only models,tracking]"
+	@$(DOCKER_IMAGES_ENV) python3 scripts/deps_lock.py $(ARGS)
+
+deps.check: ## Compare every built image with its committed lock file; un-built image = SKIP, drift = FAIL — ARGS="[--only models,tracking]"
+	@$(DOCKER_IMAGES_ENV) python3 scripts/deps_lock.py --check $(ARGS)
 
 verify: ## Check the environment: repo layout, NFS, Blackwell GPU stack, base image
 	@BRAINSTACK_BASE_IMAGE=$(BASE_IMAGE) scripts/verify.sh
 
-test: ## Offline gate, no GPU: milestones gates + worldmodels & isaac test suites
+test: ## Offline gate, no GPU: milestones + every stack's offline suite + notebooks (un-built image = SKIP), ~35 min with every image built
 	@WORLDMODELS_IMAGE=$(WORLDMODELS_IMAGE) ISAAC_IMAGE=$(ISAAC_IMAGE) NOTEBOOKS_IMAGE=$(NOTEBOOKS_IMAGE) \
 		bash scripts/test_offline.sh
 
@@ -498,9 +530,9 @@ lerobot.shell: ## Interactive shell in the phase0-lerobot image, NFS mounted
 DOCKER_IMAGES_ENV = BASE_IMAGE=$(BASE_IMAGE) LEROBOT_IMAGE=$(LEROBOT_IMAGE) OPENVLA_IMAGE=$(OPENVLA_IMAGE) \
 	WORLDMODELS_IMAGE=$(WORLDMODELS_IMAGE) GROOT_IMAGE=$(GROOT_IMAGE) REASONER_IMAGE=$(REASONER_IMAGE) \
 	ISAAC_IMAGE=$(ISAAC_IMAGE) ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) NOTEBOOKS_IMAGE=$(NOTEBOOKS_IMAGE) \
-	TRACKING_IMAGE=$(TRACKING_IMAGE) MODELS_IMAGE=$(MODELS_IMAGE) TEX_IMAGE=$(TEX_IMAGE)
+	TRACKING_IMAGE=$(TRACKING_IMAGE) MODELS_IMAGE=$(MODELS_IMAGE) TEX_IMAGE=$(TEX_IMAGE) DEV_IMAGE=$(DEV_IMAGE)
 
-docker.build: models.build tracking.build ## Build the CPU-only tool/service images: brainstack-models, -tracking, -tex (no GPU, minutes)
+docker.build: models.build tracking.build dev.build ## Build the CPU-only tool/service images: brainstack-models, -tracking, -dev, -tex (no GPU, minutes)
 	$(MAKE) -C paper/abstract image IMAGE=$(TEX_IMAGE) BUILD_LABELS="$(OCI_LABELS)"
 
 docker.build.all: base.build lerobot.build openvla.build wm.build groot.build reasoner.build isaac.build isaaclab.build notebooks.build docker.build ## Build EVERY image in dependency order (base -> stacks, isaac -> isaaclab -> notebooks, then the CPU images); hours when uncached

@@ -70,6 +70,9 @@ IMAGES: dict[str, tuple[str, str, str, list[str], list[str]]] = {
                ["-v", f"{REPO_ROOT}:/repo:ro"], ["--help"]),
     "tex": ("TEX_IMAGE", "brainstack-tex:latest", "docker.build", [],
             ["latexmk", "-version"]),
+    # The lint/format toolbox behind `make lint` / `make format` (docker/dev.Dockerfile).
+    "dev": ("DEV_IMAGE", "brainstack-dev:latest", "dev.build", [],
+            ["ruff", "--version"]),
 }
 
 SECRET_ENV_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL|PRIVATE_KEY", re.I)
