@@ -7,14 +7,21 @@
 #
 # huggingface_hub is pinned because it is the thing that decides how gated repos
 # report themselves, and scripts/models_pull.py classifies those exceptions.
-FROM python:3.12-slim
+#
+# The digest pin is the contract; the tag is there for humans to read.
+ARG PYTHON_IMAGE=python:3.12-slim@sha256:57cd7c3a7a273101a6485ba99423ee568157882804b1124b4dd04266317710de
+FROM ${PYTHON_IMAGE}
 
+ARG PYTHON_IMAGE
 LABEL org.opencontainers.image.title="brainstack-models" \
-      org.opencontainers.image.description="Model/dataset supply chain puller for brainstack"
+      org.opencontainers.image.description="Model/dataset supply chain puller for brainstack" \
+      org.opencontainers.image.source="https://github.com/Alaa-Maghrabi/brainstack" \
+      brainstack.base="${PYTHON_IMAGE}"
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    HF_HUB_DISABLE_TELEMETRY=1
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    HOME=/tmp
 
 RUN pip install --no-cache-dir \
         "huggingface_hub[hf_xet]==1.24.0" \
@@ -22,5 +29,10 @@ RUN pip install --no-cache-dir \
 
 # The script and manifest are bind-mounted at run time by scripts/models_pull.sh
 # so an edit takes effect without a rebuild.
+#
+# Non-root by default. scripts/models_pull.sh overrides this with the CALLING
+# uid (-u) so weights on NFS keep the human's ownership; 10001 is only what a
+# bare `docker run` gets. HOME=/tmp because neither uid has a home here.
 WORKDIR /repo
+USER 10001:10001
 ENTRYPOINT ["python", "/repo/scripts/models_pull.py"]

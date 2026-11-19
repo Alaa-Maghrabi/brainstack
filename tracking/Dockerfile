@@ -9,12 +9,21 @@
 # REST API and a client library, and the only thing it does not model —
 # milestone gates M0-M6 — lives in MILESTONES.md and is published into MLflow by
 # scripts/track.py. Writing an experiment tracker to avoid that would be worse.
-FROM python:3.12-slim
+#
+# Single stage on purpose: mlflow installs from wheels, so there is no compiler
+# or build tree a second stage could leave behind.
+#
+# The digest pin is the contract; the tag is there for humans to read.
+ARG PYTHON_IMAGE=python:3.12-slim@sha256:57cd7c3a7a273101a6485ba99423ee568157882804b1124b4dd04266317710de
+FROM ${PYTHON_IMAGE}
 
+ARG PYTHON_IMAGE
 ARG MLFLOW_VERSION=3.14.0
 
 LABEL org.opencontainers.image.title="brainstack-tracking" \
       org.opencontainers.image.description="MLflow experiment + milestone tracking (CPU-only, NAS-resident)" \
+      org.opencontainers.image.source="https://github.com/Alaa-Maghrabi/brainstack" \
+      brainstack.base="${PYTHON_IMAGE}" \
       brainstack.mlflow_version="${MLFLOW_VERSION}"
 
 ENV PYTHONUNBUFFERED=1 \
