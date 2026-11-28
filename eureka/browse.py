@@ -28,7 +28,8 @@ SEED_BLOCK = 1_000_000        # synergy/splits.py: split index * SEED_BLOCK + k
 SPLIT_ORDER = ("train", "val", "calib", "test_id", "test_shift", "test_compound")
 
 
-def _harness(root: str | os.PathLike, run: str, primitive: str = "lift") -> harness.Harness:
+def _harness(root: str | os.PathLike, run: str, primitive: str | None = None) -> harness.Harness:
+    """``primitive`` None = the run's own (run.json); a different one is refused by Harness."""
     return harness.Harness(run, root=root, primitive=primitive)
 
 
@@ -85,7 +86,7 @@ def record(root: str | os.PathLike, key: str) -> dict:
     return rec
 
 
-def run_cache_check(root: str | os.PathLike, run: str, primitive: str = "lift") -> list[dict]:
+def run_cache_check(root: str | os.PathLike, run: str, primitive: str | None = None) -> list[dict]:
     """Each candidate of ``run`` against the cache: the record exists and verifies, its
     reward hash is the candidate's, the round's prompt is the record's prompt, the pinned
     model is the run's, and reward.py on disk hashes to the same value."""
@@ -119,7 +120,7 @@ def run_cache_check(root: str | os.PathLike, run: str, primitive: str = "lift") 
     return rows
 
 
-def candidate_rows(root: str | os.PathLike, run: str, primitive: str = "lift") -> list[dict]:
+def candidate_rows(root: str | os.PathLike, run: str, primitive: str | None = None) -> list[dict]:
     """One row per candidate over the rounds, built from each candidate's own files
     (candidate.json + result.json, through Harness.round_table): status, val successes /
     episodes / rate, the stage shares and — for a diverged run — the iteration."""
@@ -136,17 +137,18 @@ def candidate_rows(root: str | os.PathLike, run: str, primitive: str = "lift") -
     return out
 
 
-def reflection_tables(root: str | os.PathLike, run: str, primitive: str = "lift") -> dict[int, str]:
+def reflection_tables(root: str | os.PathLike, run: str, primitive: str | None = None) -> dict[int, str]:
     """{round: the table of ALL its candidates} exactly as the next round's prompt carries it."""
     h = _harness(root, run, primitive)
-    return {r: prompts.format_round_table(h.round_table(r)) for r in h.rounds_used()}
+    return {r: prompts.format_round_table(h.round_table(r), h.primitive) for r in h.rounds_used()}
 
 
-def reflection_prompt_carries_table(root: str | os.PathLike, run: str, r: int, primitive: str = "lift") -> bool:
+def reflection_prompt_carries_table(root: str | os.PathLike, run: str, r: int,
+                                    primitive: str | None = None) -> bool:
     """True when round ``r``'s recorded prompt (r >= 2) contains round r-1's table verbatim."""
     h = _harness(root, run, primitive)
     prompt = json.loads((h.round_dir(r) / "prompt.json").read_text())
-    table = prompts.format_round_table(h.round_table(r - 1))
+    table = prompts.format_round_table(h.round_table(r - 1), h.primitive)
     return any(table in m.get("content", "") for m in prompt)
 
 
@@ -167,6 +169,9 @@ def equal_steps(report: dict) -> dict:
     """Eureka's winner against the stock reward at the SAME env-step budget, from a
     ``make eureka.report`` report dict. ``like_for_like`` is the report's own flag: False
     while the stock row was trained with a different PPO std parameterisation."""
+    if not report.get("stock_arm"):
+        raise ValueError(f"equal_steps is the lift comparison with the stock reward; a {report.get('primitive')} "
+                         "run has no stock arm (its reference is hand-written: see report['stock_arm_this_run'])")
     full = report.get("full") or {}
     train, ev = full.get("train") or {}, full.get("eval") or {}
     stock = report["stock_arm"]
@@ -198,7 +203,7 @@ def equal_steps(report: dict) -> dict:
     return out
 
 
-def split_audit(root: str | os.PathLike, run: str, primitive: str = "lift") -> list[str]:
+def split_audit(root: str | os.PathLike, run: str, primitive: str | None = None) -> list[str]:
     """Why ``run`` would have touched a test split; [] when it provably did not.
 
     Checked: the run's declared split is ``val``; its fitness seed and every candidate's

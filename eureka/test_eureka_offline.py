@@ -1169,6 +1169,645 @@ def test_browse_split_audit_is_clean_on_val_and_names_every_test_split_leak():
         assert any("round 3 prompt" in p and "test-split" in p for p in browse.split_audit(h.root, "lift-t1"))
 
 
+# =========================================================================== held-object primitives
+# Transport and tilt (Pilot A, t_feeaafa1): registered with their own task, state module, val
+# metric and GPU-hour ledger. Everything below is offline: fixture replies, a fake container.
+HELD = ("transport", "tilt")
+# The lift prompt and its cache key as they were before transport / tilt were registered: the
+# rewards cached for lift must keep hitting (sha256 of the canonical initial messages; the key
+# of sample 0 for the fixture provider).
+LIFT_PROMPT_SHA256 = "342fe777dda8a50c2a06f668da59f986313f45b5d60b2d483f3767111c6eba8a"
+LIFT_SAMPLE0_KEY = "fbac2970a7cb4397a2c81a7440ee3d0d3cca2d92d4951d55f3e995df8ec7d1e7"
+REFERENCE_REWARD_WORDS = ("handwritten", "hand-written", "held_tracking", "post_condition", "reward_tag",
+                          "arm_action_rate_l2", "off_axis_rotation", "position_drift", "RewardsCfg")
+
+
+def held_fixtures(primitive: str) -> Path:
+    return HERE / "fixtures" / f"{primitive}_v0"
+
+
+def held_cfg(primitive: str) -> llm.LLMConfig:
+    return llm.resolve_config({"EUREKA_LLM_PROVIDER": "fixture",
+                               "EUREKA_LLM_FIXTURES": str(held_fixtures(primitive))}, now=BEFORE_D2)
+
+
+class HeldFakeRunner(FakeRunner):
+    """FakeRunner for a held-object primitive: the val summary has isaaclab/primitive_eval.py's
+    keys, and the full run's eval goes through scripts/primitive.sh."""
+
+    def __call__(self, argv, timeout, log_path):
+        p = self.h.primitive
+        unit = prompts.PRIMITIVES[p]["error_unit"]
+        if argv[0] == "bash":
+            self.calls.append(argv)
+            self.clock.advance_h(self.eval_h)
+            assert argv[1].endswith("scripts/primitive.sh") and argv[2] == "eval", argv
+            s = {"primitive": p, "episodes": 4096, "successes": 3900, "success_rate": 3900 / 4096,
+                 "wilson95": [0.945, 0.958], "early_done": 12, "held_final": 4000, "error_median": 0.011,
+                 "error_unit": unit, "split": "val", "seed": int(argv[argv.index("--seed") + 1]),
+                 "reward": argv[argv.index("--reward") + 1]}
+            return 0, "PRIMITIVE_EVAL_SUMMARY: " + json.dumps(s) + "\nPRIMITIVE_EVAL_OK: 3900/4096\n"
+        rc, out = super().__call__(argv, timeout, log_path)
+        if rc != 0:
+            return rc, out
+        res = json.loads(out.split("EUREKA_TRAIN_RESULT: ")[1].splitlines()[0])
+        v, stock = res["val"], "--stock-reward" in argv
+        n = v["episodes"]
+        res["val"] = {"primitive": p, "split": "val", "seed": v["seed"], "episodes": n,
+                      "successes": v["successes"], "success_rate": v["success_rate"], "wilson95": v["wilson95"],
+                      "early_done": 7, "held_final": n - 7, "ever_success": v["successes"] + 5,
+                      "error_median": 0.02 if v["success_rate"] > 0.5 else 0.12, "error_unit": unit}
+        res.update({"primitive": p, "task": argv[argv.index("--task") + 1],
+                    "reward": "handwritten" if stock else "candidate",
+                    "reward_tag": "handwritten" if stock else "eureka:" + argv[argv.index("--expect-sha256") + 1][:12]})
+        return 0, "EUREKA_TRAIN_RESULT: " + json.dumps(res) + "\nEUREKA_TRAIN_OK: val\n"
+
+
+def make_held(d, primitive, run=None, **kw):
+    h, _, clock = make_harness(d, run=run or f"{primitive}-t1", primitive=primitive, **kw)
+    h.runner = HeldFakeRunner(h, clock)
+    return h, h.runner, clock
+
+
+def _primitive_lab():
+    sys.path.insert(0, str(HERE.parent / "isaaclab"))
+    try:
+        import primitive_eval
+        import primitive_lab
+    except ImportError as exc:
+        raise Skip(f"isaaclab/primitive_lab.py needs numpy (synergy): {exc}") from None
+    return primitive_lab, primitive_eval
+
+
+def test_transport_and_tilt_are_registered_with_their_own_task_state_module_and_metric():
+    assert set(prompts.PRIMITIVES) == {"lift", "transport", "tilt"}
+    assert prompts.family("lift") == "lift" and prompts.PRIMITIVES["lift"]["val_error"] == "height_err_median"
+    for p in HELD:
+        e = prompts.PRIMITIVES[p]
+        assert e["family"] == "held" and e["val_error"] == "error_median"
+        assert e["state_module"] == f"{p}_state.py" and (HERE / e["state_module"]).exists()
+        assert prompts.END_MARKER in (HERE / e["state_module"]).read_text()
+        assert len(list(held_fixtures(p).glob("*.txt"))) == 5
+    tasks = [e["task"] for e in prompts.PRIMITIVES.values()]
+    assert len(set(tasks)) == 3                                    # one env per primitive, never a shared one
+    lab, pe = _primitive_lab()
+    assert {p: prompts.PRIMITIVES[p]["task"] for p in HELD} == lab.TASKS == pe.TASKS
+    assert harness.HANDWRITTEN == lab.REWARD_TAG
+    assert harness.VAL_SEED == pe.VAL_SEED
+
+
+def test_lift_prompt_and_cache_key_are_unchanged_by_the_new_primitives():
+    from eureka.cache import canonical
+
+    msgs = prompts.initial_messages("lift")
+    assert sha256_text(canonical(msgs)) == LIFT_PROMPT_SHA256
+    params = {"temperature": 1.0, "max_tokens": 8192, "sample": 0, "seed": 0}
+    assert cache_key("fixture", "fixture-lift_v0", msgs, params) == LIFT_SAMPLE0_KEY
+    with tempfile.TemporaryDirectory() as d:
+        h, _, _ = make_harness(d)
+        h.gen(1, fixture_cfg())
+        c0 = json.loads((h.round_dir(1) / "cand_0" / "candidate.json").read_text())
+        assert c0["cache_key"] == LIFT_SAMPLE0_KEY and "primitive" not in c0["params"]
+        rj = h.run_json()
+        assert rj["primitive"] == "lift" and rj["stock_arm"] == harness.STOCK
+
+
+def test_new_state_modules_pass_the_outbound_guard_and_keep_scoring_and_reference_reward_home():
+    for p in HELD:
+        msgs = prompts.initial_messages(p)
+        llm.check_outbound(msgs)
+        assert [m["role"] for m in msgs] == ["system", "user"]
+        user = msgs[1]["content"]
+        assert "def extract(env)" in user and prompts.PRIMITIVES[p]["description"] in user
+        assert ("target_pos" in user) == (p == "transport") and ("tilt_angle_goal" in user) == (p == "tilt")
+        assert "(N, 7)  this step's action" in user                 # the task-space action, not 8 joints
+        for home in ("success_now", "held_state", prompts.END_MARKER, "PLAN.md", "primitive_eval.py"):
+            assert home not in user, (p, home)
+        assert "val" not in user.split()                             # no split names at all
+        for word in REFERENCE_REWARD_WORDS:                          # D19: the reference never goes out
+            assert all(word not in m["content"] for m in msgs), (p, word)
+        for other in set(HELD) - {p}:                                # one primitive per prompt
+            assert prompts.PRIMITIVES[other]["task"] not in user and f"{other.capitalize()}:" not in user
+
+
+def test_prompt_numbers_are_the_envs_own_constants():
+    lab, pe = _primitive_lab()
+    from synergy import primitives
+
+    tr, ti = (prompts.env_code(p) for p in HELD)
+    (x, y, z) = lab.TRANSPORT_RANGES
+    assert f"x {x[0]:.2f}..{x[1]:.2f} m, y {y[0]:.2f}..{y[1]:.2f} m,\nz {z[0]:.2f}..{z[1]:.2f} m" in tr
+    assert f"at least {lab.TRANSPORT_MIN_DISTANCE * 100:.0f} cm from where the box starts" in tr
+    lo, hi = (round(s * lab.OBJECT_BASE_EDGE * 100, 1) for s in lab.OBJECT_SCALE_RANGE)
+    a_lo, a_hi = lab.TILT_ANGLE_RANGE
+    assert f"({a_lo * 57.29578:.0f} to {a_hi * 57.29578:.0f} degrees = {a_lo:.3f} to {a_hi:.3f} rad)" in ti
+    for text in (tr, ti):
+        assert f"{lo} to {hi} cm along each edge" in text
+        assert f"weighs {lab.OBJECT_MASS_RANGE[0]:.2f} to {lab.OBJECT_MASS_RANGE[1]:.2f} kg" in text
+        assert f"{lab.OBJECT_FRICTION_RANGE[0]} to {lab.OBJECT_FRICTION_RANGE[1]}" in text
+        assert f"up to {lab.JOINT_NOISE} rad per joint" in text
+        assert f"{lab.EPISODE_S:.0f} s = {lab.EPISODE_S * 50:.0f} policy" in text
+        assert (f"{lab.ARM_ACTION_SCALE[0] * 100:.0f} cm / {lab.ARM_ACTION_SCALE[3]} rad, at most "
+                f"{lab.ARM_MAX_DELTA[0] * 100:.0f} cm / {lab.ARM_MAX_DELTA[3]} rad per step") in " ".join(text.split())
+        assert f"above {lab.GRIPPER_CLOSED_ABOVE} = closed" in " ".join(text.split())
+        assert f"more than {lab.RELEASE_DISTANCE * 100:.0f} cm from the tool centre point" in " ".join(text.split())
+        assert f"({2 * lab.FINGER_OPEN} fully open" in text and f"(N, {lab.ACTION_DIM})  this step's action" in text
+    held_words = (f"between {primitives.MIN_GRASP_WIDTH * 1000:.0f} mm and the box width plus "
+                  f"{primitives.GRASP_WIDTH_SLACK * 1000:.0f} mm", f"within {primitives.HELD_TOL * 100:.0f} cm of the gripper",
+                  f"more than {lab.RELEASE_DISTANCE * 100:.0f} cm from the tool centre point")
+    for p in HELD:
+        for w in held_words:
+            assert w in prompts.PRIMITIVES[p]["description"], (p, w)
+    assert f"within {primitives.TOL['transport_pos'] * 100:.0f} cm of the target" in prompts.PRIMITIVES["transport"]["description"]
+    assert f"within {primitives.TOL['tilt_angle_deg']:.0f} degrees" in prompts.PRIMITIVES["tilt"]["description"]
+    from eureka import held_state
+    assert held_state.WIDTH_AXIS == lab.WIDTH_AXIS and held_state.scorer() is pe
+
+
+def test_rank_key_uses_each_primitives_own_val_metric():
+    def res(rate, **val):
+        return {"val": {"success_rate": rate, **val}}
+
+    # lift: unchanged (success, then lower median height error, then lower index)
+    assert harness.rank_key(res(0.5, height_err_median=0.01), 3) == (0.5, -0.01, -3)
+    assert harness.rank_key(res(0.5), 0) == (0.5, -1e9, 0)
+    assert harness.rank_key(res(0.5, height_err_median=0.01, error_median=9.0), 0, "lift")[1] == -0.01
+    for p in HELD:
+        near = harness.rank_key(res(0.5, error_median=0.02, height_err_median=9.0), 4, p)
+        far = harness.rank_key(res(0.5, error_median=0.30, height_err_median=0.0), 1, p)
+        assert near == (0.5, -0.02, -4) and near > far              # the primitive's error, not lift's key
+        assert harness.rank_key(res(0.6, error_median=0.30), 7, p) > near    # success first
+        # every val episode ended early: no final error to take a median of
+        assert harness.rank_key(res(0.0, error_median=None), 0, p) == (0.0, -1e9, 0)
+
+
+def test_gen_on_fixtures_for_transport_and_tilt_keys_the_cache_by_primitive():
+    with tempfile.TemporaryDirectory() as d:
+        keys = {}
+        for p in HELD:
+            h, _, _ = make_held(d, p)                                # ONE root: one cache, one ledger
+            g = h.gen(1, held_cfg(p), {"proxy_iterations": 10})
+            assert g == {"round": 1, "cache_hits": 0, "cache_misses": 8, "candidates": 8, "valid": 5,
+                         "failed_calls": []}, (p, g)
+            rj = h.run_json()
+            assert (rj["primitive"], rj["task"]) == (p, prompts.PRIMITIVES[p]["task"])
+            assert rj["stock_arm"] is None and rj["split"] == "val" and rj["prereg"] == "none"
+            prompt = json.loads((h.round_dir(1) / "prompt.json").read_text())
+            assert prompt == prompts.initial_messages(p)
+            keys[p] = []
+            for i in range(8):
+                c = json.loads((h.round_dir(1) / f"cand_{i}" / "candidate.json").read_text())
+                assert c["params"]["primitive"] == p
+                assert c["cache_key"] == cache_key("fixture", f"fixture-{p}_v0", prompt, c["params"])
+                bare = {k: v for k, v in c["params"].items() if k != "primitive"}
+                assert c["cache_key"] != cache_key("fixture", f"fixture-{p}_v0", prompt, bare)
+                rec = h.cache.get(c["cache_key"])
+                assert rec["primitive"] == p and rec["messages"] == prompt and rec["params"] == c["params"]
+                keys[p].append(c["cache_key"])
+            assert len(set(keys[p])) == 8
+
+            def no_client(cfg):
+                raise AssertionError("the model was called on a cached request")
+
+            h2, _, _ = make_held(d, p, run=f"{p}-t1-rerun", client_factory=no_client)
+            g2 = h2.gen(1, held_cfg(p))
+            assert g2["cache_hits"] == 8 and g2["cache_misses"] == 0
+        assert not set(keys["transport"]) & set(keys["tilt"])
+        # the same LLM and sampling parameters for another primitive: still another key
+        for p, other in (HELD, HELD[::-1]):
+            c = json.loads((Path(d) / "nas" / "eureka" / "runs" / f"{p}-t1" / "round_1" / "cand_0"
+                            / "candidate.json").read_text())
+            msgs = prompts.initial_messages(p)
+            assert cache_key("fixture", "m", msgs, c["params"]) != \
+                cache_key("fixture", "m", msgs, dict(c["params"], primitive=other))
+
+
+def test_train_dry_run_accepts_the_new_primitives_and_the_ledger_books_each_under_its_own_name():
+    import contextlib
+    import io
+
+    with tempfile.TemporaryDirectory() as d:
+        for p in HELD:
+            h, runner, clock = make_held(d, p)
+            h.gen(1, held_cfg(p), {"rounds": 1, "proxy_iterations": 10})
+            before = len(h.ledger.entries())
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                assert h.train(1, dry_run=True) == {}
+            lines = [ln for ln in buf.getvalue().splitlines() if ln.startswith("dry run: docker run")]
+            assert len(lines) == 5, buf.getvalue()                   # the 5 valid candidates
+            for frag in (f"--task {prompts.PRIMITIVES[p]['task']}", "--val-seed 1000000", "--mode proxy",
+                         "/eureka:/opt/brainstack-tree/eureka:ro", "/isaaclab:/opt/brainstack-tree/isaaclab:ro",
+                         "/synergy:/opt/brainstack-tree/synergy:ro", "/isaac:/opt/brainstack-tree/isaac:ro",
+                         f"--reward-file /eureka/runs/{p}-t1/round_1/cand_0/reward.py", "--gpus all"):
+                assert frag in lines[0], (p, frag)
+            assert "test_" not in buf.getvalue() and "--stock-reward" not in buf.getvalue()
+            assert runner.calls == [] and len(h.ledger.entries()) == before   # a dry run starts and books nothing
+            assert all(e["phase"] == "gen" and e["gpu_s"] == 0.0 for e in h.ledger.entries(p))
+            s1 = h.train(1)
+            assert s1["complete"] and s1["best"] == 1 and len(runner.calls) == 5
+            assert len(h.ledger.entries()) == before + 5
+            assert abs(h.ledger.gpu_hours(p) - 5 * 0.3) < 1e-6
+            row = s1["candidates"][1]
+            assert row["val_error_median"] == 0.02 and row["val_error_unit"] == prompts.PRIMITIVES[p]["error_unit"]
+            assert row["val_held_final"] == 4096 - 7 and row["val_height_err_median"] is None
+        led = accounting.Ledger(Path(d) / "nas" / "eureka" / "ledger" / "gpu_hours.jsonl")
+        assert led.gpu_hours("lift") == 0.0
+        for p in HELD:
+            es = [e for e in led.entries(p) if e["gpu_s"] > 0]       # the fixture provider's gen units are 0 s
+            assert len(es) == 5 and {e["run"] for e in es} == {f"{p}-t1"} and {e["phase"] for e in es} == {"proxy"}
+            assert led.report(p)["gpu_hours_primitive_total"] == 1.5
+        # a lift run in the same root still books under lift
+        hl, _, _ = make_harness(d)
+        hl.gen(1, fixture_cfg(), {"proxy_iterations": 10})
+        hl.train(1)
+        assert abs(led.gpu_hours("lift") - 1.5) < 1e-6 and abs(led.gpu_hours("transport") - 1.5) < 1e-6
+
+
+def test_the_gpu_hour_cap_of_one_primitive_does_not_touch_another():
+    with tempfile.TemporaryDirectory() as d:
+        h, runner, clock = make_held(d, "transport")
+        for other in ("lift", "tilt"):                               # both at 11.7 of 12 h
+            with h.ledger.unit(other, "older-run", "proxy", "x"):
+                clock.advance_h(11.7)
+        h.gen(1, held_cfg("transport"), {"rounds": 1})
+        assert h.train(1)["complete"] and len(runner.calls) == 5
+        ht, rt, _ = make_held(d, "tilt", clock=clock)
+        ht.gen(1, held_cfg("tilt"))
+        exc = raises(accounting.BudgetExceeded, ht.train, 1)
+        assert "tilt has used 11.70 h" in str(exc) and rt.calls == []
+        stop = json.loads((ht.run_dir / "budget_stop.json").read_text())
+        assert stop["report"]["primitive"] == "tilt"
+
+
+def test_a_run_is_pinned_to_its_primitive_for_every_later_step():
+    with tempfile.TemporaryDirectory() as d:
+        h, _, _ = make_held(d, "transport")
+        h.gen(1, held_cfg("transport"))
+        root = Path(d) / "nas" / "eureka"
+        assert harness.Harness("transport-t1", root=root).primitive == "transport"       # read from run.json
+        for wrong in ("lift", "tilt"):
+            exc = raises(harness.Precondition, harness.Harness, "transport-t1", root=root, primitive=wrong)
+            assert "is a transport run" in str(exc)
+        raises(harness.Precondition, harness.Harness, "x", root=root, primitive="pour")
+        assert harness.Harness("new-run", root=root).primitive == "lift"                  # the historical default
+        assert browse.candidate_rows(root, "transport-t1")[0]["status"] == "untrained"
+        raises(harness.Precondition, browse.candidate_rows, root, "transport-t1", "lift")
+
+
+def test_the_cli_runs_gen_and_a_train_dry_run_for_each_new_primitive():
+    import contextlib
+    import io
+    import os
+
+    saved_env = {k: os.environ.get(k) for k in ("EUREKA_LLM_PROVIDER", "EUREKA_LLM_FIXTURES", "EUREKA_LLM_MODEL")}
+    saved_probe = harness.ppo_running
+    harness.ppo_running = lambda: False          # no docker call from a test
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            for p in HELD:
+                os.environ.update({"EUREKA_LLM_PROVIDER": "fixture", "EUREKA_LLM_FIXTURES": str(held_fixtures(p))})
+                os.environ.pop("EUREKA_LLM_MODEL", None)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = harness.main(["gen", "--run", f"{p}-cli", "--round", "1", "--primitive", p, "--root", d])
+                assert rc == 0 and "EUREKA_GEN_OK" in out.getvalue() and '"valid": 5' in out.getvalue(), out.getvalue()
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):                # no --primitive: the run's own
+                    rc = harness.main(["train", "--run", f"{p}-cli", "--round", "1", "--dry-run", "--root", d])
+                assert rc == 0 and out.getvalue().count(f"--task {prompts.PRIMITIVES[p]['task']}") == 5
+                assert "Isaac-Lift-Cube" not in out.getvalue()
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    assert harness.main(["status", "--run", f"{p}-cli", "--root", d]) == 0
+                st = json.loads(out.getvalue())
+                assert st["primitive"] == p and st["accounting"]["primitive"] == p
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):                # another primitive on this run: refused
+                    assert harness.main(["train", "--run", f"{p}-cli", "--round", "1", "--dry-run",
+                                         "--primitive", "lift", "--root", d]) == 2
+                assert f"is a {p} run" in err.getvalue()
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    assert harness.main(["ledger", "--primitive", p, "--root", d]) == 0
+                assert json.loads(out.getvalue())["primitive"] == p
+    finally:
+        harness.ppo_running = saved_probe
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_held_reflection_uses_the_primitives_val_result_and_never_the_reference_reward():
+    with tempfile.TemporaryDirectory() as d:
+        for p in HELD:
+            unit = prompts.PRIMITIVES[p]["error_unit"]
+            h, runner, _ = make_held(d, p)
+            cfg = held_cfg(p)
+            h.gen(1, cfg, {"rounds": 2, "proxy_iterations": 10})
+            h.train(1)
+            h.stock("proxy")                                         # a reference run exists in this run ...
+            assert json.loads((h.run_dir / "stock_proxy.json").read_text())["reward_tag"] == "handwritten"
+            h.gen(2, cfg)
+            p2 = json.loads((h.round_dir(2) / "prompt.json").read_text())
+            llm.check_outbound(p2)
+            assert p2[2]["role"] == "assistant" and p2[2]["content"] == next(held_fixtures(p).glob("01*")).read_text()
+            fb = p2[3]["content"]
+            n = 4096
+            for frag in (f"evaluation success rate (held-out episodes, deterministic policy): 0.6 ({int(0.6 * n)}/{n})",
+                         "episodes ended early (box let go): 7", f"box still held at the last step: 99.8% ({n - 7}/{n})",
+                         f"the success condition was true at some step: 60.1% ({int(0.6 * n) + 5}/{n})",
+                         f"median {prompts.PRIMITIVES[p]['error_text']} at the last step: 0.02 {unit}",
+                         f"| median final error ({unit}) | held at the last step | ended early (box let go) |",
+                         "precise: [0.1, 0.2]", "statuses: code error 4, ok 4"):
+                assert frag in fb, (p, frag)
+            rows = [ln for ln in fb.splitlines() if ln.startswith("| ") and not ln.startswith("| #")]
+            assert len(rows) == 8 and rows[1].startswith("| 1 | ") and "| ok | 2457/4096 | 60.1% (2462/4096) | 0.02 |" in rows[1]
+            for lift_word in ("cube", "goal height", "stage reach", "stage grasp", "off the table"):
+                assert lift_word not in fb, (p, lift_word)
+            for word in REFERENCE_REWARD_WORDS + ("stock",):         # ... and never reaches the prompt
+                assert all(word not in m["content"] for m in p2), (p, word)
+            assert "val" not in fb.split() and "/home/" not in fb
+            assert browse.reflection_prompt_carries_table(h.root, f"{p}-t1", 2)
+
+
+def test_held_full_run_scores_on_val_and_keeps_the_reference_arm_labelled_handwritten():
+    with tempfile.TemporaryDirectory() as d:
+        for p in HELD:
+            h, runner, _ = make_held(d, p)
+            h.gen(1, held_cfg(p), {"rounds": 1, "proxy_iterations": 10})
+            h.train(1)
+            w = h.select()
+            assert (w["round"], w["index"]) == (1, 1)
+            assert w["selected_by"] == "max val success_rate, then min " + prompts.PRIMITIVES[p]["val_error_label"]
+            sp = h.stock("proxy", dry_run=True)["argv"]
+            assert "--stock-reward" in sp and "--reward-file" not in sp
+            full = h.full()
+            fa, ea = runner.calls[-2], runner.calls[-1]
+            assert fa[fa.index("--max_iterations") + 1] == "1500" and fa[fa.index("--task") + 1] == prompts.PRIMITIVES[p]["task"]
+            assert full["train"]["env_steps"] == 147_456_000 and full["eval_ok"]
+            assert ea[:3] == ["bash", str(h.repo / "scripts" / "primitive.sh"), "eval"]
+            assert ea[ea.index("--primitive") + 1] == p
+            assert ea[ea.index("--reward") + 1] == "eureka:" + w["reward_sha256"][:12]
+            assert ea[ea.index("--seed") + 1] == "1000000" and ea[ea.index("--episodes") + 1] == "4096"
+            ck = ea[ea.index("--checkpoint") + 1]
+            assert ck.startswith(f"/checkpoints/eureka/ppo/{p}-t1/full_") and ck.endswith("model_1499.pt")
+            assert ea[ea.index("--out") + 1].endswith("eval_model_1499_seed1000000_n4096.json")
+            st = h.stock("full")
+            sa, se = runner.calls[-2], runner.calls[-1]
+            assert "--stock-reward" in sa and se[se.index("--reward") + 1] == "handwritten"
+            assert st["arm"] == "handwritten-reference" and st["reward_tag"] == "handwritten"
+            assert st["train"]["reward"] == "handwritten" and "never Eureka or H3 evidence" in st["evidence"]
+            notes = {e["unit"]: e["note"] for e in h.ledger.entries(p)}
+            assert notes["stock_full"] == "handwritten" and notes["full"] == w["reward_sha256"]
+            assert {e["primitive"] for e in h.ledger.entries() if e["run"] == f"{p}-t1"} == {p}
+            rep = h.report()
+            assert rep["experiment"] == f"synergy/w2/eureka-{p}" and rep["stock_arm"] is None
+            assert rep["reference_reward"] == "handwritten" and rep["eval_protocol"]["split"] == "val"
+            assert rep["winner"]["reward_sha256"] == w["reward_sha256"]      # the winner is an Eureka candidate
+            assert rep["full"]["eval"]["reward"].startswith("eureka:")
+            md = (h.run_dir / "report.md").read_text()
+            assert "3900/4096" in md and "49/50" not in md and "seed 1000000, 4096 episodes" in md
+            assert "`reward=handwritten`" in md and "**not Eureka or H3 evidence**" in md
+            joined = " ".join(h.track_argv(rep, task_id="t_x"))
+            for frag in (f"--experiment synergy/w2/eureka-{p}", f"primitive={p}", "reward=eureka", "split=val",
+                         "eval_seed=1000000", "prereg=none", "reference_reward=handwritten",
+                         f"task={prompts.PRIMITIVES[p]['task']}", "env_steps=147456000"):
+                assert frag in joined, (p, frag)
+            assert "test_" not in joined and "stock_arm=" not in joined
+            raises(ValueError, browse.equal_steps, rep)               # that view is lift's stock comparison
+            assert browse.split_audit(h.root, f"{p}-t1") == []
+
+
+def test_trainer_maps_each_task_to_its_primitive_and_labels_the_reward():
+    import importlib
+
+    m = importlib.import_module("eureka.isaac_reward_train")
+    assert m.TASK_PRIMITIVE == {e["task"]: p for p, e in prompts.PRIMITIVES.items()}
+    assert m.TASK_PRIMITIVE[m.DEFAULT_TASK] == "lift" and m.state_module("lift") is m.lift_state
+    sha = "ab" * 32
+    assert m.reward_labels("lift", sha, True) == ("candidate", None)
+    assert m.reward_labels("lift", "stock", False) == ("stock", None)        # lift: as before
+    for p in HELD:
+        assert m.state_module(p).PRIMITIVE == p and callable(m.state_module(p).success_now)
+        assert m.reward_labels(p, sha, True) == ("candidate", "eureka:" + sha[:12])
+        assert m.reward_labels(p, "stock", False) == ("handwritten", None)   # the env's own = the reference
+    src = (HERE / "isaac_reward_train.py").read_text()
+    assert "import primitive_envs" in src and "primitive_eval.rollout(" in src
+    assert "RewardsCfg" not in src.replace("EurekaRewardsCfg", "")           # never builds on the reference terms
+    for name in ("transport_state.py", "tilt_state.py", "held_state.py"):    # host-importable: lazy heavy imports
+        tree = ast.parse((HERE / name).read_text())
+        for node in tree.body:
+            mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                    else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+            assert all(mod.split(".")[0] in ("__future__", "sys", "pathlib", "eureka") for mod in mods), (name, mods)
+
+
+# --------------------------------------------------------------------------- in-image (torch)
+def _held_state(torch, primitive, n=16, seed=0):
+    """A random reward state dict with the keys eureka/<primitive>_state.py documents."""
+    g = torch.Generator().manual_seed(seed)
+    r = lambda *shape: torch.rand(*shape, generator=g)                       # noqa: E731
+    obj = r(n, 3) * torch.tensor([0.2, 0.5, 0.2]) + torch.tensor([0.4, -0.25, 0.10])
+    ident = torch.tensor([[0.0, 0.0, 0.0, 1.0]]).repeat(n, 1)
+    s = {"object_pos": obj, "object_quat": ident.clone(), "object_lin_vel": (r(n, 3) - 0.5) * 0.2,
+         "object_ang_vel": (r(n, 3) - 0.5) * 0.2, "object_size": 0.045 + 0.003 * r(n, 3),
+         "object_start_pos": obj + (r(n, 3) - 0.5) * 0.1, "ee_pos": obj + (r(n, 3) - 0.5) * 0.08,
+         "ee_quat": ident.clone(), "gripper_closed": r(n) > 0.25,
+         "joint_pos": (r(n, 9) - 0.5) * 0.2, "joint_vel": r(n, 9) - 0.5,
+         "action": r(n, 7) - 0.5, "prev_action": r(n, 7) - 0.5, "progress": r(n)}
+    s["gripper_width"] = s["object_size"][:, 1] + (r(n) - 0.5) * 0.02
+    if primitive == "transport":
+        s["target_pos"] = obj + (r(n, 3) - 0.5) * 0.08
+    else:
+        heading = r(n) * 6.2832
+        s["tilt_axis"] = torch.stack([heading.cos(), heading.sin(), torch.zeros(n)], dim=-1)
+        s["tilt_angle_goal"] = 0.524 + 0.523 * r(n)
+        s["tilt_angle"] = s["tilt_angle_goal"] + (r(n) - 0.5) * 0.6
+        s["object_rotvec"] = s["tilt_angle"][:, None] * s["tilt_axis"] + (r(n, 3) - 0.5) * 0.05
+        s["object_start_quat"] = ident.clone()
+    return s
+
+
+def test_held_fixture_rewards_run_through_the_recorder_with_per_term_series():
+    torch = _torch()
+    import importlib
+
+    from eureka import stats
+
+    for p, first in (("transport", {"grip", "covered", "arrive", "calm", "jerk"}),
+                     ("tilt", {"grip", "turned", "clean", "wander", "jerk"})):
+        state = importlib.import_module(f"eureka.{p}_state")
+        replies = sorted(held_fixtures(p).glob("*.txt"))
+        for path, comps in ((replies[0], first), (replies[1], {"in_hand", "coarse", "precise", "late", "effort"})):
+            fn = reward_code.compile_reward(reward_code.extract(path.read_text()))
+            rec = stats.RewardRecorder(fn, steps_per_iter=4, success_fn=state.success_now)
+            for k in range(10):
+                out = rec(_held_state(torch, p, seed=k))
+                assert out.shape == (16,) and bool(out.isfinite().all())
+            rec.freeze()
+            s = rec.summary(points=2)
+            assert set(s["components"]) == comps, (p, path.name, s["components"].keys())
+            assert s["reward_calls"] == 10 and 0.0 <= s["train_success"]["max"] <= 1.0
+        nan = reward_code.compile_reward(reward_code.extract(replies[3].read_text()))
+        bad = _held_state(torch, p)
+        bad["object_lin_vel"] = torch.zeros(16, 3)
+        assert "not finite" in str(raises(stats.RewardError, stats.RewardRecorder(nan, 4), bad))
+        raises(ValueError, reward_code.compile_reward, reward_code.extract(replies[2].read_text()))
+        assert reward_code.extract(replies[4].read_text()) is None
+
+
+def test_held_success_now_is_the_val_scorers_own_post_condition():
+    torch = _torch()
+    import math
+
+    from eureka import tilt_state, transport_state
+    _, pe = _primitive_lab()
+
+    seen = {p: set() for p in HELD}
+    for seed in range(40):
+        s = _held_state(torch, "transport", n=64, seed=seed)
+        sim = {"ee_pos": s["ee_pos"], "obj_pos": s["object_pos"], "obj_quat": s["object_quat"],
+               "gripper_width": s["gripper_width"], "gripper_closed": s["gripper_closed"],
+               "object_width": s["object_size"][:, 1]}
+        want = pe.success("transport", sim, s["target_pos"])
+        got = transport_state.success_now(s)
+        assert got.dtype == torch.bool and got.tolist() == want.tolist()
+        seen["transport"] |= set(want.tolist())
+        # tilt: the box turned by `angle` about the axis (plus a little about z) from an identity start
+        t = _held_state(torch, "tilt", n=64, seed=seed)
+        half = 0.5 * t["tilt_angle"]
+        quat = torch.cat([t["tilt_axis"] * half.sin()[:, None], half.cos()[:, None]], dim=-1)
+        sim = dict(sim, ee_pos=t["ee_pos"], obj_pos=t["object_pos"], obj_quat=quat,
+                   gripper_width=t["gripper_width"], gripper_closed=t["gripper_closed"],
+                   object_width=t["object_size"][:, 1])
+        ref = t["object_start_quat"]
+        params = torch.cat([t["tilt_axis"][:, :2], t["tilt_angle_goal"][:, None]], dim=-1)
+        t["tilt_angle"] = pe.tilt_angle(sim, ref, params[:, :2])            # what tilt_state.extract stores
+        t["object_rotvec"] = pe.tilt_rotvec(sim, ref)
+        want = pe.success("tilt", sim, params, ref)
+        assert tilt_state.success_now(t).tolist() == want.tolist()
+        seen["tilt"] |= set(want.tolist())
+    assert seen == {"transport": {True, False}, "tilt": {True, False}}, seen   # both verdicts were exercised
+    # the tolerances are the scorer's, not retyped: 3 cm and 10 degrees
+    one = _held_state(torch, "transport", n=3, seed=1)
+    one.update({"ee_pos": one["object_pos"].clone(), "gripper_closed": torch.ones(3, dtype=torch.bool),
+                "gripper_width": one["object_size"][:, 1].clone()})
+    one["target_pos"] = one["object_pos"] + torch.tensor([[0.029, 0, 0], [0.031, 0, 0], [0.0, 0, 0]])
+    assert transport_state.success_now(one).tolist() == [True, False, True]
+    one["gripper_closed"] = torch.tensor([True, True, False])               # an open gripper never scores
+    assert transport_state.success_now(one).tolist() == [True, False, False]
+    two = dict(one, gripper_closed=torch.ones(3, dtype=torch.bool), tilt_angle_goal=torch.full((3,), 0.8))
+    two["tilt_angle"] = 0.8 + torch.tensor([math.radians(9.9), math.radians(-10.1), 0.0])
+    assert tilt_state.success_now(two).tolist() == [True, False, True]
+
+
+class _FakeHeldEnv:
+    """Just enough of the Synergy transport env + RslRlVecEnvWrapper for _evaluate_val_held, on CPU.
+
+    4 envs, horizon 20, all start holding the box 20 cm from the target. env 0 carries it there
+    and holds it; env 1 gets there, then opens the gripper at step 15 (not held at the end);
+    env 2 never moves; env ``release`` lets go at step 10: done, auto-reset, and a NEW target
+    that its new episode happens to satisfy. ``resample_without_done`` changes env 2's target
+    mid-episode with no early end (ill-defined: must raise).
+    """
+
+    def __init__(self, torch, release=3, resample_without_done=False):
+        from types import SimpleNamespace as NS
+
+        self.t, self.n, self.max_episode_length, self.device = torch, 4, 20, "cpu"
+        self.num_envs = self.n
+        self.release, self.resample = release, resample_without_done
+        self.term = NS(command=torch.tensor([[0.5, 0.0, 0.2]] * self.n),
+                       ref_obj_quat_w=torch.tensor([[0.0, 0.0, 0.0, 1.0]] * self.n))
+        self.term.target_w = self.term.command                    # root at the world origin
+        self.command_manager = NS(get_term=lambda name: self.term)
+        self.episode_length_buf = torch.zeros(self.n, dtype=torch.long)
+        self.seed = None
+        self.reset()
+        self.unwrapped = self
+
+    def reset(self, seed=None):
+        t = self.t
+        self.seed = seed if seed is not None else self.seed
+        self.k = 0
+        self.episode_length_buf.zero_()
+        self.pos = t.tensor([[0.5, 0.0, 0.4]] * self.n)
+        self.closed = t.ones(self.n, dtype=t.bool)
+
+    def sim_state(self):
+        t = self.t
+        width = t.full((self.n,), 0.046)
+        return {"ee_pos": self.pos.clone(), "obj_pos": self.pos.clone(),
+                "obj_quat": t.tensor([[0.0, 0.0, 0.0, 1.0]] * self.n), "gripper_width": t.where(self.closed, width, width * 0 + 0.08),
+                "gripper_closed": self.closed.clone(), "object_width": width}
+
+    def get_observations(self):
+        return self.t.zeros(self.n, 1)
+
+    def step(self, action):
+        t = self.t
+        self.k += 1
+        dones = t.zeros(self.n, dtype=t.bool)
+        movers = [0, 1] + ([self.release] if self.release is not None and self.k < 10 else [])
+        for i in movers:
+            self.pos[i, 2] = max(self.term.command[i, 2].item(), self.pos[i, 2].item() - 0.03)
+        if self.k == 15:
+            self.closed[1] = False
+        if self.k == 10 and self.release is not None:
+            dones[self.release] = True                            # released -> auto-reset
+            self.term.command[self.release] = t.tensor([0.45, 0.1, 0.25])
+            self.pos[self.release] = self.term.command[self.release]   # the NEW episode sits on its target
+        if self.resample and self.k == 12:
+            self.term.command[2, 2] = 0.3
+        return self.get_observations(), t.zeros(self.n), dones, {}
+
+
+def _run_held_val(torch, env, seed=None):
+    import importlib
+    import types
+    from types import SimpleNamespace as NS
+
+    m = importlib.import_module("eureka.isaac_reward_train")
+    _primitive_lab()
+    fake = types.ModuleType("primitive_mdp")                      # the real one needs Kit
+    fake.sim_state = lambda uenv: uenv.sim_state()
+    saved = sys.modules.get("primitive_mdp")
+    sys.modules["primitive_mdp"] = fake
+    try:
+        pol = lambda obs: torch.zeros(4, 7)                       # noqa: E731
+        pol.reset = lambda dones: None
+        runner = NS(get_inference_policy=lambda device: pol)
+        return m._evaluate_val_held(env, env, runner, harness.VAL_SEED if seed is None else seed, "transport")
+    finally:
+        if saved is None:
+            sys.modules.pop("primitive_mdp", None)
+        else:
+            sys.modules["primitive_mdp"] = saved
+
+
+def test_held_val_is_the_primitive_scorers_protocol_and_a_released_box_is_a_failure():
+    torch = _torch()
+    env = _FakeHeldEnv(torch)
+    v = _run_held_val(torch, env)
+    assert env.seed == harness.VAL_SEED                           # the val reset used the val seed
+    assert (v["primitive"], v["split"], v["seed"]) == ("transport", "val", harness.VAL_SEED)
+    assert (v["episodes"], v["successes"], v["early_done"]) == (4, 1, 1), v     # env 0 only
+    # envs 0, 2 still hold at the end; envs 0, 1 and (before it let go) 3 were on the target once
+    assert v["held_final"] == 2 and v["ever_success"] == 3, v
+    assert v["scored_at_step"] == 19 and v["error_unit"] == "m" and abs(v["tolerance"] - 0.03) < 1e-9
+    assert abs(v["error_median"] - 0.0) < 1e-6                    # full episodes: 0, 0, 0.2 m
+    assert harness.rank_key({"val": v}, 0, "transport") == (0.25, -v["error_median"], 0)
+    v0 = _run_held_val(torch, _FakeHeldEnv(torch, release=None))
+    assert (v0["successes"], v0["early_done"], v0["held_final"]) == (1, 0, 3), v0   # nobody lets go
+    exc = raises(RuntimeError, _run_held_val, torch, _FakeHeldEnv(torch, resample_without_done=True))
+    assert "resampled mid-episode" in str(exc)
+    for seed in (0, 2_000_000, 3_000_000, 4_000_000, 5_000_000):  # train, calib and every held-out block
+        raises((RuntimeError, ValueError), _run_held_val, torch, _FakeHeldEnv(torch), seed)
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = skipped = 0

@@ -196,23 +196,50 @@ def candidate_status(cand: dict, res: dict | None) -> str:
     return "failed"
 
 
-def rank_key(res: dict, index: int):
+def rank_key(res: dict, index: int, primitive: str = "lift"):
+    """Higher is better: val success rate, then the primitive's own val error (lower wins:
+    lift's median height error, transport's median distance to the target, tilt's median
+    angle error — ``prompts.PRIMITIVES[p]["val_error"]``), then the lower index."""
     v = res["val"]
-    return (v["success_rate"], -v.get("height_err_median", 1e9), -index)
+    err = v.get(prompts.PRIMITIVES[primitive]["val_error"], 1e9)
+    return (v["success_rate"], -(1e9 if err is None else err), -index)
+
+
+# Val-summary keys a round-table row carries, per scorer family (prompts.format_round_table).
+ROW_KEYS = {
+    "lift": ("successes", "episodes", "success_rate", "ever_at_height", "height_err_median",
+             "early_done", "ever_near", "ever_held"),
+    "held": ("successes", "episodes", "success_rate", "ever_success", "error_median", "error_unit",
+             "early_done", "held_final"),
+}
+# What a held-object env's own reward is (isaaclab/primitive_lab.REWARD_TAG, DECISIONS.md D19):
+# a reference and backup teacher, never Eureka or H3 evidence.
+HANDWRITTEN = "handwritten"
 
 
 class Harness:
-    def __init__(self, run: str, root: str | os.PathLike = EUREKA_ROOT, primitive: str = "lift",
+    def __init__(self, run: str, root: str | os.PathLike = EUREKA_ROOT, primitive: str | None = None,
                  client_factory=None, runner=run_process, probes=None, clock=time.time,
                  nas_checkpoints: str = NAS_CHECKPOINTS, image: str = IMAGE, repo: Path = REPO,
                  env=None):
+        """``primitive`` None = the run's own (run.json) when the run exists, else lift."""
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", run):
             raise Precondition(f"--run must be [A-Za-z0-9_.-]+, got {run!r}")
-        if primitive not in prompts.PRIMITIVES:
+        if primitive is not None and primitive not in prompts.PRIMITIVES:
             raise Precondition(f"unknown primitive {primitive!r} (have {sorted(prompts.PRIMITIVES)})")
-        self.run, self.primitive = run, primitive
         self.root = Path(root).absolute()      # passed to docker -v: a relative path would be a volume name
         self.run_dir = self.root / "runs" / run
+        # A run belongs to ONE primitive for good: its task, prompts, val metric and GPU-hour
+        # ledger. A later step can therefore never train or book under another primitive.
+        rj_path = self.run_dir / "run.json"
+        if rj_path.exists():
+            pinned = json.loads(rj_path.read_text()).get("primitive", "lift")
+            if primitive is not None and primitive != pinned:
+                raise Precondition(f"run {run} is a {pinned} run, not {primitive}: one run = one primitive "
+                                   "(its GPU-hours are booked under it); use another --run name")
+            primitive = pinned
+        self.run, self.primitive = run, primitive or "lift"
+        self.family = prompts.family(self.primitive)
         self.cache = RewardCache(self.root / "reward_cache")
         self.ledger = accounting.Ledger(self.root / "ledger" / "gpu_hours.jsonl", clock=clock)
         self.client_factory = client_factory or (lambda cfg: llm.Client(cfg))
@@ -279,7 +306,9 @@ class Harness:
         rj = {"run": self.run, "primitive": self.primitive, "task": prompts.PRIMITIVES[self.primitive]["task"],
               "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "git_commit": git_commit(), "prereg": "none", "split": "val",
-              "llm": cfg.public(), "params": params, "stock_arm": STOCK}
+              "llm": cfg.public(), "params": params,
+              # the historical stock row is the lift task's; a held-object primitive has none
+              "stock_arm": STOCK if self.family == "lift" else None}
         self._write(p, rj)
         return rj
 
@@ -310,6 +339,8 @@ class Harness:
             best = self._read(self.round_dir(r - 1) / "round.json")
             src = best["best"] if best.get("best") is not None else best["feedback_from"]
             d = self.round_dir(r - 1) / f"cand_{src}"
+            # held-object primitives: the feedback is the candidate's own val result; the env's
+            # hand-written reference reward and its runs never reach a prompt (D19)
             messages = prompts.reflection_messages(self.primitive, (d / "response.txt").read_text(),
                                                    self._read(d / "result.json"),
                                                    round_table=self.round_table(r - 1))
@@ -328,6 +359,11 @@ class Harness:
             if llm_cfg.provider == "local":
                 # Part of the request, hence of the cache key (a thinking-on reply is a different sample).
                 params["enable_thinking"] = bool(P.get("enable_thinking", False))
+            if self.primitive != "lift":
+                # The primitive is part of the cache key itself, not only of the prompt text. Lift
+                # keeps its historical keys (no entry), so its cached rewards still hit. The
+                # clients send only the sampling fields they know; this one stays home.
+                params["primitive"] = self.primitive
 
             def generate(i=i, params=params):
                 nonlocal client
@@ -396,8 +432,7 @@ class Harness:
                 row["diverged_at_iteration"] = res.get("diverged_at_iteration")
             if res and res.get("ok"):
                 v = res["val"]
-                row.update({k: v.get(k) for k in ("successes", "episodes", "success_rate", "ever_at_height",
-                                                   "height_err_median", "early_done", "ever_near", "ever_held")})
+                row.update({k: v.get(k) for k in ROW_KEYS[self.family]})
             rows.append(row)
         return rows
 
@@ -416,6 +451,11 @@ class Harness:
                 "-v", f"{self.repo}/eureka:/opt/brainstack-tree/eureka:ro",
                 "-v", f"{self.repo}/isaaclab:/opt/brainstack-tree/isaaclab:ro",
                 "-v", f"{self.root}:/eureka"]
+        if self.family == "held":
+            # isaaclab/primitive_*.py import synergy/ (post-condition constants, splits) and,
+            # through z1_mdp, isaac/ — the mounts scripts/primitive.sh uses.
+            args += ["-v", f"{self.repo}/synergy:/opt/brainstack-tree/synergy:ro",
+                     "-v", f"{self.repo}/isaac:/opt/brainstack-tree/isaac:ro"]
         for c in _caches():
             args += ["-v", c]
         args += [self.image, "/opt/brainstack-tree/eureka/isaac_reward_train.py", "--headless",
@@ -501,7 +541,11 @@ class Harness:
                             "val_height_err_median": v.get("height_err_median"),
                             "val_ever_near": v.get("ever_near"), "val_ever_held": v.get("ever_held"),
                             "ppo_std_type": (res.get("ppo") or {}).get("std_type")})
-                ok.append((rank_key(res, i), i))
+                if self.family == "held":
+                    row.update({"val_error_median": v.get("error_median"), "val_error_unit": v.get("error_unit"),
+                                "val_held_final": v.get("held_final"), "val_ever_success": v.get("ever_success"),
+                                "val_early_done": v.get("early_done")})
+                ok.append((rank_key(res, i, self.primitive), i))
             rows.append(row)
         if any(not row["trained"] for row in rows):
             return {"round": r, "complete": False, "candidates": rows}
@@ -525,14 +569,16 @@ class Harness:
                 rp = d / "result.json"
                 res = self._read(rp) if rp.exists() else {}
                 if res.get("ok"):
-                    k = (rank_key(res, i), -r)
+                    k = (rank_key(res, i, self.primitive), -r)
                     if best is None or k > best[0]:
                         best = (k, r, i, c, res)
         if best is None:
             raise Precondition("no candidate trained successfully: nothing to select")
         _, r, i, c, res = best
         w = {"round": r, "index": i, "reward_sha256": c["reward_sha256"], "cache_key": c["cache_key"],
-             "val": res["val"], "selected_by": "max val success_rate, then min median height error",
+             "val": res["val"],
+             "selected_by": "max val success_rate, then min "
+                            + prompts.PRIMITIVES[self.primitive]["val_error_label"],
              "rounds_used": self.rounds_used()}
         self._write(self.run_dir / "winner.json", w)
         return w
@@ -557,10 +603,16 @@ class Harness:
         (isaac_reward_train.py --stock-reward; DECISIONS.md D13), so the H3 equal-env-steps
         comparison is like for like. proxy = the candidates' proxy budget + val fitness
         (control, stock_proxy.json); full = the stock env-step budget + the stock eval
-        protocol, exactly as ``full`` does for the winner (stock_full.json)."""
+        protocol, exactly as ``full`` does for the winner (stock_full.json).
+
+        For a held-object primitive (transport, tilt) the env's own reward is the hand-written
+        reference: the arm is recorded as ``handwritten-reference`` with
+        ``reward_tag: handwritten`` — a reference and backup teacher, never Eureka or H3
+        evidence (DECISIONS.md D19)."""
         P = self.run_json()["params"]
+        head = self._reference_head()
         if mode == "full":
-            return self._full_arm(P, None, None, "stock_full", {"arm": "stock-reward"}, dry_run)
+            return self._full_arm(P, None, None, "stock_full", head, dry_run)
         if mode != "proxy":
             raise Precondition(f"stock --mode must be proxy or full, not {mode!r}")
         stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
@@ -570,14 +622,34 @@ class Harness:
             print("dry run: " + " ".join(argv))
             return {"argv": argv}
         self._gpu_preflight(P, self._proxy_estimate(P), "stock-reward proxy PPO", "stock proxy")
-        with self.ledger.unit(self.primitive, self.run, "proxy", "stock_proxy", note="stock"):
+        with self.ledger.unit(self.primitive, self.run, "proxy", "stock_proxy", note=self._reference_note()):
             rc, out = self.runner(argv, P["proxy_timeout_s"],
                                   self.repo / "logs" / "eureka" / self.run / "stock_proxy.log")
-        result = {"arm": "stock-reward", "train": parse_train_output(rc, out)}
+        result = {**head, "train": parse_train_output(rc, out)}
         self._write(self.run_dir / "stock_proxy.json", result)
         if not result["train"].get("ok"):
             raise RuntimeError(f"stock proxy run failed: {result['train'].get('error')}")
         return result
+
+    def _reference_head(self) -> dict:
+        if self.family == "held":
+            return {"arm": "handwritten-reference", "reward_tag": HANDWRITTEN,
+                    "evidence": "reference and backup teacher only, never Eureka or H3 evidence (D19)"}
+        return {"arm": "stock-reward"}
+
+    def _reference_note(self) -> str:
+        return HANDWRITTEN if self.family == "held" else "stock"
+
+    def eval_protocol(self, P: dict) -> dict:
+        """How a full run's checkpoint is scored. lift: the stock arm's protocol
+        (scripts/isaaclab.sh eval, seed 1000 x 50). Held-object primitives: the val protocol
+        of isaaclab/primitive_eval.py through scripts/primitive.sh eval, in a fresh env
+        (val seed, one episode per env) — never a test split."""
+        if self.family == "held":
+            return {"script": "primitive.sh", "seed": P["val_seed"], "episodes": P["num_envs"],
+                    "marker": "PRIMITIVE_EVAL_SUMMARY: ", "split": "val"}
+        return {"script": "isaaclab.sh", "seed": STOCK["eval_seed"], "episodes": STOCK["eval_episodes"],
+                "marker": "ISAACLAB_EVAL_SUMMARY: ", "split": "stock protocol"}
 
     def _gpu_preflight(self, P: dict, estimate_h: float, what: str, where: str) -> None:
         if self.probes["llm_resident"]():
@@ -590,8 +662,10 @@ class Harness:
 
     def _full_arm(self, P: dict, reward: Path | None, sha: str | None, name: str, head: dict,
                   dry_run: bool) -> dict:
-        """Train at the stock env-step budget, then ``make isaaclab.eval`` (seed 1000 x 50);
-        writes <name>.json. reward None = the stock reward."""
+        """Train at the stock env-step budget, then score the checkpoint (``eval_protocol``:
+        lift = ``make isaaclab.eval`` seed 1000 x 50, held-object = ``make isaaclab.prim.eval``
+        on val); writes <name>.json. reward None = the env's own reward (lift: stock;
+        held-object: the hand-written reference)."""
         stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
         argv = self.train_argv(reward, sha, "full", STOCK["iterations"], STOCK["num_envs"],
                                STOCK["seed"], P["val_seed"], f"/eureka/ppo/{self.run}/{name}_{stamp}",
@@ -601,7 +675,7 @@ class Harness:
             return {"argv": argv}
         self._gpu_preflight(P, P["full_estimate_h"] + P["eval_estimate_h"], f"{name} run + eval", f"{name} run")
         logs = self.repo / "logs" / "eureka" / self.run
-        with self.ledger.unit(self.primitive, self.run, "full", name, note=sha or "stock"):
+        with self.ledger.unit(self.primitive, self.run, "full", name, note=sha or self._reference_note()):
             rc, out = self.runner(argv, P["full_timeout_s"], logs / f"{name}.log")
         train = parse_train_output(rc, out)
         result = {**head, "train": train, "eval": None}
@@ -612,16 +686,20 @@ class Harness:
             raise RuntimeError(f"{name} run did {train['env_steps']} env steps, stock did {STOCK['env_steps']}")
         ckpt_host = self.from_container(train["checkpoint"])
         ckpt = self.to_checkpoints(ckpt_host)
-        out_json = ckpt.rsplit("/", 1)[0] + f"/eval_{Path(ckpt).stem}_seed{STOCK['eval_seed']}_n{STOCK['eval_episodes']}.json"
-        eval_argv = ["bash", str(self.repo / "scripts" / "isaaclab.sh"), "eval", "--checkpoint", ckpt,
-                     "--episodes", str(STOCK["eval_episodes"]), "--seed", str(STOCK["eval_seed"]),
-                     "--out", out_json]
+        ep = self.eval_protocol(P)
+        out_json = ckpt.rsplit("/", 1)[0] + f"/eval_{Path(ckpt).stem}_seed{ep['seed']}_n{ep['episodes']}.json"
+        eval_argv = ["bash", str(self.repo / "scripts" / ep["script"]), "eval"]
+        if self.family == "held":
+            eval_argv += ["--primitive", self.primitive,
+                          "--reward", f"eureka:{sha[:12]}" if sha else HANDWRITTEN]
+        eval_argv += ["--checkpoint", ckpt, "--episodes", str(ep["episodes"]), "--seed", str(ep["seed"]),
+                      "--out", out_json]
         with self.ledger.unit(self.primitive, self.run, "eval", f"{name}_eval", note=ckpt):
             rc, out = self.runner(eval_argv, P["eval_timeout_s"], logs / f"{name}_eval.log")
         summ = None
         for line in out.splitlines():
-            if line.startswith("ISAACLAB_EVAL_SUMMARY: "):
-                summ = json.loads(line[len("ISAACLAB_EVAL_SUMMARY: "):])
+            if line.startswith(ep["marker"]):
+                summ = json.loads(line[len(ep["marker"]):])
         if summ is not None:
             summ.pop("per_episode", None)
         result["eval"] = summ
@@ -647,9 +725,12 @@ class Harness:
         full = self._read(fp) if fp.exists() else None
         stock_run = {m: self._read(self.run_dir / f"stock_{m}.json") for m in ("proxy", "full")
                      if (self.run_dir / f"stock_{m}.json").exists()}
+        lift = self.family == "lift"
         eureka_std = ((full or {}).get("train") or {}).get("ppo", {}).get("std_type")
+        # no run-own reference arm yet: lift falls back to the historical stock row, a
+        # held-object primitive has nothing to compare with
         stock_std = ((stock_run.get("full") or {}).get("train") or {}).get("ppo", {}).get("std_type") \
-            if stock_run.get("full", {}).get("eval_ok") else STOCK["ppo_std_type"]
+            if stock_run.get("full", {}).get("eval_ok") else (STOCK["ppo_std_type"] if lift else None)
         rep = {
             "run": self.run, "primitive": self.primitive, "task": rj["task"],
             "experiment": EXPERIMENT.format(primitive=self.primitive),
@@ -665,7 +746,9 @@ class Harness:
             "accounting": self.ledger.report(self.primitive, P["cap_gpu_hours"], run=self.run),
             "budget_stop": self._read(self.run_dir / "budget_stop.json")
             if (self.run_dir / "budget_stop.json").exists() else None,
-            "stock_arm": STOCK,
+            "stock_arm": STOCK if lift else None,
+            "eval_protocol": self.eval_protocol(P),
+            "reference_reward": None if lift else HANDWRITTEN,
             "stock_arm_this_run": stock_run or None,
             "ppo_std_type": {"eureka_full": eureka_std, "stock_compared": stock_std,
                              "like_for_like": eureka_std is not None and eureka_std == stock_std},
@@ -681,7 +764,7 @@ class Harness:
              "--experiment", rep["experiment"], "--run-name", f"eureka-{rep['run']}", "--phase", "S0",
              "--status", "pass" if rep.get("full") and rep["full"].get("eval_ok") else "partial",
              "--tag", "split=val", "--tag", f"seed={rep['params']['seed']}",
-             "--tag", f"val_seed={rep['val_seed']}", "--tag", f"eval_seed={STOCK['eval_seed']}",
+             "--tag", f"val_seed={rep['val_seed']}", "--tag", f"eval_seed={(rep.get('eval_protocol') or {}).get('seed', STOCK['eval_seed'])}",
              "--tag", "prereg=none", "--tag", f"llm={rep['llm']['llm_tag']}",
              "--tag", f"model={rep['llm']['model']}", "--tag", f"git_commit_at_start={rep['git_commit_at_start']}",
              "--tag", "arm=eureka-reward",
@@ -691,7 +774,9 @@ class Harness:
              "--param", f"temperature={rep['params']['temperature']}",
              "--param", f"max_tokens={rep['params']['max_tokens']}",
              "--param", f"env_step_budget={STOCK['env_steps']}",
-             "--param", f"stock_arm={STOCK['mlflow']}",
+             *(["--param", f"stock_arm={STOCK['mlflow']}"] if rep.get("stock_arm") else
+               ["--tag", f"primitive={rep['primitive']}", "--tag", "reward=eureka",
+                "--param", f"reference_reward={rep.get('reference_reward')}"]),
              "--metric", f"rounds_used={rep['rounds_used']}",
              "--metric", f"gpu_hours={acc['gpu_hours_run']}",
              "--metric", f"gpu_hours_primitive_total={acc['gpu_hours_primitive_total']}",
@@ -750,6 +835,8 @@ def render_md(rep: dict) -> str:
         L += [f"## Winner: round {w['round']} candidate {w['index']} (`{w['reward_sha256'][:12]}`), "
               f"val {w['val']['successes']}/{w['val']['episodes']}", ""]
     full = rep.get("full") or {}
+    if not rep.get("stock_arm", STOCK):
+        return "\n".join(L + _render_held_full(rep, full)) + "\n"
     if full.get("eval"):
         ev = full["eval"]
         L += [f"## Full run at {full['train']['env_steps']:,} env steps (stock arm: {STOCK['env_steps']:,})", "",
@@ -772,6 +859,31 @@ def render_md(rep: dict) -> str:
     return "\n".join(L) + "\n"
 
 
+def _render_held_full(rep: dict, full: dict) -> list[str]:
+    """The full-run section of a held-object primitive (transport, tilt): the Eureka winner
+    and, apart and labelled, the hand-written reference through the same trainer."""
+    ep = rep.get("eval_protocol") or {}
+    how = f"{ep.get('split')} seed {ep.get('seed')}, {ep.get('episodes')} episodes, fresh env"
+    L = []
+    if full.get("eval"):
+        ev = full["eval"]
+        L += [f"## Full run at {full['train']['env_steps']:,} env steps", "",
+              f"- Eureka reward: {ev['successes']}/{ev['episodes']} = {ev['success_rate']:.3f}, "
+              f"Wilson 95% [{ev['wilson95'][0]:.3f}, {ev['wilson95'][1]:.3f}] ({how})",
+              f"- checkpoint: `{full['train']['checkpoint']}`", ""]
+    sf = (rep.get("stock_arm_this_run") or {}).get("full") or {}
+    if sf.get("eval"):
+        ev = sf["eval"]
+        L += [f"- hand-written reference reward through the Eureka trainer (`reward={HANDWRITTEN}`, std_type "
+              f"{sf['train'].get('ppo', {}).get('std_type')}; a reference and backup teacher, **not Eureka or "
+              f"H3 evidence**, D19): {ev['successes']}/{ev['episodes']} = {ev['success_rate']:.3f}, "
+              f"Wilson 95% [{ev['wilson95'][0]:.3f}, {ev['wilson95'][1]:.3f}] ({how})", ""]
+    elif full.get("eval"):
+        L += [f"No reference arm in this run: `harness.py stock --run {rep['run']} --mode full` trains the "
+              f"hand-written reference (`reward={HANDWRITTEN}`) through the same trainer.", ""]
+    return L
+
+
 # ---------------------------------------------------------------------- CLI
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="eureka/harness.py", description=__doc__,
@@ -780,7 +892,9 @@ def main(argv=None) -> int:
     for name in ("gen", "train", "select", "full", "stock", "report", "status"):
         p = sub.add_parser(name)
         p.add_argument("--run", required=True)
-        p.add_argument("--primitive", default="lift")
+        p.add_argument("--primitive", default=None, choices=sorted(prompts.PRIMITIVES),
+                       help="the run's primitive: set it at `gen --round 1` (default lift); later steps "
+                            "read it from run.json and refuse a different one")
         p.add_argument("--root", default=EUREKA_ROOT)
         if name in ("gen", "train"):
             p.add_argument("--round", type=int, required=True)
@@ -799,7 +913,7 @@ def main(argv=None) -> int:
             p.add_argument("--log", action="store_true", help="log to MLflow via scripts/track.sh")
             p.add_argument("--task-id", default=os.environ.get("EUREKA_TASK_ID"))
     p = sub.add_parser("ledger")
-    p.add_argument("--primitive", default="lift")
+    p.add_argument("--primitive", default="lift", choices=sorted(prompts.PRIMITIVES))
     p.add_argument("--root", default=EUREKA_ROOT)
     a = ap.parse_args(argv)
     try:
@@ -850,8 +964,9 @@ def main(argv=None) -> int:
                     return 1
         elif a.cmd == "status":
             rj = h.run_json()
-            print(json.dumps({"run": a.run, "llm": rj["llm"]["llm_tag"], "rounds_done": h.rounds_used(),
-                              "accounting": h.ledger.report(a.primitive, rj["params"]["cap_gpu_hours"], run=a.run)},
+            print(json.dumps({"run": a.run, "primitive": h.primitive, "llm": rj["llm"]["llm_tag"],
+                              "rounds_done": h.rounds_used(),
+                              "accounting": h.ledger.report(h.primitive, rj["params"]["cap_gpu_hours"], run=a.run)},
                              indent=2))
         return 0
     except accounting.BudgetExceeded as exc:
