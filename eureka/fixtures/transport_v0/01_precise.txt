@@ -1,0 +1,21 @@
+Here is a reward built around the 3 cm success radius, since success is judged on it.
+
+```python
+import torch
+
+
+def _bell(x, width):
+    return 1.0 / (1.0 + (x / width) ** 2)
+
+
+def compute_reward(s):
+    box = s["object_pos"]
+    in_hand = s["gripper_closed"].float() * ((box - s["ee_pos"]).norm(dim=-1) < 0.05).float()
+    d_target = (s["target_pos"] - box).norm(dim=-1)
+    coarse = in_hand * _bell(d_target, 0.15)
+    precise = in_hand * (d_target < 0.03).float()
+    late = precise * s["progress"]
+    effort = (s["joint_vel"] ** 2).sum(dim=-1)
+    total = in_hand + 5.0 * coarse + 10.0 * precise + 10.0 * late - 1e-4 * effort
+    return total, {"in_hand": in_hand, "coarse": coarse, "precise": precise, "late": late, "effort": effort}
+```

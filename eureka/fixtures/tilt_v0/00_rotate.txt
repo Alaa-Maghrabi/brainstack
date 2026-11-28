@@ -1,0 +1,21 @@
+<think>
+The box starts in the hand. Keep the grip, rotate about the commanded axis, do not spin about other axes.
+</think>
+The reward below pays for keeping the grip, for the share of the commanded angle reached and for a clean rotation about the axis.
+
+```python
+def compute_reward(s: dict) -> tuple[torch.Tensor, dict]:
+    box = s["object_pos"]
+    d_hand = torch.norm(box - s["ee_pos"], dim=-1)
+    grip = s["gripper_closed"].float() * torch.exp(-d_hand / 0.02)
+    goal = s["tilt_angle_goal"]
+    share = torch.clamp(s["tilt_angle"] / goal, min=-1.0, max=1.5)
+    turned = grip * (1.0 - torch.abs(1.0 - share))
+    along = s["tilt_angle"].unsqueeze(-1) * s["tilt_axis"]
+    stray = torch.norm(s["object_rotvec"] - along, dim=-1)
+    clean = torch.exp(-stray / 0.2)
+    wander = torch.norm(box - s["object_start_pos"], dim=-1)
+    jerk = torch.sum((s["action"][:, :6] - s["prev_action"][:, :6]) ** 2, dim=-1)
+    total = 0.5 * grip + 6.0 * turned + 1.0 * clean - 2.0 * wander - 5e-4 * jerk
+    return total, {"grip": grip, "turned": turned, "clean": clean, "wander": wander, "jerk": jerk}
+```

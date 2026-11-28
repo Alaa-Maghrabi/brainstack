@@ -1,0 +1,10 @@
+This one normalises the angle error by the box's speed.
+
+```python
+def compute_reward(s):
+    speed = s["object_lin_vel"].norm(dim=-1)
+    angle_err = (s["tilt_angle"] - s["tilt_angle_goal"]).abs()
+    ratio = angle_err / speed
+    total = -ratio * 0.0 + torch.log(speed * 0.0)
+    return total, {"ratio": ratio}
+```

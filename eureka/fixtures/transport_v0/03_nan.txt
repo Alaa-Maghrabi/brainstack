@@ -1,0 +1,11 @@
+This one normalises the target distance by the box's speed.
+
+```python
+def compute_reward(s):
+    box = s["object_pos"]
+    speed = s["object_lin_vel"].norm(dim=-1)
+    d_target = (s["target_pos"] - box).norm(dim=-1)
+    ratio = d_target / speed
+    total = -ratio * 0.0 + torch.log(speed * 0.0)
+    return total, {"ratio": ratio}
+```

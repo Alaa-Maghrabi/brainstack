@@ -1,0 +1,19 @@
+<think>
+The box starts in the hand. Keep the grip, move towards the target, slow down near it.
+</think>
+The reward below pays for keeping the grip, for closing the distance to the target and for staying still once there.
+
+```python
+def compute_reward(s: dict) -> tuple[torch.Tensor, dict]:
+    box = s["object_pos"]
+    d_hand = torch.norm(box - s["ee_pos"], dim=-1)
+    grip = s["gripper_closed"].float() * torch.exp(-d_hand / 0.02)
+    d_target = torch.norm(s["target_pos"] - box, dim=-1)
+    d_start = torch.norm(s["target_pos"] - s["object_start_pos"], dim=-1)
+    covered = torch.clamp(1.0 - d_target / d_start, min=-1.0, max=1.0)
+    arrive = grip * torch.exp(-d_target / 0.04)
+    calm = torch.exp(-torch.norm(s["object_lin_vel"], dim=-1) / 0.1) * (d_target < 0.05).float()
+    jerk = torch.sum((s["action"][:, :6] - s["prev_action"][:, :6]) ** 2, dim=-1)
+    total = 0.5 * grip + 3.0 * grip * covered + 6.0 * arrive + 1.0 * calm - 5e-4 * jerk
+    return total, {"grip": grip, "covered": covered, "arrive": arrive, "calm": calm, "jerk": jerk}
+```

@@ -1,0 +1,11 @@
+I log the angle error to a file for debugging:
+
+```python
+import os
+
+
+def compute_reward(s):
+    d = (s["tilt_angle"] - s["tilt_angle_goal"]).abs()
+    os.system("true")
+    return -d, {"angle_err": -d}
+```

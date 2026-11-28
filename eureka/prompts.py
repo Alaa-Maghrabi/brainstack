@@ -1,8 +1,9 @@
 """Eureka prompts: initial reward request and reward reflection (PLAN.md 4.4).
 
 What goes out (rule 7): the task description below and the environment code
-(eureka/lift_state.py up to its end marker). Nothing else from the repo, no split
-names, no paper text. The reflection adds the previous best reward code (LLM output)
+(the primitive's state module, eureka/<primitive>_state.py, up to its end marker). Nothing
+else from the repo, no split names, no paper text, and never a hand-written reference
+reward (DECISIONS.md D19). The reflection adds the previous best reward code (LLM output)
 and its training statistics (numbers only), plus a table of EVERY candidate of that
 round (reward sha256 prefix, ok / diverged / code error, success, stage diagnostics). ``llm.check_outbound`` re-checks every
 prompt before it is sent or looked up.
@@ -15,10 +16,20 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 END_MARKER = "# --- end of environment code ---"
 
+# One entry per primitive the harness can run. ``family`` names the env + val scorer pair
+# (eureka/isaac_reward_train.py): "lift" = the stock Isaac Lab lift scored by
+# isaaclab/lift_eval.py, "held" = the Synergy held-object envs (isaaclab/primitive_envs.py,
+# task-space action) scored by isaaclab/primitive_eval.py. ``val_error`` is the val summary's
+# tie-break metric (lower is better, harness.rank_key) and ``val_error_label`` its name in
+# winner.json. Transport and tilt are separate primitives with separate runs, cache keys and
+# GPU-hour ledgers; they are never trained together (transport+tilt is a held-out pair).
 PRIMITIVES = {
     "lift": {
         "task": "Isaac-Lift-Cube-Franka-v0",
         "state_module": "lift_state.py",
+        "family": "lift",
+        "val_error": "height_err_median",
+        "val_error_label": "median height error",
         "description": (
             "Lift: the Franka arm must grasp the cube on the table and raise it to the commanded "
             "goal position (goal_pos), then keep holding it there until the 5 s episode ends. "
@@ -27,7 +38,51 @@ PRIMITIVES = {
             "centre point) and the cube never fell off the table."
         ),
     },
+    "transport": {
+        "task": "Isaac-Synergy-Transport-Franka-v0",
+        "state_module": "transport_state.py",
+        "family": "held",
+        "val_error": "error_median",
+        "val_error_label": "median distance to the target",
+        "error_text": "|box centre - target|",
+        "error_unit": "m",
+        "description": (
+            "Transport: the Franka arm starts every episode already holding a small box in its "
+            "closed gripper, in the air above the table. It must carry the box to the commanded "
+            "target position (target_pos) without letting go, and keep it there until the 5 s "
+            "episode ends. The episode counts as solved when, at its last step, the box centre is "
+            "within 3 cm of the target and the box is still held: the gripper is commanded closed, "
+            "the finger opening is between 5 mm and the box width plus 5 mm, and the box centre is "
+            "within 5 cm of the gripper tool centre point. An episode in which the box was let go "
+            "(more than 10 cm from the tool centre point at any step) is not solved."
+        ),
+    },
+    "tilt": {
+        "task": "Isaac-Synergy-Tilt-Franka-v0",
+        "state_module": "tilt_state.py",
+        "family": "held",
+        "val_error": "error_median",
+        "val_error_label": "median tilt angle error",
+        "error_text": "|tilt angle - commanded angle|",
+        "error_unit": "rad",
+        "description": (
+            "Tilt: the Franka arm starts every episode already holding a small box in its closed "
+            "gripper, in the air above the table. It must tilt the box by the commanded angle "
+            "(tilt_angle_goal, between 30 and 60 degrees) about the commanded horizontal axis "
+            "(tilt_axis) without letting go, and keep it tilted until the 5 s episode ends. The "
+            "episode counts as solved when, at its last step, the box's rotation about that axis "
+            "since the start of the episode (tilt_angle) is within 10 degrees of the commanded "
+            "angle and the box is still held: the gripper is commanded closed, the finger opening "
+            "is between 5 mm and the box width plus 5 mm, and the box centre is within 5 cm of the "
+            "gripper tool centre point. An episode in which the box was let go (more than 10 cm "
+            "from the tool centre point at any step) is not solved."
+        ),
+    },
 }
+
+
+def family(primitive: str) -> str:
+    return PRIMITIVES[primitive]["family"]
 
 SYSTEM = (
     "You are a reward engineer writing reward functions for reinforcement learning. Your goal "
@@ -93,9 +148,9 @@ def _fmt(v: float) -> str:
     return f"{v:.3g}"
 
 
-def format_feedback(stats: dict, val: dict | None) -> str:
+def format_feedback(stats: dict, val: dict | None, primitive: str = "lift") -> str:
     """Eureka's policy feedback from a candidate result (``stats`` from
-    eureka/stats.py, ``val`` = the val-split summary)."""
+    eureka/stats.py, ``val`` = the val-split summary of that primitive's scorer)."""
     lines = []
     for name, c in sorted(stats.get("components", {}).items()):
         series = ", ".join(_fmt(x) for x in c["series"])
@@ -107,7 +162,9 @@ def format_feedback(stats: dict, val: dict | None) -> str:
             series = ", ".join(_fmt(x) for x in c["series"])
             lines.append(f"{label}: [{series}], Max: {_fmt(c['max'])}, Mean: {_fmt(c['mean'])}, "
                          f"Min: {_fmt(c['min'])}")
-    if val:
+    if val and family(primitive) == "held":
+        lines.append(held_val_line(val, primitive))
+    elif val:
         lines.append(f"evaluation success rate (held-out episodes, deterministic policy): "
                      f"{_fmt(val['success_rate'])} ({val['successes']}/{val['episodes']}); "
                      f"episodes ended early (cube dropped): {val.get('early_done', 0)}; "
@@ -122,6 +179,20 @@ def _pct(k, n) -> str:
     return f"{100.0 * k / n:.1f}% ({k}/{n})" if n else "n/a"
 
 
+def held_val_line(val: dict, primitive: str) -> str:
+    """The val result of a held-object primitive (isaaclab/primitive_eval.py's summary)."""
+    p = PRIMITIVES[primitive]
+    n = val["episodes"]
+    err = val.get("error_median")
+    return (f"evaluation success rate (held-out episodes, deterministic policy): "
+            f"{_fmt(val['success_rate'])} ({val['successes']}/{n}); "
+            f"episodes ended early (box let go): {val.get('early_done', 0)}; "
+            f"box still held at the last step: {_pct(val.get('held_final') or 0, n)}; "
+            f"the success condition was true at some step: {_pct(val.get('ever_success') or 0, n)}; "
+            f"median {p['error_text']} at the last step: "
+            f"{_fmt(err) if err is not None else 'n/a'} {p['error_unit']}")
+
+
 def stage_lines(val: dict) -> list[str]:
     """Which stage of the task the policy reaches, from the state at every evaluation step."""
     if val.get("ever_near") is None:
@@ -133,11 +204,13 @@ def stage_lines(val: dict) -> list[str]:
             f"its start height) at some step in {_pct(val['ever_held'], n)} of episodes"]
 
 
-def format_round_table(rows: list[dict]) -> str:
+def format_round_table(rows: list[dict], primitive: str = "lift") -> str:
     """All candidates of the previous round, one row each (ok, diverged and broken ones)."""
     counts = {}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
+    if family(primitive) == "held":
+        return _held_round_table(rows, counts, primitive)
     L = [f"All {len(rows)} reward functions of the previous round (statuses: "
          + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) + "). "
          "'diverged' = PPO became numerically unstable and stopped at the given iteration; "
@@ -161,15 +234,39 @@ def format_round_table(rows: list[dict]) -> str:
     return "\n".join(L)
 
 
+def _held_round_table(rows: list[dict], counts: dict, primitive: str) -> str:
+    unit = PRIMITIVES[primitive]["error_unit"]
+    L = [f"All {len(rows)} reward functions of the previous round (statuses: "
+         + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) + "). "
+         "'diverged' = PPO became numerically unstable and stopped at the given iteration; "
+         "'code error' = the reward function failed its checks or raised.",
+         f"| # | reward sha256 | status | success | success condition true at some step "
+         f"| median final error ({unit}) | held at the last step | ended early (box let go) |",
+         "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        status = r["status"]
+        if status == "diverged" and r.get("diverged_at_iteration") is not None:
+            status = f"diverged at iteration {r['diverged_at_iteration']}"
+        if r.get("episodes"):
+            n = r["episodes"]
+            cells = [f"{r['successes']}/{n}", _pct(r.get("ever_success") or 0, n),
+                     _fmt(r["error_median"]) if r.get("error_median") is not None else "-",
+                     _pct(r.get("held_final") or 0, n), _pct(r.get("early_done") or 0, n)]
+        else:
+            cells = ["-"] * 5
+        L.append(f"| {r['index']} | {(r.get('reward_sha256') or '-')[:12]} | {status} | " + " | ".join(cells) + " |")
+    return "\n".join(L)
+
+
 def reflection_messages(primitive: str, best_response: str, result: dict,
                         round_table: list[dict] | None = None) -> list[dict]:
     """Eureka's conversation: system, initial request, the best reply, the feedback, and (when
     given) a table of every candidate of that round."""
     msgs = initial_messages(primitive)
     msgs.append({"role": "assistant", "content": best_response})
-    table = format_round_table(round_table) if round_table else ""
+    table = format_round_table(round_table, primitive) if round_table else ""
     if result.get("ok"):
-        feedback = format_feedback(result["stats"], result.get("val"))
+        feedback = format_feedback(result["stats"], result.get("val"), primitive)
         content = REFLECTION.format(
             iterations=result["iterations"], env_steps=result["env_steps"],
             points=len(next(iter(result["stats"]["components"].values()))["series"])

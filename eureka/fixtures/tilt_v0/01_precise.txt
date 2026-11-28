@@ -1,0 +1,23 @@
+Here is a reward built around the 10 degree success band, since success is judged on it.
+
+```python
+import math
+
+import torch
+
+
+def _bell(x, width):
+    return 1.0 / (1.0 + (x / width) ** 2)
+
+
+def compute_reward(s):
+    box = s["object_pos"]
+    in_hand = s["gripper_closed"].float() * ((box - s["ee_pos"]).norm(dim=-1) < 0.05).float()
+    angle_err = (s["tilt_angle"] - s["tilt_angle_goal"]).abs()
+    coarse = in_hand * _bell(angle_err, 0.5)
+    precise = in_hand * (angle_err < math.radians(10.0)).float()
+    late = precise * s["progress"]
+    effort = (s["joint_vel"] ** 2).sum(dim=-1)
+    total = in_hand + 5.0 * coarse + 10.0 * precise + 10.0 * late - 1e-4 * effort
+    return total, {"in_hand": in_hand, "coarse": coarse, "precise": precise, "late": late, "effort": effort}
+```
