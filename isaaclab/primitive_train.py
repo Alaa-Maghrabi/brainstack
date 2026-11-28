@@ -1,0 +1,81 @@
+"""RSL-RL PPO on a Synergy primitive env (make isaaclab.prim.train).
+
+    isaaclab.sh -p primitive_train.py --task Isaac-Synergy-Transport-Franka-v0 --headless
+                [--num_envs 4096] [--max_iterations 1500] [--seed 42] [train.py args...]
+
+Isaac Lab's own `scripts/reinforcement_learning/rsl_rl/train.py`, unchanged, run in this
+process after `primitive_envs` registered the two gym ids (upstream only imports
+`isaaclab_tasks`). The agent config is the task's `rsl_rl_cfg_entry_point`
+(`primitive_envs.*PPORunnerCfg`: stock lift PPO + log std, DECISIONS.md D13/D20) and the
+reward is the env's hand-written reference (`reward=handwritten`, D19); both are saved by
+upstream in `<run>/params/{agent,env}.yaml`.
+
+The training seed must belong to the `train` block of synergy/splits.py (default 42).
+"""
+
+from __future__ import annotations
+
+import os
+import runpy
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import primitive_lab as lab  # noqa: E402
+from synergy import splits  # noqa: E402  (primitive_lab put the tree root on sys.path)
+
+UPSTREAM = (
+    Path(os.environ.get("ISAACLAB_PATH", "/opt/IsaacLab"))
+    / "scripts/reinforcement_learning/rsl_rl/train.py"
+)
+
+
+def cli_value(argv: list[str], flag: str) -> str | None:
+    """Value of `--flag V` / `--flag=V` in argv (last one wins), else None."""
+    value = None
+    for i, a in enumerate(argv):
+        if a == flag and i + 1 < len(argv):
+            value = argv[i + 1]
+        elif a.startswith(flag + "="):
+            value = a.split("=", 1)[1]
+    return value
+
+
+def check_argv(argv: list[str]) -> str | None:
+    """None when the run may start, else why not."""
+    task = cli_value(argv, "--task")
+    if task not in lab.TASKS.values():
+        return f"--task must be one of {sorted(lab.TASKS.values())}, got {task!r}"
+    seed = cli_value(argv, "--seed")
+    if seed is not None:
+        try:
+            split = splits.split_of(int(seed))
+        except ValueError as exc:
+            return str(exc)
+        if split != "train":
+            return f"--seed {seed} belongs to {split!r}: training uses the train block [0, {splits.SEED_BLOCK})"
+    return None
+
+
+def main() -> int:
+    problem = check_argv(sys.argv[1:])
+    if problem:
+        print(f"PRIMITIVE_TRAIN_FAIL: {problem}", flush=True)
+        return 2
+    import primitive_envs  # noqa: F401  (registers the gym ids before upstream resolves --task)
+
+    print(
+        f"PRIMITIVE_TRAIN: reward={lab.REWARD_TAG} std_type={lab.PPO_STD_TYPE} "
+        f"task={cli_value(sys.argv[1:], '--task')}",
+        flush=True,
+    )
+    sys.path.insert(0, str(UPSTREAM.parent))  # upstream imports its sibling cli_args.py
+    sys.argv[0] = str(UPSTREAM)
+    runpy.run_path(str(UPSTREAM), run_name="__main__")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
