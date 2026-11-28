@@ -30,9 +30,10 @@ args=(run --rm --network host
 # Forward only a caller-set endpoint; otherwise track.py reads /repo/.env or
 # probes its candidates (127.0.0.1 reaches the host under --network host).
 [[ -n "${TRACKING_URI:-}" ]] && args+=(-e "TRACKING_URI=$TRACKING_URI")
-# Artifact logging needs to read the NFS store; mount it when it exists.
-[[ -d /mnt/nas/checkpoints/brainstack ]] && \
-    args+=(-v /mnt/nas/checkpoints/brainstack:/checkpoints:ro)
+# Artifact logging needs to read the checkpoint store (the NFS one unless the caller
+# set NAS_CHECKPOINTS, as scripts/primitive.sh accepts); mount it when it exists.
+ckpt_store="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
+[[ -d "$ckpt_store" ]] && args+=(-v "$ckpt_store:/checkpoints:ro")
 [[ -t 1 ]] && args+=(-t)
 
 exec docker "${args[@]}" --entrypoint python "$IMAGE" /repo/scripts/track.py "$@"

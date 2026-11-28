@@ -197,8 +197,15 @@ fi
 mkdir -p logs
 log="logs/primitive_${mode}_${PRIMITIVE}.log"
 echo "log:   $log"
+t0=$(date +%s)
 timeout "$TIMEOUT" docker "${args[@]}" 2>&1 | tee "$log"
 rc=${PIPESTATUS[0]}
+# Wall-clock of the whole container (Kit boot + scene creation included): the GPU-hours a
+# tracked run books (scripts/primitive_track.py reads it from the log).
+{
+    echo "PRIMITIVE_WALL_S: $(( $(date +%s) - t0 ))"
+    echo "PRIMITIVE_RUN: mode=$mode primitive=$PRIMITIVE commit=$commit args=${extra[*]:-}"
+} | tee -a "$log"
 
 # The marker, not the exit code: Kit exits 0 after complaining often enough.
 if [[ $rc -eq 0 ]] && grep -q "^$marker" "$log"; then

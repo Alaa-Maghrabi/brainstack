@@ -28,6 +28,7 @@ In-image half (primitive_envs.py, Isaac Lab config classes, no Kit; torch):
 from __future__ import annotations
 
 import ast
+import json
 import math
 import subprocess
 import sys
@@ -738,6 +739,155 @@ class WrapperTest(unittest.TestCase):
         ):
             r = self.run_wrapper(*argv)
             self.assertEqual(r.returncode, 2, (argv, r.stdout, r.stderr))
+
+
+# --------------------------------------------------------------------------- #
+# scripts/primitive_track.py: one finished train + val-eval pair -> one MLflow run.
+# --------------------------------------------------------------------------- #
+CKPT = (
+    "/checkpoints/isaaclab/runs/logs/rsl_rl/synergy_tilt_franka/2026-11-29_10-00-00/model_1499.pt"
+)
+
+
+def fake_train_log(iterations=1500, last=None, ok=True, primitive="tilt"):
+    last = iterations - 1 if last is None else last
+    lines = [
+        f"  Learning iteration {last}/{iterations}  ",
+        f"                            Total steps: {4096 * 24 * (last + 1)} ",
+        "                            Mean reward: 51.25",
+        "                    Mean episode length: 250.00",
+        "                        Mean action std: 0.31",
+        "              Metrics/primitive/success: 0.9900",
+        "Training time: 1400.50 seconds",
+        f"PRIMITIVE_TRAIN_CKPT: {CKPT}",
+    ]
+    if ok:
+        lines.append("PRIMITIVE_TRAIN_OK")
+    lines += [
+        "PRIMITIVE_WALL_S: 1500",
+        f"PRIMITIVE_RUN: mode=train primitive={primitive} commit=abc123def456 "
+        "args=--num_envs 4096 --max_iterations 1500 --seed 42",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def fake_eval_log(checkpoint=CKPT, split="val", reward="handwritten", seed=1000000, ok=True):
+    summary = {
+        "checkpoint": checkpoint, "primitive": "tilt", "split": split, "reward": reward,
+        "seed": seed, "episodes": 4096, "successes": 3000, "success_rate": 3000 / 4096,
+        "wilson95": [0.7186, 0.7458], "early_done": 5, "held_final": 4000, "ever_success": 3500,
+        "error_median": 0.05, "error_unit": "rad", "tolerance": 0.0873, "scored_at_step": 249,
+        "task": "Isaac-Synergy-Tilt-Franka-v0", "git_commit": "abc123def456",
+    }  # fmt: skip
+    lines = [
+        "PRIMITIVE_EVAL_SUMMARY: " + json.dumps(summary),
+        "PRIMITIVE_EVAL_TRACKING: " + json.dumps(pe.tracking_payload(summary)),
+    ]
+    if ok:
+        lines.append("PRIMITIVE_EVAL_OK: 3000/4096 = 0.732")
+    lines += [
+        "PRIMITIVE_WALL_S: 300",
+        "PRIMITIVE_RUN: mode=eval primitive=tilt commit=abc123def456 args=",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+@unittest.skipUnless((REPO / "scripts/primitive_track.py").is_file(), "needs scripts/ (host half)")
+class TrackTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(REPO / "scripts"))
+        import primitive_track
+
+        cls.pt = primitive_track
+
+    def argv(self, train=None, ev=None, primitive="tilt"):
+        pt = self.pt
+        return pt.track_argv(
+            primitive,
+            pt.read_train(train or fake_train_log()),
+            pt.read_eval(ev or fake_eval_log()),
+            "t_x",
+            "/local/store",
+        )
+
+    def test_one_run_with_the_brief_tags_and_the_budget(self):
+        argv = self.argv()
+        joined = " ".join(argv)
+        self.assertIn("--experiment synergy/w1/franka-tilt-ref", joined)
+        self.assertIn("--run-name ref-ppo-seed42-t_x", joined)
+        for tag in (
+            "git_commit=abc123def456", "seed=42", "eval_seed=1000000", "split=val",
+            "prereg=none", "reward=handwritten", "primitive=tilt", "device=rtx5090", "task_id=t_x",
+        ):  # fmt: skip
+            self.assertIn(f"--tag {tag}", joined)
+        for metric in (
+            "env_steps=147456000", "iterations=1500", "train_wall_s=1500", "eval_wall_s=300",
+            "gpu_hours=0.5", "successes=3000", "episodes=4096", "wilson95_lo=0.7186",
+            "wilson95_hi=0.7458", "final_action_std=0.31",
+        ):  # fmt: skip
+            self.assertIn(f"--metric {metric}", joined)
+        self.assertIn("--param num_envs=4096", joined)
+        self.assertIn("--param checkpoint_store=/local/store", joined)
+        artifacts = [argv[i + 1] for i, a in enumerate(argv) if a == "--artifact"]
+        self.assertEqual(
+            artifacts,
+            [
+                CKPT.replace("model_1499.pt", "eval_model_1499_seed1000000_n4096.json"),
+                CKPT,
+                CKPT.replace("model_1499.pt", "params/agent.yaml"),
+                CKPT.replace("model_1499.pt", "params/env.yaml"),
+            ],
+        )
+
+    def test_a_low_score_is_logged_as_it_is(self):
+        joined = " ".join(self.argv())
+        self.assertIn(f"--metric success_rate={3000 / 4096}", joined)
+        self.assertIn("--status finished", joined)
+
+    def test_refuses_what_is_not_one_finished_val_run(self):
+        pt = self.pt
+        with self.assertRaises(pt.LogError):
+            pt.read_train(fake_train_log(ok=False))
+        with self.assertRaises(pt.LogError):  # stopped early: a partial run is not a result
+            pt.read_train(fake_train_log(last=700))
+        with self.assertRaises(pt.LogError):
+            pt.read_eval(fake_eval_log(ok=False))
+        with self.assertRaises(pt.LogError):
+            pt.read_train(fake_eval_log())
+        for bad in (
+            {"ev": fake_eval_log(checkpoint=CKPT.replace("1499", "99"))},
+            {"ev": fake_eval_log(split="train", seed=5)},
+            {"ev": fake_eval_log(reward="eureka:0123456789ab")},
+            {"train": fake_train_log(primitive="transport")},
+            {"primitive": "transport"},
+        ):
+            with self.assertRaises(pt.LogError, msg=str(bad)[:80]):
+                self.argv(**bad)
+
+    def test_cli_prints_or_exits_2(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            train, ev = Path(tmp) / "train.log", Path(tmp) / "eval.log"
+            train.write_text(fake_train_log())
+            ev.write_text(fake_eval_log())
+            cmd = [sys.executable, str(REPO / "scripts/primitive_track.py"), "--primitive", "tilt",
+                   "--train-log", str(train), "--eval-log", str(ev), "--print"]  # fmt: skip
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("synergy/w1/franka-tilt-ref", json.loads(r.stdout))
+            train.write_text(fake_train_log(ok=False))
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("refused", r.stderr)
+
+    def test_wrapper_stamps_wall_clock_and_run_identity(self):
+        text = WRAPPER.read_text()
+        self.assertIn('echo "PRIMITIVE_WALL_S: ', text)
+        self.assertIn(
+            'echo "PRIMITIVE_RUN: mode=$mode primitive=$PRIMITIVE commit=$commit args=', text
+        )
 
 
 # --------------------------------------------------------------------------- #
