@@ -79,6 +79,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaac.harvest isaac.eval isaac.brain isaac.test \
         isaaclab.build isaaclab.check isaaclab.train isaaclab.eval isaaclab.test isaaclab.shell \
         isaaclab.z1.test isaaclab.z1.reach \
+        isaaclab.prim.test isaaclab.prim.check isaaclab.prim.train isaaclab.prim.eval \
         synergy.test synergy.gen \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
@@ -392,6 +393,26 @@ isaaclab.z1.test: ## Offline Z1 + gripper Isaac Lab checks (no GPU): URDF facts,
 
 isaaclab.z1.reach: ## Z1 + gripper diff-IK reach check (GPU): scripted reach to random TCP targets (2 cm / 10 deg), jaw open/close, limits, collision — ARGS="[--num-envs 32] [--rounds 2] [--seed 0] [--label NAME] [--log --task-id t_x]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/z1_reach.sh $(ARGS)
+
+# Synergy primitive envs (Pilot A): Franka transport / tilt of a held object, task-space action.
+# PRIM=transport|tilt. They run from the TREE (no image rebuild after an edit).
+PRIM ?= transport
+
+isaaclab.prim.test: ## Offline primitive-env checks (no GPU): vectorised transport/tilt scorer vs synergy.primitives, tolerance pins, DR partition, wrapper argv — host, then the Isaac Lab configs + torch in the image on the TREE
+	python3 isaaclab/test_primitive_envs_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_primitive_envs_offline.py --require-isaaclab
+
+isaaclab.prim.check: ## Primitive env check (GPU): object held after the reset (>= 95 %), parameters + DR vary, scripted controller reaches them, released object fails — PRIM=transport|tilt ARGS="[--num-envs 4096] [--seed 0] [--label NAME]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/primitive.sh check --primitive "$(PRIM)" $(ARGS)
+
+isaaclab.prim.train: ## PPO on a primitive env (GPU), hand-written reference reward (reward=handwritten), log std — PRIM=transport|tilt ARGS="[--num_envs 4096] [--max_iterations 1500] [--seed 42]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/primitive.sh train --primitive "$(PRIM)" $(ARGS)
+
+isaaclab.prim.eval: ## Score a primitive checkpoint on val (GPU): seed block 1,000,000, last step before the time-out, Wilson 95% CI — PRIM=transport|tilt ARGS="--checkpoint /checkpoints/isaaclab/runs/.../model_N.pt [--episodes 4096] [--seed 1000000] [--reward handwritten]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/primitive.sh eval --primitive "$(PRIM)" $(ARGS)
 
 isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
