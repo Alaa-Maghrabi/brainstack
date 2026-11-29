@@ -17,6 +17,8 @@
 #               TREE (splits/leakage, post-conditions, start states, failures, LeRobot v3 schema)
 #   executor    synergy/executor/test_executor_offline.py on the host (torch-free cases) + in
 #               brainstack-isaaclab on the TREE, CPU (flow matching, F1/F2/F3, DAgger on a toy)
+#   selector    synergy/selector/test_selector_offline.py on the host (conformal, decision rule,
+#               report, rule switch) + in brainstack-isaaclab on the TREE, CPU (the network)
 #   eureka      eureka/test_eureka_offline.py on the host (cache, D2, ledger, 8x3 loop on
 #               fixtures) + in brainstack-isaaclab on the TREE (fixture rewards on torch)
 #   z1          isaaclab/test_z1_offline.py on the host (Z1 + gripper facts, IK contract,
@@ -268,6 +270,33 @@ elif exi_out="$(timeout 900 docker run --rm --platform linux/amd64 \
 else
     fail "executor: test_executor_offline.py in-image failed or skipped cases in $ISAACLAB_IMAGE"
     printf '%s\n' "$exi_out" | grep -v 'WARNING\|INFO' | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3c3. selector — the Pilot C selector core (synergy/selector/, PLAN.md 4.6, 9.4): the
+#     numpy cases on the host (split conformal on calib rows only with the prereg 3.2
+#     quantile, held-out coverage on synthetic rows, the decision rule with the gripper
+#     constraint, the per-split report, the rule-switch baseline; never SKIPs), then the
+#     whole suite on CPU in brainstack-isaaclab on the TREE (no --gpus): heads, size
+#     report, training on train rows only, coverage of the trained net. SKIPs without
+#     the image.
+# --------------------------------------------------------------------------- #
+if sel_out="$(timeout 300 python3 synergy/selector/test_selector_offline.py 2>&1)"; then
+    pass "selector: test_selector_offline.py (host, numpy cases) ok — $(suite_summary "$sel_out")"
+else
+    fail "selector: test_selector_offline.py (host) failed"
+    printf '%s\n' "$sel_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "selector: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — torch cases (heads, training, size report)"
+elif seli_out="$(timeout 900 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/synergy/selector/test_selector_offline.py --require-torch 2>&1)" \
+     && printf '%s\n' "$seli_out" | grep -qE '^synergy selector offline: 0 failed, [0-9]+ passed, 0 skipped'; then
+    pass "selector: test_selector_offline.py in-image (torch, CPU) ok — $(suite_summary "$seli_out")"
+else
+    fail "selector: test_selector_offline.py in-image failed or skipped cases in $ISAACLAB_IMAGE"
+    printf '%s\n' "$seli_out" | grep -v 'WARNING\|INFO' | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #

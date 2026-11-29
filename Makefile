@@ -470,7 +470,7 @@ isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
 		--entrypoint bash $(ISAACLAB_IMAGE)
 
-synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/leakage, post-conditions, start states, failures, schema, stats.py, status.py (MILESTONES/DECISIONS parsers + env probes), the toy executor / decision model / forward model of notebooks 07-09, the toy loop / edge budget / baseline rows of notebooks 10-12, the Pilot B executor core (synergy/executor/: flow matching, F1/F2/F3, DAgger on a 2-D toy, size report) — host python3, then in the Isaac Lab image on the TREE with pyarrow (dataset write/read-back) and torch on CPU (executor)
+synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/leakage, post-conditions, start states, failures, schema, stats.py, status.py (MILESTONES/DECISIONS parsers + env probes), the toy executor / decision model / forward model of notebooks 07-09, the toy loop / edge budget / baseline rows of notebooks 10-12, the Pilot B executor core (synergy/executor/: flow matching, F1/F2/F3, DAgger on a 2-D toy, size report), the Pilot C selector core (synergy/selector/: decision heads, split conformal on calib rows only, coverage report, rule-switch baseline, synthetic rows) — host python3, then in the Isaac Lab image on the TREE with pyarrow (dataset write/read-back) and torch on CPU (executor, selector)
 	python3 synergy/test_stats_offline.py
 	python3 synergy/test_status_offline.py
 	python3 synergy/test_toy_offline.py
@@ -483,6 +483,10 @@ synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/le
 	docker run --rm --platform linux/amd64 \
 		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/executor/test_executor_offline.py --require-torch
+	python3 synergy/selector/test_selector_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/selector/test_selector_offline.py --require-torch
 
 synergy.gen: ## Synergy Phase 0 sample dataset for ONE split on the Franka (GPU) — ARGS="--split train [--episodes 8] [--name p0sample] [--overwrite]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy.sh gen $(ARGS)
