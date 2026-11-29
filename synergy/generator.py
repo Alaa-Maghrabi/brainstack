@@ -171,7 +171,11 @@ CLOSE_STEPS = 12         # control steps to let the fingers close
 
 # Recovery of a lost object (DECISIONS.md D30)
 RECOVERABLE = ("transport", "tilt")   # single-primitive stages, directly after a lift stage
-HOLD_LOSS_STEPS = 5          # consecutive not-held control steps (0.1 s at 50 Hz) that start a recovery
+# Trigger: consecutive not-held control steps (0.4 s at 50 Hz) that start a recovery. Measured
+# on 100 train episodes run with a 50-step trigger (t_6f05346f): no loss of hold ended by
+# itself, and a dropped object was at rest after 6 to 14 not-held steps (8 drops), so at 20 the
+# recovery height is read from an object that has landed.
+HOLD_LOSS_STEPS = 20
 RECOVERY_MIN_HEIGHT = 0.02   # m, recovery lift height when the object is less than this below the carry height
 MAX_RECOVERIES = 3           # recovery lifts per episode; one more qualifying loss ends the episode
 

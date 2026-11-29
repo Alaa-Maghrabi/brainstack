@@ -744,7 +744,7 @@ def _check_recovery_episode(r, scene, prim):
 
 
 def test_recovery_constants_are_the_logged_rule():
-    assert generator.HOLD_LOSS_STEPS == 5 and generator.MAX_RECOVERIES == 3
+    assert generator.HOLD_LOSS_STEPS == 20 and generator.MAX_RECOVERIES == 3
     assert generator.RECOVERY_MIN_HEIGHT == 0.02 > primitives.TOL["lift_height"]
     assert generator.RECOVERABLE == schema.RECOVERABLE == ("transport", "tilt")
     assert SCHEMA_VERSION == "synergy-v0.2" and schema.SCHEMA_VERSIONS == ("synergy-v0.1", "synergy-v0.2")
@@ -1294,12 +1294,17 @@ def test_gen_tracker_logs_recovery_counts_and_refuses_what_must_not_be_logged():
     assert _raises(trk.LogError, trk.check, dict(s, task_done=3), "train")
     assert _raises(trk.LogError, trk.check, {k: v for k, v in s.items() if k != "recoveries_started"}, "train")
     assert _raises(trk.LogError, trk.check, dict(summary("val", picks[:1]), split="train"), "train")   # val seeds
-    with tempfile.TemporaryDirectory() as d:
+    import contextlib
+    import io
+
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out, \
+            contextlib.redirect_stderr(io.StringIO()):
         assert trk.main(["--split", "train", "--name", "nope", "--store", d, "--print"]) == 2    # no summary
         p = trk.summary_path(d, "d30", "val")
         p.parent.mkdir(parents=True)
         p.write_text(json.dumps(summary("val", picks[:2])))
         assert trk.main(["--split", "val", "--name", "d30", "--store", d, "--print"]) == 0
+        assert json.loads(out.getvalue())[-1] == "logs/synergy_gen_d30_val.json"
         assert trk.main(["--split", "train", "--name", "d30", "--store", d, "--print"]) == 2
 
 
