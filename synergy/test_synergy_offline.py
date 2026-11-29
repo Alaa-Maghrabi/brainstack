@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -28,6 +29,7 @@ sys.path.insert(0, str(HERE.parent))
 
 from synergy import (SCHEMA_VERSION, failures, fake_sim, generator, primitives,  # noqa: E402
                      schema, splits, start_states)
+from synergy import dataset_manifest as dm  # noqa: E402
 from synergy.primitives import SimState  # noqa: E402
 
 HELD_OUT = splits.load_compound_split()["held_out_pairs"]
@@ -763,14 +765,19 @@ def test_recovery_constants_are_the_logged_rule():
     st = start_states.sample_start_state("train", 0, np.zeros(9))
     want = {"lift": [None], "push": [None], "press": [None], "lift_then_transport": [None, "transport"],
             "lift_then_tilt": [None, "tilt"], "carry": [None], "lift_and_tilt": [None], "pour": [None, None]}
-    for fam in generator.FAMILIES:   # only a single transport / tilt right after a single lift
+    for fam in generator.FAMILIES:   # only a single transport / tilt after a single lift
         plan = generator.make_plan(fam, 0, st)
         assert [generator.recoverable(plan, i) for i in range(len(plan.stages))] == want[fam], fam
-    # hand-made plans: the stage right before must be a lift alone (no family has these today)
+    # hand-made plans: back from the stage, through single transport / tilt stages only, there
+    # must be a lift alone
     one = lambda *names: generator.Stage(params={n: {} for n in names}, weights={})   # noqa: E731
     for names, expect in (((("push",), ("transport",)), [None, None]),
                           ((("lift", "tilt"), ("transport",)), [None, None]),
-                          ((("lift",), ("transport",), ("tilt",)), [None, "transport", None]),
+                          ((("lift",), ("transport",), ("tilt",)), [None, "transport", "tilt"]),
+                          ((("lift",), ("tilt",), ("transport",), ("tilt",)), [None, "tilt", "transport", "tilt"]),
+                          ((("lift",), ("press",), ("tilt",)), [None, None, None]),
+                          ((("lift",), ("transport", "tilt"), ("tilt",)), [None, None, None]),
+                          ((("lift", "transport"), ("tilt",), ("transport",)), [None, None, None]),
                           ((("lift",), ("press",)), [None, None]),
                           ((("transport",), ("lift",), ("tilt",)), [None, None, "tilt"])):
         plan = generator.Plan(family="x", stages=[one(*n) for n in names], instruction="")
@@ -1433,11 +1440,616 @@ def test_franka_adapter_selects_the_corrected_ik_term_by_default():
     assert '"ik_term": adapter.ik_term, "ik_term_class": adapter.ik_term_class' in src
 
 
+# =========================================================================== longer sequences (t_9fc01d85)
+FEASIBILITY_SEEDS = 50    # train seeds per new family; every one must finish on the fake to keep the family
+
+
+def _run_planned(split, k, family, failure=None, scene=None, **kw):
+    """One episode with the object instance the manifest rule gives its seed."""
+    seed = splits.seed_for(split, k)
+    sc = scene or fake_sim.FakeFrankaScene()
+    st = start_states.sample_start_state(split, seed, sc.default_joint_pos,
+                                         instance_index=splits.instance_index_for(split, seed))
+    return generator.run_episode(sc, st, st.id, family, failure, **kw)
+
+
+def test_sequence_families_are_three_single_stages_kept_out_of_the_single_run_round_robin():
+    assert list(generator.SEQUENCE_FAMILIES) == ["lift_then_transport_then_tilt", "lift_then_tilt_then_transport"]
+    assert list(generator.FAMILIES) == ["lift", "push", "press", "lift_then_transport", "lift_then_tilt",
+                                        "carry", "lift_and_tilt", "pour"]      # episode_specs' pool, unchanged
+    assert list(generator.ALL_FAMILIES) == list(generator.FAMILIES) + list(generator.SEQUENCE_FAMILIES)
+    for fam, spec in generator.SEQUENCE_FAMILIES.items():
+        assert [len(st) for st in spec["stages"]] == [1, 1, 1] and spec["stages"][0] == ("lift",)
+        assert sorted(st[0] for st in spec["stages"][1:]) == ["tilt", "transport"]
+        assert generator.family_pairs(fam) == set()                       # no pair, held out or not
+        assert set(generator.family_failures(fam)) == {"displace_transport", "slip_tilt"}
+        assert generator.family_failures(fam)[0] == spec["failure"]
+        for sp in splits.SPLITS:   # offered wherever a sequence is, never in test_compound
+            offered = fam in generator.families_for(sp, HELD_OUT, pool=generator.ALL_FAMILIES)
+            assert offered == (sp != "test_compound"), (fam, sp)
+            assert fam not in generator.families_for(sp, HELD_OUT)
+            assert all(e["family"] in generator.FAMILIES for e in generator.episode_specs(sp, 16, HELD_OUT))
+    assert generator.family_failures("push") == () and generator.family_failures("lift") == ("knock_away",)
+    st = start_states.sample_start_state("train", 0, np.zeros(9))
+    for fam, want in (("lift_then_transport_then_tilt", [None, "transport", "tilt"]),
+                      ("lift_then_tilt_then_transport", [None, "tilt", "transport"])):
+        plan = generator.make_plan(fam, 0, st)
+        assert [generator.recoverable(plan, i) for i in range(3)] == want, fam
+        assert plan.to_meta() == generator.make_plan(fam, 0, st).to_meta()        # deterministic plan
+        assert plan.instruction.count(", then ") == 2
+
+
+def test_every_sequence_family_passes_its_train_seed_feasibility_check_on_the_fake():
+    """The documented check: FEASIBILITY_SEEDS nominal train episodes per family, object
+    instance from the manifest rule, must ALL finish, with one primitive per step, the
+    three stages in plan order and each stage ending on its own post-condition."""
+    for fam, spec in generator.SEQUENCE_FAMILIES.items():
+        order = [st[0] for st in spec["stages"]]
+        scales = set()
+        for k in range(FEASIBILITY_SEEDS):
+            r = _run_planned("train", k, fam)
+            scales.add(r.meta["dr"]["object_scale"])
+            assert r.meta["task_done"] and r.meta["recoveries"] == [], (fam, k)
+            schema.validate_episode_arrays(r.data)
+            schema.validate_meta(r.meta)
+            sets = schema.active_sets_of(r.data["active_primitives"])
+            assert max(len(a) for a in sets) == 1, (fam, k)                    # never co-active
+            splits.check_episode_split("train", sets, HELD_OUT)
+            runs = []                                                          # [label, rows]
+            for a in sets:
+                if runs and runs[-1][0] == a:
+                    runs[-1][1] += 1
+                else:
+                    runs.append([a, 1])
+            assert [a for a, _ in runs] == [(p,) for p in order] + [()], (fam, k, runs)
+            row, plan = 0, r.meta["plan"]["stages"]
+            for i, (active, n) in enumerate(runs[:-1]):
+                p = active[0]
+                j = primitives.VOCAB.index(p)
+                post = r.data["postcond"][row:row + n, j]
+                assert post[-1] == 1.0 and not post[:-1].any(), (fam, k, p)      # ends when it first holds
+                assert (r.data["weights"][row:row + n, j] == 1.0).all()
+                want = primitives.pack_params({p: plan[i]["params"][p]})
+                assert np.array_equal(r.data["params"][row:row + n], np.tile(want, (n, 1))), (fam, k, p)
+                row += n
+            assert r.data["task_done"][row - 1] and not r.data["task_done"][:row - 1].any()
+            again = _run_planned("train", k, fam)                                # deterministic labels
+            assert all(np.array_equal(r.data[c], again.data[c], equal_nan=True) for c in r.data)
+        assert scales == set(splits.DR_ID["object_scale"]), (fam, scales)
+
+
+def test_transport_after_tilt_does_not_check_or_label_the_tilt():
+    """lift -> tilt -> transport: the transport stage carries no tilt label, weight,
+    parameter or post-condition, and finishes on position alone. The fake keeps the hand
+    orientation (the expert commands no rotation), so the tilt happens to survive there."""
+    ti, tr = primitives.VOCAB.index("tilt"), primitives.VOCAB.index("transport")
+    lo = primitives.PARAM_OFFSETS["tilt"]
+    for k in range(6):
+        sc = fake_sim.RecordingScene()
+        r = _run_planned("train", k, "lift_then_tilt_then_transport", scene=sc)
+        rows = np.flatnonzero(r.data["active_primitives"][:, tr] == 1.0)
+        assert len(rows) and r.meta["task_done"]
+        assert not r.data["active_primitives"][rows, ti].any() and not r.data["postcond"][rows, ti].any()
+        assert not r.data["weights"][rows, ti].any() and not r.data["params"][rows, lo:lo + 3].any()
+        assert not r.data["action"][rows, 3:6].any()                       # no rotation commanded
+        p = r.meta["plan"]["stages"][2]["params"]["transport"]
+        end = sc.states[rows[-1] + 1]
+        target = np.array([p["target_x"], p["target_y"], p["target_z"]])
+        assert np.linalg.norm(end.obj_pos - target) <= primitives.TOL["transport_pos"]
+
+
+def test_a_drop_in_the_third_stage_is_recovered_under_the_lift_label():
+    """D30 through a chain: the stage after transport / tilt recovers too, back to the
+    height the lift stage was asked to reach, and resumes with its own parameters."""
+    seen = set()
+    for fam in generator.SEQUENCE_FAMILIES:
+        third = generator.SEQUENCE_FAMILIES[fam]["stages"][2][0]
+        hook = {"transport": "displace_transport", "tilt": "slip_tilt"}[third]
+        for k in range(40):
+            sc = fake_sim.RecordingScene()
+            r = _run_planned("train", k, fam, hook, scene=sc)
+            schema.validate_episode_arrays(r.data)
+            schema.validate_meta(r.meta)
+            schema.validate_recoveries(r.data, r.meta)
+            sets = schema.active_sets_of(r.data["active_primitives"])
+            assert max(len(a) for a in sets) == 1
+            for i in np.flatnonzero(schema.recovery_rows(r.meta)):   # a recovery row is lift alone
+                assert sets[i] == ("lift",), (fam, k, i)
+            for rec in r.meta["recoveries"]:
+                assert rec["primitive"] == third and rec["stage"] == 2, (fam, k, rec)
+                lift_h = r.meta["plan"]["stages"][0]["params"]["lift"]["height"]
+                assert abs(rec["carry_z"] - (sc.states[0].obj_pos[2] + lift_h)) < 1e-9
+                assert rec["end_step"] > 0 and r.meta["task_done"]
+                seen.add(fam)
+    assert seen == set(generator.SEQUENCE_FAMILIES), seen
+
+
+# =========================================================================== manifest (t_9fc01d85)
+def test_instance_rule_is_a_function_of_the_seed_balanced_in_every_block():
+    assert splits.INSTANCE_RULE == "balanced-blocks-v1"
+    for sp in splits.SPLITS:
+        scales = splits.dr_partition(sp)["object_scale"]
+        idx = [splits.instance_index_for(sp, splits.seed_for(sp, k)) for k in range(400)]
+        assert idx == [splits.instance_index_for(sp, splits.seed_for(sp, k)) for k in range(400)]
+        assert all(sorted(idx[b:b + len(scales)]) == list(range(len(scales))) for b in range(0, 400, len(scales)))
+        firsts = [idx[b] for b in range(0, 400, 2)]
+        assert 60 <= sum(firsts) <= 140, (sp, sum(firsts))       # the order inside a block is drawn, not fixed
+        assert _raises(splits.SplitLeakError, splits.instance_index_for, sp,
+                       splits.seed_for(splits.SPLITS[(splits.SPLITS.index(sp) + 1) % 6], 0))
+    orders = {sp: [splits.instance_index_for(sp, splits.seed_for(sp, k)) for k in range(64)] for sp in splits.SPLITS}
+    assert len({tuple(v) for v in orders.values()}) == len(splits.SPLITS)      # per split, from the seed
+    # the start state of a seed carries the instance the rule gives it; mass and friction
+    # are the draws a pinned instance always had (p0sample used --instance-index 0)
+    for sp in ("train", "val", "calib", "test_id"):
+        for k in range(8):
+            seed = splits.seed_for(sp, k)
+            i = splits.instance_index_for(sp, seed)
+            dr = splits.sample_dr(sp, seed, instance_index=i)
+            assert dr["object_scale"] == splits.DR_ID["object_scale"][i] and splits.in_partition(dr, splits.DR_ID)
+            other = splits.sample_dr(sp, seed, instance_index=1 - i)
+            assert (dr["object_mass"], dr["object_friction"]) == (other["object_mass"], other["object_friction"])
+
+
+def test_manifest_is_reproducible_and_balanced_overall_and_in_every_family():
+    assert dm.BALANCE_TOLERANCE == 0 and dm.MANIFEST_VERSION == "synergy-manifest-v1"
+    for sp in ("train", "val", "calib", "test_id", "test_shift"):   # planning touches no simulator
+        kw = dict(name="t", first=6, shard_size=16, git_commit="abc")
+        m = dm.build_manifest(sp, 70, **kw)
+        assert m == dm.build_manifest(sp, 70, **kw) and json.loads(json.dumps(m)) == m
+        dm.check_manifest(json.loads(json.dumps(m)))
+        eps = m["episodes"]
+        assert [e["seed"] for e in eps] == [splits.seed_for(sp, k) for k in range(6, 76)]
+        assert m["instances"] == [f"dex_cube@{s:.2f}" for s in splits.dr_partition(sp)["object_scale"]]
+        fams = m["inputs"]["families"]
+        assert fams == generator.families_for(sp, HELD_OUT, pool=generator.ALL_FAMILIES) and len(fams) == 7
+        assert m["balance"]["overall"] == [35, 35] and m["balance"]["max_difference"] == 0
+        for fam in fams:
+            a, b = m["balance"]["per_family"][fam]
+            assert a == b == 5, (sp, fam, a, b)
+        for e in eps:
+            assert e["instance_index"] == splits.instance_index_for(sp, e["seed"])     # the per-seed rule
+            assert e["family"] == fams[(e["k"] // 2) % 7]
+            assert e["failure_type"] in ("none",) + generator.family_failures(e["family"])
+            assert e["failure_type"] == dm.pick_failure(e["family"], e["seed"], 0.5)
+        # shards: one instance each, seeds in order, cut every shard_size, every seed once
+        by_shard = {sh["id"]: sh for sh in m["shards"]}
+        assert list(by_shard) == ["i0-000", "i0-001", "i0-002", "i1-000", "i1-001", "i1-002"]
+        assert [len(sh["seeds"]) for sh in m["shards"]] == [16, 16, 3, 16, 16, 3]
+        assert sorted(s for sh in m["shards"] for s in sh["seeds"]) == [e["seed"] for e in eps]
+        for e in eps:
+            sh = by_shard[e["shard"]]
+            assert e["seed"] in sh["seeds"] and sh["instance_index"] == e["instance_index"]
+            assert sh["object_scale"] == splits.dr_partition(sp)["object_scale"][e["instance_index"]]
+        # a prefix of the range plans the same episodes; the layout does not change the content hash
+        short = dm.build_manifest(sp, 20, **kw)
+        strip = lambda e: {k: v for k, v in e.items() if k != "shard"}   # noqa: E731
+        assert [strip(e) for e in short["episodes"]] == [strip(e) for e in eps[:20]]
+        other = dm.build_manifest(sp, 70, **{**kw, "shard_size": 5, "name": "u"})
+        assert other["config_hash"] == m["config_hash"] and other["manifest_hash"] != m["manifest_hash"]
+        for change in ({"failure_fraction": 0.25}, {"max_steps": 500}, {"ik_term": "stock"},
+                       {"hold_loss_steps": 30}, {"prereg": "x"}, {"families": fams[:3]}):
+            assert dm.build_manifest(sp, 70, **{**kw, **change})["config_hash"] != m["config_hash"], change
+        assert dm.build_manifest(sp, 70, **{**kw, "git_commit": "def"})["manifest_hash"] != m["manifest_hash"]
+    # a single-hook family gets the pick the single-run command makes for the same seed
+    for e in generator.episode_specs("train", 60, HELD_OUT):
+        assert dm.pick_failure(e["family"], e["seed"], 0.5) == (e["failure_type"] or "none")
+    both = {dm.pick_failure("lift_then_transport_then_tilt", s, 1.0) for s in range(40)}
+    assert both == {"displace_transport", "slip_tilt"}
+    assert dm.pick_failure("lift_then_transport_then_tilt", 3, 0.0) == "none"
+    # failures are drawn apart from the instance: both sizes get nominal and failure episodes
+    m = dm.build_manifest("calib", 140, name="t")
+    cells = {(e["instance_index"], e["failure_type"] != "none") for e in m["episodes"]}
+    assert cells == {(0, False), (0, True), (1, False), (1, True)}
+
+
+def test_manifest_refuses_unbalanced_ranges_and_families_the_split_may_not_hold():
+    ok = dict(name="t")
+    for bad in (dict(first=1), dict(shard_size=0), dict(failure_fraction=1.5), dict(families=["lift", "lift"])):
+        assert _raises(dm.ManifestError, dm.build_manifest, "train", 8, **{**ok, **bad}), bad
+    assert _raises(dm.ManifestError, dm.build_manifest, "train", 7, **ok)      # one size would lead
+    assert _raises(dm.ManifestError, dm.build_manifest, "train", 0, **ok)
+    for fam in ("carry", "lift_and_tilt", "pour"):                              # held-out pairs
+        for sp in ("train", "val", "calib", "test_id", "test_shift"):
+            assert _raises(splits.SplitLeakError, dm.build_manifest, sp, 8, families=[fam], **ok), (sp, fam)
+        dm.build_manifest("test_compound", 8, families=[fam], **ok)
+    assert _raises(splits.SplitLeakError, dm.build_manifest, "test_compound", 8, families=["lift"], **ok)
+    assert _raises(KeyError, dm.build_manifest, "train", 8, families=["wipe"], **ok)
+    assert _raises(KeyError, dm.build_manifest, "test", 8, **ok)
+    assert _raises(dm.ManifestError, dm.build_manifest, "test_compound", 8, held_out_pairs=[], **ok)
+    # a stored manifest that its inputs do not reproduce is refused, with the hash fixed up or not
+    m = dm.build_manifest("train", 8, **ok)
+    for edit in ("instance", "family", "version"):
+        t = json.loads(json.dumps(m))
+        if edit == "instance":
+            t["episodes"][0]["instance_index"] ^= 1
+        elif edit == "family":
+            t["episodes"][0]["family"] = "push"
+        else:
+            t["manifest_version"] = "synergy-manifest-v0"
+        assert _raises(dm.ManifestError, dm.check_manifest, t), edit
+        t["manifest_hash"] = dm.digest({k: v for k, v in t.items() if k != "manifest_hash"})[:16]
+        assert _raises(dm.ManifestError, dm.check_manifest, t), edit
+
+
+class _Interrupted(BaseException):
+    """Stands for a killed run: not an error the builder may turn into a skip."""
+
+
+class _FlakyScene(fake_sim.FakeFrankaScene):
+    """The fake, refusing some seeds the way the simulator does (RuntimeError = a skip) and
+    dying on others (an interruption)."""
+
+    def __init__(self, skip=(), die=()):
+        super().__init__()
+        self.skip, self.die, self.restored = set(skip), set(die), []
+
+    def restore(self, s):
+        self.restored.append(s.seed)
+        if s.seed in self.die:
+            raise _Interrupted(f"killed at seed {s.seed}")
+        if s.seed in self.skip:
+            raise RuntimeError(f"start state {s.id} not restored: fake refusal")
+        return super().restore(s)
+
+
+def _build(root, manifest, scene=None, **kw):
+    """Every incomplete shard, one object instance per pass (as one Kit run does)."""
+    sc = scene or fake_sim.FakeFrankaScene()
+    store = start_states.StartStateStore(Path(root).parent / "start_states")
+    out = []
+    for i in range(len(manifest["instances"])):
+        out += dm.build_shards(root, manifest, sc, store, sc.default_joint_pos, instance_index=i, **kw)
+    return out
+
+
+def _hashes(root, manifest):
+    return {sh["id"]: dm.shard_hash(dm.shard_dir(root, sh)) for sh in manifest["shards"]
+            if dm.shard_states(root, manifest)[sh["id"]] == dm.SEALED}
+
+
+def _reseal(root, manifest, shard):
+    """Seal a shard again after a test edited it, so the check BEHIND the file hashes is the
+    one that has to catch the edit."""
+    d = dm.shard_dir(root, shard)
+    old = json.loads((d / dm.SEAL_FILE).read_text())
+    dm._seal(d, manifest, shard, {"seeds": old["written_seeds"], "skipped": old["skipped"], "frames": old["frames"]})
+
+
+def _fails(root, *needles, exc=None):
+    try:
+        dm.validate_logical(root)
+    except (dm.ManifestError, splits.SplitLeakError, ValueError) as e:
+        assert exc is None or isinstance(e, exc), (type(e), e)
+        assert all(n in str(e) for n in needles), (needles, str(e))
+        return True
+    return False
+
+
+def test_shards_build_resume_and_read_back_as_one_dataset():
+    _need_pyarrow()
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d) / "ds"
+        m = dm.build_manifest("train", 28, name="t", shard_size=5, git_commit="abc", max_steps=400)
+        assert dm.write_manifest(root, m) == "written" and dm.write_manifest(root, m) == "same"
+        ids = [sh["id"] for sh in m["shards"]]
+        assert ids == ["i0-000", "i0-001", "i0-002", "i1-000", "i1-001", "i1-002"]
+        assert set(dm.shard_states(root, m).values()) == {dm.MISSING}
+        assert _fails(root, "incomplete shards")
+        # run 1: one seed is refused by the simulator (a skip), then the run is killed in shard i0-001
+        skip_seed, die_seed = m["shards"][0]["seeds"][2], m["shards"][1]["seeds"][3]
+        sc = _FlakyScene(skip=[skip_seed], die=[die_seed])
+        try:
+            _build(root, m, sc)
+            raise AssertionError("the interruption was swallowed")
+        except _Interrupted:
+            pass
+        st = dm.shard_states(root, m)
+        assert st == {"i0-000": dm.SEALED, "i0-001": dm.PARTIAL, "i0-002": dm.MISSING,
+                      "i1-000": dm.MISSING, "i1-001": dm.MISSING, "i1-002": dm.MISSING}, st
+        assert dm.partial_dir(root, m["shards"][1]).is_dir() and not dm.shard_dir(root, m["shards"][1]).exists()
+        assert _fails(root, "incomplete shards", "i0-001")
+        before = _hashes(root, m)
+        assert list(before) == ["i0-000"]
+        # run 2 (resume): only the incomplete shards are built; the sealed one is not even restored into
+        sc2 = _FlakyScene()
+        built = _build(root, m, sc2)
+        assert [b["shard"] for b in built] == ids[1:]
+        assert not set(sc2.restored) & set(m["shards"][0]["seeds"])
+        assert sorted(sc2.restored) == sorted(s for sh in m["shards"][1:] for s in sh["seeds"])
+        after = _hashes(root, m)
+        assert after["i0-000"] == before["i0-000"] and list(after) == ids
+        assert not list((root / "shards").glob("*.partial"))
+        # run 3: nothing left; a sealed shard is never built again, by any path
+        assert _build(root, m, _FlakyScene()) == [] and _hashes(root, m) == after
+        store = start_states.StartStateStore(Path(d) / "start_states")
+        assert _raises(dm.ManifestError, dm.build_shard, root, m, m["shards"][0], sc2, store, sc2.default_joint_pos)
+        assert _hashes(root, m) == after
+        # the logical dataset: every planned seed once, the skip listed with its reason, not replaced
+        summ = dm.validate_logical(root, HELD_OUT)
+        assert summ["episodes_planned"] == 28 and summ["episodes"] == 27 and summ["split"] == "train"
+        assert [s["seed"] for s in summ["skipped"]] == [skip_seed]
+        assert "fake refusal" in summ["skipped"][0]["reason"] and summ["skipped"][0]["shard"] == "i0-000"
+        assert summ["seeds"] == sorted(e["seed"] for e in m["episodes"] if e["seed"] != skip_seed)
+        assert summ["episodes_per_instance"] == {"dex_cube@0.75": 13, "dex_cube@0.80": 14}
+        table = summ["by_family_instance"]
+        assert sum(c["planned"] for f in table.values() for c in f.values()) == 28
+        assert sum(c["skipped"] for f in table.values() for c in f.values()) == 1
+        assert all(set(f) == {"dex_cube@0.75", "dex_cube@0.80"} for f in table.values())   # both sizes per family
+        assert sum(c["task_done"] for f in table.values() for c in f.values()) == summ["task_done"]
+        ds = dm.LogicalDataset(root)
+        assert len(ds) == 27 and ds.seeds == summ["seeds"] and ds.skipped == summ["skipped"]
+        plan = {e["seed"]: e for e in m["episodes"]}
+        total = 0
+        for meta, data in ds:
+            e = plan[meta["seed"]]
+            assert (meta["task_family"], meta["failure_type"], meta["shard"]) == (
+                e["family"], e["failure_type"], e["shard"])
+            assert meta["dr"]["object_instance"] == e["object_instance"] and meta["git_commit"] == "abc"
+            schema.validate_episode_arrays(data)
+            assert len(data["action"]) == meta["steps"] and bool(data["task_done"][-1]) == meta["task_done"]
+            # the same episode straight from the generator: reading across shards changes nothing
+            sc3 = fake_sim.FakeFrankaScene()
+            st3 = start_states.sample_start_state("train", meta["seed"], sc3.default_joint_pos,
+                                                  instance_index=e["instance_index"])
+            ref = generator.run_episode(sc3, st3, st3.id, e["family"],
+                                        None if e["failure_type"] == "none" else e["failure_type"],
+                                        max_steps=400, git_commit="abc")
+            assert all(np.array_equal(data[c], ref.data[c], equal_nan=True) for c in schema.FEATURES), meta["seed"]
+            total += meta["steps"]
+        cols = ds.columns(["action", "active_primitives"])
+        assert len(cols["action"]) == total == summ["frames"]
+        assert sorted(set(cols["episode_seed"].tolist())) == ds.seeds
+        assert (np.diff(cols["episode_seed"]) >= 0).all() and cols["frame_index"][0] == 0
+        # the same plan under another commit, or a longer one, is not this dataset
+        assert _raises(dm.ManifestError, dm.write_manifest, root,
+                       dm.build_manifest("train", 28, name="t", shard_size=5, git_commit="def", max_steps=400))
+        assert _raises(dm.ManifestError, dm.write_manifest, root,
+                       dm.build_manifest("train", 40, name="t", shard_size=5, git_commit="abc", max_steps=400))
+        assert json.loads((root / "manifest.json").read_text()) == m
+        # the same inputs in another directory give byte-identical episodes (same per-shard seeds)
+        root2 = Path(d) / "again" / "ds"
+        dm.write_manifest(root2, m)
+        _build(root2, m, _FlakyScene(skip=[skip_seed]))
+        again = dm.LogicalDataset(root2)
+        assert again.seeds == ds.seeds
+        for (m1, d1), (m2, d2) in zip(ds, again):
+            assert m1 == m2 and all(np.array_equal(d1[c], d2[c], equal_nan=True) for c in d1)
+
+
+def test_logical_validator_rejects_what_must_not_reach_training():
+    _need_pyarrow()
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with tempfile.TemporaryDirectory() as d:
+        base = Path(d) / "base"
+        m = dm.build_manifest("train", 12, name="t", shard_size=3, git_commit="abc", max_steps=400)
+        dm.write_manifest(base, m)
+        _build(base, m)
+        dm.validate_logical(base)
+        sh0, sh1 = m["shards"][0], m["shards"][1]
+        n = [0]
+
+        def fresh():
+            n[0] += 1
+            root = Path(d) / f"case{n[0]}"
+            shutil.copytree(base, root)
+            return root
+
+        def edit_meta(root, shard, fn, reseal=True):
+            """Rewrite the episodes table of a sealed shard (fn edits the row dicts)."""
+            p = dm.shard_dir(root, shard) / "meta/episodes/chunk-000/file-000.parquet"
+            rows = pq.read_table(p).to_pylist()
+            fn(rows)
+            pq.write_table(pa.Table.from_pylist(rows), p)
+            if reseal:
+                _reseal(root, m, shard)
+
+        # a file changed after sealing
+        root = fresh()
+        edit_meta(root, sh0, lambda rows: rows[0].update({"synergy/task_done": not rows[0]["synergy/task_done"]}),
+                  reseal=False)
+        assert _fails(root, "files changed after it was sealed")
+        # duplicate seed across shards: shard i0-001 replaced by a copy of i0-000
+        root = fresh()
+        shutil.rmtree(dm.shard_dir(root, sh1))
+        shutil.copytree(dm.shard_dir(root, sh0), dm.shard_dir(root, sh1))
+        assert _fails(root, "i0-001", "seal shard")
+        seal_p = dm.shard_dir(root, sh1) / dm.SEAL_FILE
+        seal = json.loads(seal_p.read_text())
+        seal.update(shard=sh1["id"], planned_seeds=sh1["seeds"])
+        seal_p.write_text(json.dumps(seal))
+        run_p = dm.shard_dir(root, sh1) / dm.RUN_FILE
+        run = json.loads(run_p.read_text())
+        run["shard"] = sh1["id"]
+        run_p.write_text(json.dumps(run))
+        _reseal(root, m, sh1)
+        assert _fails(root, f"holds seed {sh0['seeds'][0]}", "does not plan there")
+        # missing seeds: an episode dropped from a shard and not listed as skipped
+        root = fresh()
+        p_ep = dm.shard_dir(root, sh0) / "meta/episodes/chunk-000/file-000.parquet"
+        rows = pq.read_table(p_ep).to_pylist()
+        pq.write_table(pa.Table.from_pylist(rows[:-1]), p_ep)
+        _reseal(root, m, sh0)
+        assert _fails(root, "neither written nor listed as skipped", str(rows[-1]["synergy/seed"]))
+        # ... and a whole shard missing, or an extra directory nobody planned
+        root = fresh()
+        shutil.rmtree(dm.shard_dir(root, sh1))
+        assert _fails(root, "incomplete shards", "i0-001")
+        root = fresh()
+        shutil.copytree(dm.shard_dir(root, sh0), root / "shards" / "i0-009")
+        assert _fails(root, "does not plan", "i0-009")
+        # a skip without a reason, or for a seed that was written
+        for bad in ({"seed": sh0["seeds"][0], "reason": "x"}, {"seed": 999, "reason": "x"}):
+            root = fresh()
+            run_p = dm.shard_dir(root, sh0) / dm.RUN_FILE
+            run = json.loads(run_p.read_text())
+            run["skipped"] = [bad]
+            run_p.write_text(json.dumps(run))
+            _reseal(root, m, sh0)
+            assert _fails(root, "bad skip record"), bad
+        # mixed splits: a val shard filed in the train dataset
+        mv = dm.build_manifest("val", 12, name="t", shard_size=3, git_commit="abc", max_steps=400)
+        val_root = Path(d) / "val"
+        dm.write_manifest(val_root, mv)
+        _build(val_root, mv)
+        root = fresh()
+        shutil.rmtree(dm.shard_dir(root, sh0))
+        shutil.copytree(dm.shard_dir(val_root, mv["shards"][0]), dm.shard_dir(root, sh0))
+        assert _fails(root, "seal manifest_hash")                     # the seal names its own manifest
+        for name in (dm.SEAL_FILE, dm.RUN_FILE):                       # forge both: the split itself is caught
+            p = dm.shard_dir(root, sh0) / name
+            j = json.loads(p.read_text())
+            j.update(manifest_hash=m["manifest_hash"], config_hash=m["config_hash"], split="train",
+                     planned_seeds=sh0["seeds"])
+            p.write_text(json.dumps(j))
+        _reseal(root, m, sh0)
+        assert _fails(root, "val dataset in a train manifest", exc=splits.SplitLeakError)
+        # differing schema / config / generator versions: shards of another plan of the same seeds
+        for change, needle in (({"max_steps": 300}, "config_hash"), ({"git_commit": "def"}, "git_commit"),
+                               ({"hold_loss_steps": 25}, "config_hash")):
+            kw = dict(name="t", shard_size=3, git_commit="abc", max_steps=400)
+            mo = dm.build_manifest("train", 12, **{**kw, **change})
+            oroot = Path(d) / f"other-{needle}-{n[0]}"
+            dm.write_manifest(oroot, mo)
+            _build(oroot, mo)
+            root = fresh()
+            shutil.rmtree(dm.shard_dir(root, sh1))
+            shutil.copytree(dm.shard_dir(oroot, mo["shards"][1]), dm.shard_dir(root, sh1))
+            assert _fails(root, "i0-001", "seal manifest_hash"), change
+            for name in (dm.SEAL_FILE, dm.RUN_FILE):   # forged manifest hash: the version field itself
+                p = dm.shard_dir(root, sh1) / name
+                j = json.loads(p.read_text())
+                j["manifest_hash"] = m["manifest_hash"]
+                p.write_text(json.dumps(j))
+            assert _fails(root, "i0-001", needle), change
+        root = fresh()
+
+        def old_schema(rows):
+            for r in rows:
+                r["synergy/schema_version"] = "synergy-v0.1"
+
+        edit_meta(root, sh0, old_schema)
+        assert _fails(root, "synergy-v0.1")
+        root = fresh()
+        edit_meta(root, sh0, lambda rows: rows[0].update({"synergy/git_commit": "zzz"}))
+        assert _fails(root, "git_commit is 'zzz'")
+        # wrong object instance: an episode generated with the other size than the rule gives its seed
+        root = fresh()
+
+        def other_size(rows):
+            dr = json.loads(rows[0]["synergy/dr"])
+            dr.update(object_scale=0.80, object_instance="dex_cube@0.80")
+            rows[0]["synergy/dr"] = json.dumps(dr)
+
+        edit_meta(root, sh0, other_size)
+        assert _fails(root, "object instance 'dex_cube@0.80'", "assigns 'dex_cube@0.75'")
+        root = fresh()
+
+        def shift_size(rows):
+            dr = json.loads(rows[0]["synergy/dr"])
+            dr.update(object_mass=0.30)                  # the test_shift partition's mass
+            rows[0]["synergy/dr"] = json.dumps(dr)
+
+        edit_meta(root, sh0, shift_size)
+        assert _fails(root, "outside the split's partition")
+        # wrong family / failure for the seed
+        root = fresh()
+        edit_meta(root, sh0, lambda rows: rows[0].update({"synergy/task_family": "press"}))
+        assert _fails(root, "family is 'press'")
+        # a hand-edited manifest (instance flipped) is refused before any shard is read
+        root = fresh()
+        t = json.loads((root / "manifest.json").read_text())
+        t["episodes"][0]["instance_index"] ^= 1
+        t["manifest_hash"] = dm.digest({k: v for k, v in t.items() if k != "manifest_hash"})[:16]
+        (root / "manifest.json").write_text(json.dumps(t))
+        assert _fails(root, "not what its inputs produce")
+        # held-out pairs: checked on the rows on disk, whatever the files around them say
+        mc = dm.build_manifest("test_compound", 4, name="t", shard_size=2, git_commit="abc", max_steps=400)
+        croot = Path(d) / "compound"
+        dm.write_manifest(croot, mc)
+        _build(croot, mc)
+        dm.validate_logical(croot)
+        root = fresh()                                    # a co-active held-out episode inside a train shard
+        csh = mc["shards"][0]
+        shutil.rmtree(dm.shard_dir(root, sh0))
+        shutil.copytree(dm.shard_dir(croot, csh), dm.shard_dir(root, sh0))
+        for name in (dm.SEAL_FILE, dm.RUN_FILE):
+            p = dm.shard_dir(root, sh0) / name
+            j = json.loads(p.read_text())
+            j.update(manifest_hash=m["manifest_hash"], config_hash=m["config_hash"], split="train",
+                     shard=sh0["id"], planned_seeds=sh0["seeds"])
+            p.write_text(json.dumps(j))
+        info_p = dm.shard_dir(root, sh0) / "meta/info.json"
+        info = json.loads(info_p.read_text())
+        info["splits"] = {"train": info["splits"]["test_compound"]}
+        info["synergy"]["split"] = "train"
+        info_p.write_text(json.dumps(info))
+
+        def as_train(rows):
+            for i, r in enumerate(rows):
+                r["synergy/split"], r["synergy/seed"] = "train", sh0["seeds"][i]
+
+        edit_meta(root, sh0, as_train)
+        assert _fails(root, "held-out pair", exc=splits.SplitLeakError)
+        dm.validate_logical(base)                         # the untouched dataset still passes
+
+
+def test_test_id_goes_through_the_same_planner_builder_and_instance_rule_on_the_fake():
+    """test_id is locked on the simulator (D11); its code path is the one train / val /
+    calib use, exercised here on the fake in a temp directory only."""
+    _need_pyarrow()
+    with tempfile.TemporaryDirectory() as d:
+        seen = {}
+        for sp in ("calib", "test_id"):
+            root = Path(d) / sp
+            m = dm.build_manifest(sp, 14, name="t", shard_size=4, max_steps=400)
+            dm.write_manifest(root, m)
+            _build(root, m)
+            ds = dm.LogicalDataset(root)
+            assert len(ds) == 14 and not ds.skipped
+            for meta in ds.metas:
+                i = splits.instance_index_for(sp, meta["seed"])
+                assert meta["dr"]["object_scale"] == splits.DR_ID["object_scale"][i] and meta["split"] == sp
+            seen[sp] = ds.summary["episodes_per_instance"]
+        assert seen["calib"] == seen["test_id"] == {"dex_cube@0.75": 7, "dex_cube@0.80": 7}
+    assert _raises(splits.SplitLeakError, splits.check_generation_allowed, "test_id", "none")   # still locked
+
+
+def test_generate_keeps_the_single_run_path_and_plans_the_manifest_before_kit_boots():
+    src = (HERE / "generate.py").read_text()
+    main_src = src[src.index("def main()"):src.index("def _main_manifest(")]
+    man_src = src[src.index("def _main_manifest("):src.index("def _run_manifest(")]
+    # single run: unchanged defaults, same episode_specs call, refuses a sharded directory
+    assert "if args.manifest:\n        return _main_manifest(args, out)" in main_src
+    assert main_src.index("check_generation_allowed") < main_src.index("_main_manifest(args, out)")
+    assert "args.instance_index = 0" in main_src and "is a sharded dataset" in main_src
+    assert ("generator.episode_specs(args.split, args.episodes, held, args.failure_fraction, first=args.first)"
+            in src)
+    assert 'p.add_argument("--manifest", action="store_true"' in src
+    # manifest mode: the plan is written and sealed shards verified before the simulator starts
+    for a, b in (("build_manifest(", "launch_simulation("), ("write_manifest(", "launch_simulation("),
+                 ("verify_seal(", "launch_simulation("), ("args.overwrite", "build_manifest(")):
+        assert man_src.index(a) < man_src.index(b), (a, b)
+    assert "SYNERGY_MANIFEST_REMAINING" in src and "validate_logical(" in src
+    # the planner's command line runs on the host (no pyarrow, no Kit)
+    import subprocess
+    cmd = [sys.executable, str(HERE / "dataset_manifest.py"), "plan", "--split", "calib", "--episodes", "28",
+           "--name", "x", "--shard-size", "7"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["balance"]["overall"] == [14, 14] and len(out["shards"]) == 4 and out["split"] == "calib"
+    assert subprocess.run(cmd, capture_output=True, text=True).stdout == r.stdout
+    r = subprocess.run(cmd[:6] + ["27", "--name", "x"], capture_output=True, text=True)
+    assert r.returncode == 2 and "SYNERGY_DATASET_FAIL" in r.stdout, (r.returncode, r.stdout)
+
+
 # =========================================================================== hygiene
 def test_pure_modules_never_import_isaac():
     banned = ("isaacsim", "isaaclab", "isaaclab_tasks", "omni", "carb", "pxr", "torch", "warp")
     for name in ("__init__.py", "primitives.py", "splits.py", "start_states.py", "failures.py",
-                 "schema.py", "generator.py", "fake_sim.py", "test_synergy_offline.py"):
+                 "schema.py", "generator.py", "fake_sim.py", "dataset_manifest.py", "test_synergy_offline.py"):
         tree = ast.parse((HERE / name).read_text())
         for node in ast.walk(tree):
             mods = ([a.name for a in node.names] if isinstance(node, ast.Import)

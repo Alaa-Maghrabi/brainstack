@@ -23,8 +23,9 @@ post-conditions -> stage advance. A stage completes on the first step where ever
 active post-condition holds; ``task_done`` latches when the last stage completes;
 the episode ends ``settle_steps`` later, or at ``max_steps`` (task_done False, kept).
 
-RECOVERY (DECISIONS.md D30). A single-primitive transport or tilt stage that directly
-follows a lift stage does not pick a lost object up again inside its own primitive.
+RECOVERY (DECISIONS.md D30). A single-primitive transport or tilt stage that follows a
+lift stage (directly, or through other single transport / tilt stages in the three-stage
+sequences) does not pick a lost object up again inside its own primitive.
 The runner counts the consecutive steps on which ``primitives.held`` is false after the
 object was held in the stage; at ``HOLD_LOSS_STEPS`` it interrupts the stage and runs
 a lift-only RECOVERY stage (the grasp-included lift expert, a fresh lift checker,
@@ -60,17 +61,53 @@ FAMILIES: dict[str, dict] = {
     "lift_and_tilt": {"stages": [("lift", "tilt")], "failure": "slip_tilt"},           # lift+tilt
     "pour": {"stages": [("lift",), ("transport", "tilt")], "failure": "displace_transport"},  # transport+tilt
 }
+# Longer SEQUENTIAL families for Pilot C (PLAN.md §9.4, t_9fc01d85): three stages, one
+# primitive each, so no pair is ever co-active and they are offered wherever the
+# two-stage sequences are. They are planned by ``synergy.dataset_manifest`` only:
+# ``FAMILIES`` / ``episode_specs`` (the single-run command, the toy decision rows) keep
+# their eight sample families and their round-robin.
+#   lift_then_transport_then_tilt   carry to the target, then tilt there
+#   lift_then_tilt_then_transport   tilt, then carry. TRANSPORT DOES NOT HAVE TO KEEP THE
+#       TILT: its post-condition stays the §4.3 one (held, within 3 cm of the target), no
+#       tilt label, weight or post-condition is logged in that stage, and task_done does
+#       not depend on the orientation at the end. (Keeping a tilt while carrying is the
+#       co-active transport+tilt pair, which is held out.) The transport expert commands
+#       no rotation, so the hand usually keeps the angle, and an object that was dropped
+#       and picked up again in the transport stage arrives untilted; both are accepted.
+# ``failures``: the hooks such a family can host; the manifest picks one from the seed.
+SEQUENCE_FAMILIES: dict[str, dict] = {
+    "lift_then_transport_then_tilt": {"stages": [("lift",), ("transport",), ("tilt",)],
+                                      "failure": "displace_transport",
+                                      "failures": ("displace_transport", "slip_tilt")},
+    "lift_then_tilt_then_transport": {"stages": [("lift",), ("tilt",), ("transport",)],
+                                      "failure": "slip_tilt",
+                                      "failures": ("slip_tilt", "displace_transport")},
+}
+ALL_FAMILIES: dict[str, dict] = {**FAMILIES, **SEQUENCE_FAMILIES}
+assert len(ALL_FAMILIES) == len(FAMILIES) + len(SEQUENCE_FAMILIES)
 
 
 def family_pairs(name: str) -> set[tuple[str, str]]:
-    return splits.coactive_pairs(FAMILIES[name]["stages"])
+    return splits.coactive_pairs(ALL_FAMILIES[name]["stages"])
 
 
-def families_for(split: str, held_out_pairs) -> list[str]:
+def family_failures(name: str) -> tuple[str, ...]:
+    """The failure hooks a family can host (empty: none). The first one is the
+    family's ``failure``, the only one ``episode_specs`` ever picks."""
+    spec = ALL_FAMILIES[name]
+    if "failures" in spec:
+        return tuple(spec["failures"])
+    return (spec["failure"],) if spec["failure"] else ()
+
+
+def families_for(split: str, held_out_pairs, pool: dict | None = None) -> list[str]:
+    """The families of ``pool`` (default: the eight sample ``FAMILIES``) the held-out-pair
+    rule allows in ``split``."""
     held = set(held_out_pairs)
+    pool = FAMILIES if pool is None else pool
     if split == "test_compound":
-        return [f for f in FAMILIES if family_pairs(f) & held]
-    return [f for f in FAMILIES if not family_pairs(f) & held]
+        return [f for f in pool if family_pairs(f) & held]
+    return [f for f in pool if not family_pairs(f) & held]
 
 
 # ---------------------------------------------------------------- plans
@@ -102,7 +139,7 @@ def _unit(angle: float) -> tuple[float, float]:
 def make_plan(family: str, seed: int, start: start_states.StartState) -> Plan:
     """Parameters for every stage, from the seed (``rng_for(seed, "plan")``) and the
     start state. Positions are env-local."""
-    if family not in FAMILIES:
+    if family not in ALL_FAMILIES:
         raise KeyError(f"unknown family {family!r}")
     rng = splits.rng_for(seed, "plan")
     ox, oy, oz = start.object_pos
@@ -140,7 +177,7 @@ def make_plan(family: str, seed: int, start: start_states.StartState) -> Plan:
         raise NotImplementedError(prim)
 
     stages = []
-    for i, names in enumerate(FAMILIES[family]["stages"]):
+    for i, names in enumerate(ALL_FAMILIES[family]["stages"]):
         params = {p: params_of(p, i, names) for p in names}
         for p, v in params.items():
             primitives.validate_params(p, v)
@@ -152,7 +189,7 @@ def make_plan(family: str, seed: int, start: start_states.StartState) -> Plan:
         "push": f"push the cube {p_dist * 100:.0f} cm",
         "press": f"press the table with {f_min:.0f}-{f_min + 10:.0f} N",
     }
-    parts = [" while ".join(words[p] for p in names) for names in FAMILIES[family]["stages"]]
+    parts = [" while ".join(words[p] for p in names) for names in ALL_FAMILIES[family]["stages"]]
     return Plan(family=family, stages=stages, instruction=", then ".join(parts))
 
 
@@ -170,7 +207,7 @@ GRASP_ABOVE = 0.08       # m, pre-grasp height above the object centre
 CLOSE_STEPS = 12         # control steps to let the fingers close
 
 # Recovery of a lost object (DECISIONS.md D30)
-RECOVERABLE = ("transport", "tilt")   # single-primitive stages, directly after a lift stage
+RECOVERABLE = ("transport", "tilt")   # single-primitive stages after a lift stage (see recoverable())
 # Trigger: consecutive not-held control steps (0.4 s at 50 Hz) that start a recovery. Measured
 # on 100 train episodes run with a 50-step trigger (t_6f05346f): no loss of hold ended by
 # itself, and a dropped object was at rest after 6 to 14 not-held steps (8 drops), so at 20 the
@@ -384,13 +421,19 @@ class EpisodeResult:
 
 def recoverable(plan: Plan, i: int) -> str | None:
     """The primitive of plan stage ``i`` if a loss of hold in it is recovered by a lift
-    stage: a single transport or tilt directly after a single lift. None otherwise
-    (co-active stages keep the expert's own regrasp)."""
-    st = plan.stages[i]
-    if (i > 0 and len(st.active) == 1 and st.active[0] in RECOVERABLE
-            and plan.stages[i - 1].active == ("lift",)):
-        return st.active[0]
-    return None
+    stage: a single transport or tilt that follows a single lift, directly or through
+    other single transport / tilt stages (lift -> transport -> tilt: both). None
+    otherwise (co-active stages keep the expert's own regrasp)."""
+    def single(j):
+        a = plan.stages[j].active
+        return a[0] if len(a) == 1 else None
+
+    if single(i) not in RECOVERABLE:
+        return None
+    j = i - 1
+    while j >= 0 and single(j) in RECOVERABLE:
+        j -= 1
+    return single(i) if j >= 0 and single(j) == "lift" else None
 
 
 def recovery_height(carry_z: float, obj_z: float) -> tuple[float, bool]:
@@ -452,6 +495,8 @@ def run_episode(adapter, start: start_states.StartState, start_state_id: str, fa
         begin(plan.stages[i], state, regrasp=recoverable(plan, i) is None)
         if plan.stages[i].active == ("lift",):   # carry height of the stage that follows
             carry_z[i + 1] = float(state.obj_pos[2]) + plan.stages[i].params["lift"]["height"]
+        elif i in carry_z:   # transport keeps z and tilt turns in place: same carry height
+            carry_z[i + 1] = carry_z[i]
         seen_held, unheld = primitives.held(state), 0
 
     begin_plan_stage(0, s)

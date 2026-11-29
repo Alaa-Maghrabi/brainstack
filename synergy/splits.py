@@ -117,7 +117,10 @@ def rng_for(seed: int, stream: str) -> np.random.Generator:
 
 def sample_dr(split: str, seed: int, instance_index: int | None = None) -> dict:
     """The DR draw of one episode. ``instance_index`` pins the object instance (the
-    Isaac runner builds one scene per instance; the draw records which)."""
+    Isaac runner builds one scene per instance; the draw records which). A sharded
+    dataset passes ``instance_index_for(split, seed)``; without an index the instance
+    is the first draw of the "dr" stream (sample code and tests only: it is not
+    balanced, and mass / friction then come from later draws than with an index)."""
     check_seed(split, seed)
     part = dr_partition(split)
     rng = rng_for(seed, "dr")
@@ -134,6 +137,26 @@ def sample_dr(split: str, seed: int, instance_index: int | None = None) -> dict:
     }
     out.update({k: None for k in RESERVED_VISUAL})
     return out
+
+
+# Which object instance an episode gets when a dataset mixes them (dataset_manifest).
+# Seeds are taken in blocks of n = number of instances of the partition, by episode
+# number (block = k // n); inside a block every instance appears exactly once, in an
+# order drawn from the block's first seed (stream "instance"). So the instance is a
+# function of the seed alone (same rule for every split, test_id and test_shift
+# included), it does not look at the family or the failure, and any run of whole
+# blocks holds every instance equally often.
+INSTANCE_RULE = "balanced-blocks-v1"
+
+
+def instance_index_for(split: str, seed: int) -> int:
+    """The object instance (index into the split's DR partition) of ``seed`` under
+    ``INSTANCE_RULE``."""
+    check_seed(split, seed)
+    n = len(dr_partition(split)["object_scale"])
+    pos = (int(seed) % SEED_BLOCK) % n
+    order = rng_for(int(seed) - pos, "instance").permutation(n)
+    return int(order[pos])
 
 
 def in_partition(dr: dict, part: dict) -> bool:
