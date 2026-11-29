@@ -754,6 +754,15 @@ def test_recovery_constants_are_the_logged_rule():
     for fam in generator.FAMILIES:   # only a single transport / tilt right after a single lift
         plan = generator.make_plan(fam, 0, st)
         assert [generator.recoverable(plan, i) for i in range(len(plan.stages))] == want[fam], fam
+    # hand-made plans: the stage right before must be a lift alone (no family has these today)
+    one = lambda *names: generator.Stage(params={n: {} for n in names}, weights={})   # noqa: E731
+    for names, expect in (((("push",), ("transport",)), [None, None]),
+                          ((("lift", "tilt"), ("transport",)), [None, None]),
+                          ((("lift",), ("transport",), ("tilt",)), [None, "transport", None]),
+                          ((("lift",), ("press",)), [None, None]),
+                          ((("transport",), ("lift",), ("tilt",)), [None, None, "tilt"])):
+        plan = generator.Plan(family="x", stages=[one(*n) for n in names], instruction="")
+        assert [generator.recoverable(plan, i) for i in range(len(names))] == expect, names
     assert _raises(ValueError, _run, "train", 0, "lift", hold_loss_steps=0)
     assert _raises(ValueError, _run, "train", 0, "lift", max_recoveries=-1)
 
