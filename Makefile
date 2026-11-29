@@ -79,6 +79,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaac.harvest isaac.eval isaac.brain isaac.test \
         isaaclab.build isaaclab.check isaaclab.train isaaclab.eval isaaclab.test isaaclab.shell \
         isaaclab.z1.test isaaclab.z1.reach \
+        isaaclab.ik.test isaaclab.ik.check isaaclab.ik.track \
         isaaclab.prim.test isaaclab.prim.check isaaclab.prim.train isaaclab.prim.eval isaaclab.prim.track \
         isaaclab.force.test isaaclab.force.check isaaclab.force.track \
         isaaclab.pour.test isaaclab.pour.track \
@@ -406,6 +407,21 @@ isaaclab.z1.reach: ## Z1 + gripper diff-IK reach check (GPU): scripted reach to 
 # Synergy primitive envs (Pilot A): Franka transport / tilt of a held object, task-space action.
 # PRIM=transport|tilt. They run from the TREE (no image rebuild after an edit).
 PRIM ?= transport
+
+# Franka IK check: the stock differential-IK term against the corrected one (isaaclab/ik_*.py,
+# isaaclab/franka_ik_check.py). The confirmation rule is in isaaclab/ik_lab.py.
+isaaclab.ik.test: ## Offline IK checks (no GPU): the check's cases, metrics and confirmation rule, wrapper + tracking argv — host, then ik_actions.offset_jacobian vs a numerical TCP Jacobian (non-identity body orientation), the refusal of a rotated offset and the stock scene's config in the image on the TREE
+	python3 isaaclab/test_ik_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_ik_offline.py --require-isaaclab
+
+isaaclab.ik.check: ## Franka IK check (GPU, one job, two runs): stock DifferentialInverseKinematicsAction vs ik_actions.TcpDifferentialIKAction on Isaac-Lift-Cube-Franka-IK-Rel-v0 in free space, same start joints and commands (5 hand poses x 16 commands, open and closed loop), each Jacobian against a numerical TCP Jacobian; prints FRANKA_IK_VERDICT — ARGS="[--seed 0] [--label check] [--terms stock,corrected]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/franka_ik_check.sh $(ARGS)
+
+isaaclab.ik.track: ## Log one finished Franka IK check pair (logs/franka_ik_check_<label>_{stock,corrected}.log) to MLflow synergy/w1/franka-ik-check: git commit, seed, both terms' numbers, the verdict, summary + path artifacts — ARGS="[--label check] [--task-id t_x] [--print]"
+	@python3 scripts/franka_ik_track.py $(ARGS)
 
 isaaclab.prim.test: ## Offline primitive-env checks (no GPU): vectorised transport/tilt scorer vs synergy.primitives, tolerance pins, DR partition, wrapper argv — host, then the Isaac Lab configs + torch in the image on the TREE
 	python3 isaaclab/test_primitive_envs_offline.py

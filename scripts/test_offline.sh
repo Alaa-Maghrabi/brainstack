@@ -23,6 +23,9 @@
 #               fixtures) + in brainstack-isaaclab on the TREE (fixture rewards on torch)
 #   z1          isaaclab/test_z1_offline.py on the host (Z1 + gripper facts, IK contract,
 #               wrapper) + in brainstack-isaaclab on the TREE (Isaac Lab configs, gym id)
+#   ik          isaaclab/test_ik_offline.py on the host (Franka IK check cases, metrics,
+#               confirmation rule, wrapper, tracking) + in brainstack-isaaclab on the TREE
+#               (offset Jacobian vs a numerical TCP Jacobian, rotated offset refused)
 #   primitive   isaaclab/test_primitive_envs_offline.py on the host (transport / tilt scorer vs
 #               synergy.primitives, tolerance pins, DR partition, wrapper) + in
 #               brainstack-isaaclab on the TREE (Isaac Lab configs, torch scorer, rollout)
@@ -351,6 +354,33 @@ elif z1i_out="$(timeout 600 docker run --rm --platform linux/amd64 \
 else
     fail "z1: test_z1_offline.py in-image failed or skipped cases in $ISAACLAB_IMAGE"
     printf '%s\n' "$z1i_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3e2. ik — the shared differential-IK term and the Franka IK check (isaaclab/ik_actions.py,
+#     ik_lab.py, franka_ik_check.py): the check's cases, metrics and confirmation rule,
+#     scripts/franka_ik_check.sh argv and refusals, the tracking argv (host, numpy); then
+#     offset_jacobian against a numerical TCP Jacobian with a non-identity body orientation,
+#     the refusal of a rotated offset, and the stock Franka IK scene's config, on the TREE in
+#     brainstack-isaaclab (no Kit). The in-image half SKIPs without the image.
+# --------------------------------------------------------------------------- #
+if ik_out="$(timeout 300 python3 isaaclab/test_ik_offline.py 2>&1)"; then
+    pass "ik: test_ik_offline.py (host) ok — $(suite_summary "$ik_out")"
+else
+    fail "ik: test_ik_offline.py (host) failed"
+    printf '%s\n' "$ik_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "ik: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — offset Jacobian on torch"
+elif iki_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro" \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/isaaclab/test_ik_offline.py --require-isaaclab 2>&1)" \
+     && printf '%s\n' "$iki_out" | grep -q '^ik offline: all checks passed$'; then
+    pass "ik: test_ik_offline.py in-image (offset Jacobian, stock scene config) ok — $(suite_summary "$iki_out")"
+else
+    fail "ik: test_ik_offline.py in-image failed in $ISAACLAB_IMAGE"
+    printf '%s\n' "$iki_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #
