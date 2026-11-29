@@ -19,6 +19,11 @@ One Kit boot, one env build (`force_env.ForceCheckEnvCfg`), then:
               and the step at which it settles
   4. impact   one press that arrives at a constant 10 cm/s instead of slowing down: the
               first-contact spike a careless approach produces
+  5. reset    while every env presses: `env.reset()`, and a time-out of half the envs inside
+              `env.step()` (the training auto-reset). Right after either, `normal_force`, its
+              history and the policy observation must read 0 for the reset envs (not the last
+              episode's force, which the raw sensor still holds), and the envs that were not
+              reset must read what their sensors say
 
 Edge cases measured on the way: the two-finger sensor has no force matrix (unfiltered), the
 net force of one finger holds the other finger's push (contact with the robot's own links),
@@ -54,6 +59,8 @@ PRESS_STEPS = 200  # 4 s at 50 Hz
 APPROACH_CAP = 0.02  # m: cap on the commanded offset per step (~10 cm/s)
 MAX_DROT = 0.3  # rad
 TOOL_DOWN_XYZW = (1.0, 0.0, 0.0, 0.0)  # hand z = world -z, hand x = world x
+RESET_DEPTH = 0.003  # m: the press held while the reset paths are probed (11 N, settles)
+RESET_PRESS_STEPS = 100
 
 
 def _parse():
@@ -352,6 +359,77 @@ def _run(env_cfg, args, t0: float) -> int:
             wrong_link = max(wrong_link, float(np.abs(a["hand"]).max()))
         stats["press"] = press
 
+        # ---- 5. both reset paths while every env presses
+        normal = torch.tensor(force.SURFACE_NORMAL, device=dev)
+
+        def press_down(seed: int):
+            approach(seed)
+            target = z_touch - RESET_DEPTH
+            for _ in range(RESET_PRESS_STEPS):
+                step(action(target, APPROACH_CAP))
+            return target
+
+        def reading(obs) -> dict:
+            """Per env: the helper, its history, the policy observation, and the sensors' own
+            history buffer, newest sample (NOT through the helper's just-reset mask: the
+            buffer Isaac Lab's reset leaves untouched)."""
+            raw = sum(
+                force.contact_force_w(sensors[k].data, history=True)[:, 0]
+                for k in force.PRESS_SENSORS
+            )
+            return {
+                "helper": force.normal_force(env, require_filtered=True),
+                "history": force.normal_force_history(env, require_filtered=True).abs().amax(-1),
+                "obs": obs["policy"][:, -1],  # the group's last term (force_env.PolicyCfg)
+                "raw": (raw * normal).sum(-1),
+            }
+
+        def top(x) -> float:
+            return round(float(x.abs().max()), 6) if x.numel() else 0.0
+
+        press_down(args.seed + 100)
+        before = reading(env.observation_manager.compute())
+        obs, _ = env.reset(seed=args.seed + 101)
+        after = reading(obs)
+        reset = {
+            "depth_m": RESET_DEPTH,
+            "explicit": {
+                "force_before_n_min": round(float(before["helper"].min()), 4),
+                "helper_abs_max_n": top(after["helper"]),
+                "history_abs_max_n": top(after["history"]),
+                "obs_abs_max_n": top(after["obs"]),
+                "raw_history_abs_max_n": top(after["raw"]),
+            },
+        }
+
+        target = press_down(args.seed + 102)
+        before = reading(env.observation_manager.compute())
+        hit = torch.arange(n, device=dev) % 2 == 0  # every other env times out
+        env.episode_length_buf[hit] = env.max_episode_length
+        obs, _, _, truncated, _ = env.step(action(target, APPROACH_CAP))
+        after = reading(obs)
+        reset["auto"] = {
+            "reset_envs": int(hit.sum()),
+            "truncated_matches": bool((truncated == hit).all()),
+            "force_before_n_min": round(float(before["helper"].min()), 4),
+            "helper_abs_max_n": top(after["helper"][hit]),
+            "history_abs_max_n": top(after["history"][hit]),
+            "obs_abs_max_n": top(after["obs"][hit]),
+            "raw_history_abs_max_n": top(after["raw"][hit]),
+            # the envs that were NOT reset: still pressing, and the helper is their sensor
+            "others_force_n_min": round(float(after["helper"][~hit].min()), 4) if n > 1 else None,
+            "others_helper_minus_raw_abs_max_n": top((after["helper"] - after["raw"])[~hit]),
+            "others_obs_minus_helper_abs_max_n": top((after["obs"] - after["helper"])[~hit]),
+            "others_change_abs_max_n": top((after["helper"] - before["helper"])[~hit]),
+        }
+        obs, _, _, _, _ = env.step(action(target, APPROACH_CAP))
+        later = reading(obs)
+        # one step later the mask is off again: the helper is the sensor in every env
+        reset["auto"]["helper_minus_raw_one_step_later_abs_max_n"] = top(
+            later["helper"] - later["raw"]
+        )
+        stats["reset"] = reset
+
     stats["wrong_link_max_n"] = round(wrong_link, 6)
     stats["finite"] = finite and all(
         bool(np.isfinite(v).all()) for tr in traces.values() for v in tr.values()
@@ -393,6 +471,21 @@ def _run(env_cfg, args, t0: float) -> int:
             f"std physics {p['std_physics_rate_n']['max']:.4f} / env {p['std_env_rate_last_n']['max']:.4f} N, "
             f"peak {p['peak_n']['max']:.3f} N, settles {p['settle_env_steps_after_contact']['max']} env steps "
             f"after contact, contact {p['envs_in_contact']}/{n}, settled {p['settled_envs']}/{n}",
+            flush=True,
+        )
+    for path, r in stats["reset"].items():
+        if path == "depth_m":
+            continue
+        print(
+            f"FORCE_CHECK_RESET: {path}: pressing >= {r['force_before_n_min']:.3f} N before; right "
+            f"after, in the reset envs: helper {r['helper_abs_max_n']} N, history "
+            f"{r['history_abs_max_n']} N, observation {r['obs_abs_max_n']} N (the sensor's own "
+            f"history buffer still holds up to {r['raw_history_abs_max_n']} N)"
+            + (
+                f"; the {n - r['reset_envs']} other envs read >= {r['others_force_n_min']} N"
+                if path == "auto"
+                else ""
+            ),
             flush=True,
         )
     if problems:
@@ -513,6 +606,10 @@ def _tracking(stats: dict) -> dict:
         metrics[f"{k}_settle_physics_steps"] = p["settle_physics_steps_after_contact"]["max"]
         metrics[f"{k}_settled_envs"] = p["settled_envs"]
         metrics[f"{k}_self_contact_n"] = p["self_contact_per_finger_n"]["max"]
+    for path in ("explicit", "auto"):
+        for key, value in stats["reset"][path].items():
+            if value is not None:
+                metrics[f"reset_{path}_{key}"] = float(value)
     if "force_range_n" in stats:
         metrics["force_range_min_n"], metrics["force_range_max_n"] = stats["force_range_n"]
         metrics["noise_std_physics_n_max"] = stats["noise_std_n_max"]["physics_rate"]

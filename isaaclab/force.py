@@ -25,6 +25,16 @@ Limits of the sensor that decide where it must sit (isaaclab/README.md "Contact 
     object. Pass `require_filtered=True` where that must not happen silently.
   * the buffers refresh when `.data` is read (lazy), so a history at the physics rate needs
     `scene.lazy_sensor_update = False` and `history_length = decimation`.
+  * a RESET does not empty the per-partner HISTORY. `ContactSensor.reset` of Isaac Lab
+    v3.0.0-beta2.patch1 zeroes `net_forces_w`, `net_forces_w_history` and `force_matrix_w`,
+    but not `force_matrix_w_history` (it is not among the reset kernel's arrays), and the
+    sensor does not read PhysX again until the env has stepped (PhysX still holds the old
+    contacts). A filtered sensor's history is what `normal_force` reads, so after
+    `env.reset()` and after the auto-reset inside `env.step()` a just-reset env returned the
+    PREVIOUS episode's force for one observation (found by t_99625caa: 10.7 N with the TCP
+    23 cm above the plate). `just_reset` finds those envs by the sensors' own clock and
+    `contact_force` / `friction_force` / `normal_force_history` / `normal_force` /
+    `normal_force_obs` return 0 for them; the other envs are untouched (t_33d4a51c).
 """
 
 from __future__ import annotations
@@ -86,6 +96,8 @@ DEPTHS = (0.0005, 0.001, 0.002, 0.005, 0.010)
 MIN_DEPTHS = 3
 MIN_MASSES = 2
 WRONG_LINK_MAX = 1.0e-3  # N: a sensor on a body that touches nothing must read this or less
+RESET_FORCE_TOL = 1.0e-6  # N: what the helper may read for an env that was just reset
+PRESSING_MIN = 1.0  # N: "the fingers were pressing" when a reset path is probed
 MULTI_BODY_CHARS = ".*[]()|+?"
 
 
@@ -159,6 +171,93 @@ def _sensor_data(env, name: str, require_filtered: bool):
     return data
 
 
+def _plain(x):
+    """A warp array / ProxyArray as a torch tensor; numpy and torch pass through."""
+    x = _t(x)
+    if type(x).__module__.split(".")[0] == "warp":
+        import warp as wp
+
+        return wp.to_torch(x)
+    return x
+
+
+def just_reset(env, sensor_names=PRESS_SENSORS):
+    """(N,) bool: envs that have taken NO physics step since their last reset, or None when
+    neither signal below exists (a bare mock).
+
+    The signal is the sensors' own clock: `SensorBase.reset` sets `_timestamp` to 0 for the
+    reset envs and every physics step adds dt to it, so 0 = "reset, not stepped yet" (also
+    true before the very first step). Where a sensor has no such clock the env's
+    `episode_length_buf == 0` is used: the same envs at the points where a term can read
+    (after `env.reset()`, and in the observation that follows an auto-reset)."""
+    mask = None
+    for name in sensor_names:
+        stamp = getattr(env.scene.sensors[name], "_timestamp", None)
+        if stamp is None:
+            continue
+        fresh = _plain(stamp) <= 0
+        mask = fresh if mask is None else mask | fresh
+    if mask is None:
+        steps = getattr(env, "episode_length_buf", None)
+        if steps is not None:
+            mask = _plain(steps) == 0
+    return mask
+
+
+def _zero_rows(x, mask):
+    """`x` (N, ...) with the rows of `mask` (N,) set to 0."""
+    if mask is None:
+        return x
+    if _is_torch(x):
+        import torch
+
+        mask = torch.as_tensor(mask, device=x.device, dtype=torch.bool)
+        return torch.where(mask.reshape(-1, *[1] * (x.ndim - 1)), torch.zeros_like(x), x)
+    import numpy as np
+
+    mask = mask.cpu().numpy() if _is_torch(mask) else np.asarray(mask)
+    return np.where(mask.astype(bool).reshape(-1, *[1] * (x.ndim - 1)), 0, x).astype(x.dtype)
+
+
+def _summed_force(env, sensor_names, require_filtered: bool, history: bool):
+    """Force on all named sensors' bodies together, world frame, 0 for just-reset envs."""
+    total = None
+    for name in sensor_names:
+        force = contact_force_w(_sensor_data(env, name, require_filtered), history=history)
+        total = force if total is None else total + force
+    if total is None:
+        raise ValueError("no sensor named")
+    return _zero_rows(total, just_reset(env, sensor_names))
+
+
+def contact_force(env, sensor_names=PRESS_SENSORS, require_filtered: bool = False):
+    """(N, 3) contact force (N, world frame) the surface puts on the named sensors' bodies at
+    the newest physics step. PhysX reports the NORMAL part of a contact here: while the
+    fingertips slide this vector stays along the surface normal (measured, t_33d4a51c). The
+    friction part is `friction_force`. 0 for just-reset envs."""
+    return _summed_force(env, sensor_names, require_filtered, history=False)
+
+
+def friction_force(env, sensor_names=PRESS_SENSORS):
+    """(N, 3) friction force (N, world frame) the filter bodies put on the named sensors'
+    bodies at the newest physics step. Needs sensors built with `track_friction_forces=True`
+    (`contact_sensor_cfg`); raises otherwise. 0 for just-reset envs."""
+    total = None
+    for name in sensor_names:
+        data = _sensor_data(env, name, require_filtered=True)
+        friction = getattr(data, "friction_forces_w", None)
+        if friction is None:
+            raise ValueError(
+                f"sensor {name!r} does not track friction forces: build it with "
+                "contact_sensor_cfg(..., track_friction_forces=True)"
+            )
+        friction = _t(friction).sum(-2).sum(-2)  # (N, B, M, 3)
+        total = friction if total is None else total + friction
+    if total is None:
+        raise ValueError("no sensor named")
+    return _zero_rows(total, just_reset(env, sensor_names))
+
+
 def normal_force_history(
     env,
     surface_normal=SURFACE_NORMAL,
@@ -166,13 +265,9 @@ def normal_force_history(
     require_filtered: bool = False,
 ):
     """(N, T) normal force (N) at each stored physics step, index 0 = the newest. T is the
-    sensors' `history_length` (1 when it is 0). All named sensors need the same T."""
-    total = None
-    for name in sensor_names:
-        force = contact_force_w(_sensor_data(env, name, require_filtered), history=True)
-        total = force if total is None else total + force
-    if total is None:
-        raise ValueError("no sensor named")
+    sensors' `history_length` (1 when it is 0). All named sensors need the same T. An env
+    that was reset and has not stepped since reads 0 at every index (module docstring)."""
+    total = _summed_force(env, sensor_names, require_filtered, history=True)
     normal = _unit(surface_normal, total)
     if normal.ndim == 2:
         normal = normal[:, None, :]
@@ -198,7 +293,8 @@ def normal_force(
     "force stayed above x" check wants, "max" what a spike guard wants.
 
     Not clamped: a value below zero cannot come from a contact with the surface, so with a
-    filtered sensor it does not occur; with an unfiltered one it means another body pushes."""
+    filtered sensor it does not occur; with an unfiltered one it means another body pushes.
+    0 for an env that was reset and has not taken a physics step since (`just_reset`)."""
     history = normal_force_history(env, surface_normal, sensor_names, require_filtered)
     if reduce == "last":
         return history[:, 0]
@@ -226,9 +322,22 @@ def is_multi_body(prim: str) -> bool:
     return any(c in prim.rsplit("/", 1)[-1] for c in MULTI_BODY_CHARS)
 
 
-def contact_sensor_cfg(prim: str, filters=(), history_length: int = 2, update_period: float = 0.0):
+FRICTION_CONTACTS_PER_BODY = 8  # contact patches kept per sensor body when friction is tracked
+
+
+def contact_sensor_cfg(
+    prim: str,
+    filters=(),
+    history_length: int = 2,
+    update_period: float = 0.0,
+    track_friction_forces: bool = False,
+):
     """`ContactSensorCfg` on `{ENV_REGEX_NS}/<prim>` filtered against `{ENV_REGEX_NS}/<f>`.
-    Refuses a filtered multi-body sensor: PhysX filters one sensor body per env only."""
+    Refuses a filtered multi-body sensor: PhysX filters one sensor body per env only.
+    `track_friction_forces` adds `data.friction_forces_w` (per filter body; needs filters):
+    the tangential force the wipe's push works against (`friction_force`)."""
+    if track_friction_forces and not filters:
+        raise ValueError(f"{prim!r}: friction forces are reported per filter body; give filters")
     if filters and is_multi_body(prim):
         raise ValueError(
             f"{prim!r} can match several bodies per env and has filters {tuple(filters)}: "
@@ -236,12 +345,16 @@ def contact_sensor_cfg(prim: str, filters=(), history_length: int = 2, update_pe
         )
     from isaaclab.sensors.contact_sensor.contact_sensor_cfg import ContactSensorCfg
 
-    return ContactSensorCfg(
+    cfg = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/" + prim,
         filter_prim_paths_expr=["{ENV_REGEX_NS}/" + f for f in filters],
         history_length=history_length,
         update_period=update_period,
     )
+    if track_friction_forces:
+        cfg.track_friction_forces = True
+        cfg.max_contact_data_count_per_prim = FRICTION_CONTACTS_PER_BODY
+    return cfg
 
 
 # --------------------------------------------------------------------------- #
@@ -308,7 +421,7 @@ def static_result(mean_force, std_force, mass: float, gravity: float, tol: float
 def evaluate_check(stats: dict) -> list[str]:
     """Failed criteria of a `force_check.py` run (empty = pass). Keys: device, finite,
     static {name: static_result}, press [{depth_m, envs_in_contact, num_envs, settled_envs}],
-    wrong_link_max_n, multi_body_filtered."""
+    wrong_link_max_n, multi_body_filtered, reset {explicit, auto}."""
     problems = []
     if not str(stats.get("device", "")).startswith("cuda"):
         problems.append(f"env device {stats.get('device')!r} is not a GPU")
@@ -333,4 +446,35 @@ def evaluate_check(stats: dict) -> list[str]:
         problems.append(f"the sensor on the hand reads {wrong} N: the hand touches the plate")
     if stats.get("multi_body_filtered") is not False:
         problems.append("the multi-body finger sensor reports a force matrix (expected None)")
+    problems += reset_problems(stats.get("reset") or {})
+    return problems
+
+
+def reset_problems(reset: dict) -> list[str]:
+    """Failed criteria of the reset phase: after `env.reset()` (`explicit`) and after the
+    auto-reset inside `env.step()` (`auto`), while pressing, the helper, its history and the
+    policy observation read 0 in the reset envs, and the other envs read their sensors."""
+    problems = []
+    for path in ("explicit", "auto"):
+        r = reset.get(path) or {}
+        before = r.get("force_before_n_min")
+        if before is None or not before >= PRESSING_MIN:
+            problems.append(f"reset ({path}): the fingers were not pressing before it ({before} N)")
+        for key in ("helper_abs_max_n", "history_abs_max_n", "obs_abs_max_n"):
+            v = r.get(key)
+            if v is None or not v <= RESET_FORCE_TOL:
+                problems.append(
+                    f"reset ({path}): {key} = {v} right after the reset, expected 0 "
+                    "(the last episode's force)"
+                )
+    auto = reset.get("auto") or {}
+    if auto.get("truncated_matches") is not True:
+        problems.append("reset (auto): the envs that timed out are not the ones chosen")
+    others = auto.get("others_force_n_min")
+    if others is None or not others >= PRESSING_MIN:
+        problems.append(f"reset (auto): the envs that were NOT reset read {others} N, not pressing")
+    for key in ("others_helper_minus_raw_abs_max_n", "others_obs_minus_helper_abs_max_n"):
+        v = auto.get(key)
+        if v is None or not v <= RESET_FORCE_TOL:
+            problems.append(f"reset (auto): {key} = {v}: an env that was not reset changed")
     return problems

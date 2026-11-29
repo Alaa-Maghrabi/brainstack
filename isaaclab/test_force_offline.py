@@ -11,6 +11,9 @@ Host half (force.py, force_check.py's analysis, numpy; mocked sensor tensors):
     `require_filtered=True` refuses it
   * the surface normal: normalised, per env, tilted; zero or mis-shaped raises
   * the history: index 0 is the newest step; last / mean / min / max
+  * after a reset (the sensor's clock at 0, or `episode_length_buf` at 0) the force, its
+    history and the observation read 0 for THAT env only, until its first physics step
+  * the friction force of sensors that track it; a sensor that does not raises
   * a sensor on the wrong link (all zeros) gives zero; an unknown sensor raises
   * trace analysis: window std, first contact, settle step (spike first, never settled)
   * the static verdict is pinned at 5 % (4.9 % passes, 5.1 % fails) and the check's verdict
@@ -82,6 +85,22 @@ def sensor(net, matrix=None, wrap=True):
 
 def env_with(**sensors):
     return SimpleNamespace(scene=SimpleNamespace(sensors=sensors))
+
+
+def good_reset() -> dict:
+    after = {"helper_abs_max_n": 0.0, "history_abs_max_n": 0.0, "obs_abs_max_n": 0.0}
+    return {
+        "explicit": dict(after, force_before_n_min=11.2, raw_history_abs_max_n=11.3),
+        "auto": dict(
+            after,
+            force_before_n_min=11.2,
+            raw_history_abs_max_n=11.3,
+            truncated_matches=True,
+            others_force_n_min=11.1,
+            others_helper_minus_raw_abs_max_n=0.0,
+            others_obs_minus_helper_abs_max_n=0.0,
+        ),
+    }
 
 
 class NormalForceNumpy(unittest.TestCase):
@@ -184,6 +203,68 @@ class NormalForceNumpy(unittest.TestCase):
         obs = force.normal_force_obs(env, sensor_names=("s",))
         self.assertEqual(tuple(obs.shape), (2, 1))
 
+    # ---- the reset defect (t_33d4a51c): the raw buffers of a just-reset env still hold the
+    # previous episode's force until one physics step has run
+    def stale_env(self, stamps=None, steps=None, n=4):
+        """Every env's sensors report 5 N (2 + 3); `stamps` is the sensors' clock (0 = reset
+        and not stepped), `steps` the env's `episode_length_buf`."""
+        env = self.finger_env(n=n)
+        if stamps is not None:
+            for name in force.PRESS_SENSORS:
+                env.scene.sensors[name]._timestamp = self.A(stamps)
+        if steps is not None:
+            env.episode_length_buf = self.A(steps)
+        return env
+
+    def test_a_just_reset_env_reads_zero_until_its_first_physics_step(self):
+        env = self.stale_env(stamps=[0.0, 0.02, 0.0, 1.5])
+        self.assertEqual([bool(v) for v in force.just_reset(env)], [True, False, True, False])
+        self.close(force.normal_force(env), [0.0, 5.0, 0.0, 5.0])
+        for reduce in ("mean", "min", "max"):
+            self.close(force.normal_force(env, reduce=reduce), [0.0, 5.0, 0.0, 5.0])
+        hist = force.normal_force_history(env)
+        self.assertEqual(tuple(hist.shape), (4, 2))
+        self.close(hist, [[0.0, 0.0], [5.0, 5.0], [0.0, 0.0], [5.0, 5.0]])
+        self.close(force.normal_force_obs(env), [[0.0], [5.0], [0.0], [5.0]])
+        self.close(force.contact_force(env)[:, 2], [0.0, 5.0, 0.0, 5.0])
+        # the raw sensor data is untouched: the mask is the helper's
+        raw = force.contact_force_w(env.scene.sensors["contact_left"].data)
+        self.close(raw[:, 2], [2.0] * 4)
+        # one physics step later (the clock moved) the same env reads its sensor again
+        for name in force.PRESS_SENSORS:
+            env.scene.sensors[name]._timestamp = self.A([0.01, 0.03, 0.01, 1.51])
+        self.close(force.normal_force(env), [5.0] * 4)
+
+    def test_one_reset_sensor_is_enough_to_blank_the_env(self):
+        env = self.stale_env(stamps=[0.02] * 4)
+        env.scene.sensors["contact_right"]._timestamp = self.A([0.02, 0.0, 0.02, 0.02])
+        self.close(force.normal_force(env), [5.0, 0.0, 5.0, 5.0])
+        # a sensor that is not named does not decide
+        self.close(force.normal_force(env, sensor_names=("contact_left",)), [2.0] * 4)
+
+    def test_without_a_sensor_clock_the_episode_length_decides(self):
+        env = self.stale_env(steps=[0, 3, 0, 1])
+        self.assertEqual([bool(v) for v in force.just_reset(env)], [True, False, True, False])
+        self.close(force.normal_force(env), [0.0, 5.0, 0.0, 5.0])
+        # the sensors' clock wins when both exist (it is the one physics steps advance)
+        env = self.stale_env(stamps=[0.02] * 4, steps=[0, 0, 0, 0])
+        self.close(force.normal_force(env), [5.0] * 4)
+        # neither signal (a bare mock): nothing is masked
+        self.assertIsNone(force.just_reset(self.finger_env()))
+
+    def test_friction_force_needs_sensors_that_track_it(self):
+        env = self.stale_env(stamps=[0.02, 0.0, 0.02], n=3)
+        with self.assertRaisesRegex(ValueError, "track friction"):
+            force.friction_force(env)
+        fr = np.zeros((3, 1, 1, 3))
+        fr[..., 0] = -1.5
+        for name in force.PRESS_SENSORS:
+            env.scene.sensors[name].data.friction_forces_w = Proxy(self.A(fr))
+        got = force.friction_force(env)
+        self.assertEqual(tuple(got.shape), (3, 3))
+        self.close(got[:, 0], [-3.0, 0.0, -3.0])  # two fingers; the just-reset env reads 0
+        self.close(got[:, 2], [0.0, 0.0, 0.0])
+
 
 @unittest.skipUnless(HAVE_TORCH, "torch half needs the image")
 class NormalForceTorch(NormalForceNumpy):
@@ -265,7 +346,29 @@ class TraceAnalysis(unittest.TestCase):
             "press": press,
             "wrong_link_max_n": 0.0,
             "multi_body_filtered": False,
+            "reset": good_reset(),
         }
+
+    def test_verdict_names_the_reset_defect(self):
+        self.assertEqual(force.reset_problems(good_reset()), [])
+        cases = {
+            # what t_99625caa measured before the fix: 10.7 N right after either reset
+            "reset (explicit): helper_abs_max_n = 10.7": ("explicit", "helper_abs_max_n", 10.7),
+            "reset (auto): obs_abs_max_n = 10.7": ("auto", "obs_abs_max_n", 10.7),
+            "reset (auto): history_abs_max_n": ("auto", "history_abs_max_n", 0.5),
+            "were not pressing": ("explicit", "force_before_n_min", 0.0),
+            "not the ones chosen": ("auto", "truncated_matches", False),
+            "NOT reset read 0.0 N": ("auto", "others_force_n_min", 0.0),
+            "was not reset changed": ("auto", "others_helper_minus_raw_abs_max_n", 11.0),
+        }
+        for needle, (path, key, value) in cases.items():
+            stats = self.good_stats()
+            stats["reset"][path][key] = value
+            self.assertIn(needle, "; ".join(force.evaluate_check(stats)), needle)
+        stats = self.good_stats()
+        del stats["reset"]
+        self.assertIn("reset (explicit)", "; ".join(force.evaluate_check(stats)))
+        self.assertEqual((force.RESET_FORCE_TOL, force.PRESSING_MIN), (1e-6, 1.0))
 
     def test_verdict_names_each_failure(self):
         self.assertEqual(force.evaluate_check(self.good_stats()), [])
@@ -428,6 +531,7 @@ class CheckAnalysis(unittest.TestCase):
             "multi_body_filtered": False,
             "force_range_n": [2.0, 9.0],
             "noise_std_n_max": {"physics_rate": 0.0, "env_rate_last": 0.0, "env_rate_mean": 0.0},
+            "reset": good_reset(),
         }
         t = force_check._tracking(stats)
         self.assertEqual(t["status"], "passed")
@@ -437,6 +541,9 @@ class CheckAnalysis(unittest.TestCase):
         self.assertEqual(m["press_5mm_force_n"], 5.0)
         self.assertEqual(m["static_masses_within_tol"], 2)
         self.assertEqual((m["force_range_min_n"], m["force_range_max_n"]), (2.0, 9.0))
+        self.assertEqual(m["reset_explicit_helper_abs_max_n"], 0.0)
+        self.assertEqual(m["reset_auto_raw_history_abs_max_n"], 11.3)
+        self.assertEqual(m["reset_auto_truncated_matches"], 1.0)
         self.assertTrue(all("." not in k for k in m))
         self.assertFalse(any("band" in k for k in list(m) + list(t["params"])))
         stats["static"]["block_b"]["within_tol"] = False
