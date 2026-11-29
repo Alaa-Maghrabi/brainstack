@@ -16,12 +16,25 @@ or H3 evidence). Artifacts: the eval summary, the checkpoint and the run's param
 Refuses (exit 2) a pair of logs that is not ONE finished run: no PRIMITIVE_TRAIN_OK /
 PRIMITIVE_EVAL_OK, an eval of another checkpoint, another primitive, a split other than
 val, a reward other than handwritten. `--print` prints the argv instead of running it.
+
+    python3 scripts/primitive_track.py --primitive transport|tilt --off-axis
+                                       [--eval-log logs/primitive_offaxis_<p>.log] [--task-id t_x]
+
+logs ONE off-axis diagnostic run (`scripts/primitive.sh eval ... --off-axis`) of a saved
+teacher to `synergy/w1/franka-<primitive>-offaxis`: no training is read or implied. Tags:
+git commit, checkpoint sha256, device, reward, split, prereg, seed (the val block). Metrics:
+the val score and the `oa_object_*` (measured object motion) and `oa_action_*` (commanded arm
+action) statistics. Artifacts: the summary JSON and the per-episode `.npz`. Refuses (exit 2)
+a log without the diagnostic, a dirty or unknown commit, a split other than val, a checkpoint
+whose sha256 is not the one isaaclab/README.md lists, and a per-episode file that is missing,
+has another sha256 or does not reproduce the summary.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -36,6 +49,20 @@ STEPS_PER_ENV = 24  # LiftCubePPORunnerCfg.num_steps_per_env
 
 def experiment(primitive: str) -> str:
     return f"synergy/w1/franka-{primitive}-ref"
+
+
+def offaxis_experiment(primitive: str) -> str:
+    return f"synergy/w1/franka-{primitive}-offaxis"
+
+
+def _primitive_eval(repo: Path):
+    """isaaclab/primitive_eval.py (numpy only on the host): the summary and hash code."""
+    for path in (repo / "isaaclab", repo):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+    import primitive_eval
+
+    return primitive_eval
 
 
 class LogError(ValueError):
@@ -213,6 +240,112 @@ def track_argv(
     return argv
 
 
+def offaxis_argv(
+    primitive: str,
+    ev: dict,
+    task_id: str | None = None,
+    store: str | None = None,
+    repo: Path = REPO,
+    host_store: str | Path | None = None,
+) -> list[str]:
+    """The `scripts/track.sh log` argv of one finished off-axis diagnostic run.
+
+    `host_store` is where the container's /checkpoints lives on this host (the per-episode
+    file is re-read from there and must reproduce the summary)."""
+    pe = _primitive_eval(repo)
+    s, tags = ev["summary"], dict(ev["tracking"]["tags"])
+    if s["primitive"] != primitive:
+        raise LogError(f"the log is a {s['primitive']!r} run, not {primitive!r}")
+    if "off_axis" not in s or "off_axis_run" not in s:
+        raise LogError("the log has no off-axis diagnostic (run the eval with --off-axis)")
+    if s["split"] != "val":
+        raise LogError(f"the run used split {s['split']!r}: the diagnostic is tracked on val only")
+    if s["reward"] != REWARD:
+        raise LogError(
+            f"reward tag {s['reward']!r}: this experiment holds the {REWARD} reference only"
+        )
+    commit = ev["run"]["commit"]
+    if commit == "unknown" or commit.endswith("-dirty") or s.get("git_commit") != commit:
+        raise LogError(f"git commit {commit!r} / {s.get('git_commit')!r}: not one clean commit")
+    try:
+        listed = pe.readme_checkpoint_sha256(primitive, repo / "isaaclab" / "README.md")
+    except (ValueError, OSError) as exc:
+        raise LogError(str(exc)) from exc
+    if s.get("checkpoint_sha256") != listed:
+        raise LogError(
+            f"checkpoint sha256 {s.get('checkpoint_sha256')!r} is not the {primitive} reference "
+            f"teacher's in isaaclab/README.md ({listed})"
+        )
+    oa, run = s["off_axis"], s["off_axis_run"]
+    if oa["primitive"] != primitive or oa["episodes"] != s["episodes"]:
+        raise LogError("the off-axis summary is not of this run's episodes")
+    per_episode = run["per_episode_file"]
+    if not per_episode.startswith("/checkpoints/"):
+        raise LogError(f"per-episode file {per_episode!r} is not under /checkpoints")
+    host_file = (
+        Path(host_store or "/mnt/nas/checkpoints/brainstack") / per_episode[len("/checkpoints/") :]
+    )
+    try:
+        if pe.file_sha256(host_file) != run["per_episode_sha256"]:
+            raise LogError(f"{host_file} is not the per-episode file of this run (sha256 differs)")
+        if not pe.off_axis_reproduces(oa, pe.load_per_episode(host_file)):
+            raise LogError(f"{host_file} does not reproduce the off-axis summary")
+    except (OSError, KeyError, ValueError) as exc:
+        if isinstance(exc, LogError):
+            raise
+        raise LogError(f"per-episode file {host_file}: {type(exc).__name__}: {exc}") from exc
+
+    tags.update(eval_seed=str(s["seed"]), eval_git_commit=commit, teacher="reference-ppo")
+    if task_id:
+        tags["task_id"] = task_id
+    metrics = dict(ev["tracking"]["metrics"])
+    metrics.update(
+        eval_wall_s=ev["wall_s"],
+        gpu_hours=round(ev["wall_s"] / 3600.0, 4),
+        ever_success=s["ever_success"],
+        error_median=s["error_median"],
+        oa_action_readback_max_abs_diff=run["arm_action_readback_max_abs_diff"],
+    )
+    params = {
+        "checkpoint": s["checkpoint"],
+        "action": "tcp-delta-pose+gripper",
+        "actions": run["actions"],
+        "arm_action_scale": run["arm_action_scale"],
+        "arm_action_max_delta": run["arm_action_max_delta"],
+        "tolerance": s["tolerance"],
+        "error_unit": s["error_unit"],
+        "scored_at_step": s["scored_at_step"],
+        "off_axis_schema": oa["schema"],
+        "per_episode_sha256": run["per_episode_sha256"],
+        "object_frame": oa["object_motion"]["frame"],
+        "action_frame": oa["arm_action"]["frame"],
+    }
+    if store:
+        params["checkpoint_store"] = store
+    argv = [
+        "bash",
+        str(repo / "scripts" / "track.sh"),
+        "log",
+        "--experiment",
+        offaxis_experiment(primitive),
+        "--run-name",
+        f"offaxis-val-seed{s['seed']}" + (f"-{task_id}" if task_id else ""),
+        "--phase",
+        "S1",
+        "--status",
+        "finished",
+    ]
+    for k in sorted(tags):
+        argv += ["--tag", f"{k}={tags[k]}"]
+    for k in sorted(params):
+        argv += ["--param", f"{k}={params[k]}"]
+    for k in sorted(metrics):
+        argv += ["--metric", f"{k}={metrics[k]}"]
+    for artifact in (per_episode[: -len(".npz")] + ".json", per_episode):
+        argv += ["--artifact", artifact]
+    return argv
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--primitive", required=True, choices=PRIMITIVES)
@@ -221,7 +354,29 @@ def main(argv=None) -> int:
     ap.add_argument("--task-id")
     ap.add_argument("--store", help="where /checkpoints lives on the host (recorded as a param)")
     ap.add_argument("--print", action="store_true")
+    ap.add_argument(
+        "--off-axis",
+        action="store_true",
+        help="log an off-axis diagnostic run (logs/primitive_offaxis_<p>.log) instead",
+    )
     a = ap.parse_args(argv)
+    if a.off_axis:
+        log = Path(a.eval_log or REPO / "logs" / f"primitive_offaxis_{a.primitive}.log")
+        try:
+            cmd = offaxis_argv(
+                a.primitive,
+                read_eval(log.read_text(errors="replace")),
+                a.task_id,
+                a.store,
+                host_store=os.environ.get("NAS_CHECKPOINTS"),
+            )
+        except (LogError, OSError) as exc:
+            print(f"primitive track: refused — {exc}", file=sys.stderr)
+            return 2
+        if a.print:
+            print(json.dumps(cmd))
+            return 0
+        return subprocess.call(cmd)
     train_log = Path(a.train_log or REPO / "logs" / f"primitive_train_{a.primitive}.log")
     eval_log = Path(a.eval_log or REPO / "logs" / f"primitive_eval_{a.primitive}.log")
     try:

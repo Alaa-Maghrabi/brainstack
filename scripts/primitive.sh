@@ -22,8 +22,15 @@
 #   scripts/primitive.sh eval --primitive transport|tilt --checkpoint /checkpoints/...
 #                             [--episodes 4096] [--seed 1000000] [--reward handwritten]
 #                             [--out /checkpoints/....json] [--timeout SEC] [--dry-run]
+#                             [--checkpoint-sha256 HEX] [--off-axis]
 #       isaaclab/primitive_eval.py: the val protocol (seed block 1,000,000, last step before
 #       the time-out, Wilson 95% CI). PRIMITIVE_EVAL_OK = it ran; the score is the result.
+#       --checkpoint-sha256: the file must have this full sha256 or it is not loaded.
+#       --off-axis (opt-in diagnostic): also records the object's rotation / displacement
+#       from the episode start and the six bounded arm-action channels. The sha256 check is
+#       then mandatory (default: the reference teacher's in isaaclab/README.md). Summary ->
+#       offaxis_<ckpt>_seed<S>_n<N>.json + .npz (per-episode values) beside the checkpoint,
+#       log -> logs/primitive_offaxis_<primitive>.log; the plain eval's files are not touched.
 #
 # Runs from the TREE (isaaclab/, isaac/ and synergy/ bind-mounted read-only): no image
 # rebuild after an edit. Seeds of a test split are refused (exit 2).
@@ -37,7 +44,7 @@ cd "$repo_root"
 IMAGE="${ISAACLAB_IMAGE:-brainstack-isaaclab:latest}"
 NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
 
-usage() { sed -n '2,29p' "$0"; }
+usage() { sed -n '2,36p' "$0"; }
 
 mode="${1:-}"
 [[ $# -gt 0 ]] && shift
@@ -56,6 +63,8 @@ EPISODES=4096
 SEED=""
 REWARD="handwritten"
 OUT=""
+CKPT_SHA=""
+OFF_AXIS=0
 DRY_RUN=0
 case "$mode" in
     check) TIMEOUT="${PRIMITIVE_CHECK_TIMEOUT:-1800}" ;;
@@ -81,6 +90,12 @@ while [[ $# -gt 0 ]]; do
         --hold-steps|--label)
             [[ $mode == check ]] || { echo "unknown argument for $mode: $1" >&2; exit 2; }
             if [[ $1 == --label ]]; then LABEL="${2:-}"; else HOLD_STEPS="${2:-}"; fi; shift 2 ;;
+        --off-axis)
+            [[ $mode == eval ]] || { echo "unknown argument for $mode: $1" >&2; exit 2; }
+            OFF_AXIS=1; shift ;;
+        --checkpoint-sha256)
+            [[ $mode == eval ]] || { echo "unknown argument for $mode: $1" >&2; exit 2; }
+            CKPT_SHA="${2:-}"; shift 2 ;;
         --checkpoint|--episodes|--reward|--out)
             [[ $mode == eval ]] || { if [[ $mode == train ]]; then extra+=("$1"); shift; continue; fi
                                      echo "unknown argument for $mode: $1" >&2; exit 2; }
@@ -116,8 +131,17 @@ fi
 if [[ $mode == eval && $CHECKPOINT != /checkpoints/* ]]; then
     echo "--checkpoint must be a container path under /checkpoints (= \$NAS_CHECKPOINTS), got '$CHECKPOINT'" >&2; exit 2
 fi
+if [[ -n $CKPT_SHA && ! $CKPT_SHA =~ ^[0-9a-f]{64}$ ]]; then
+    echo "--checkpoint-sha256 must be the full sha256, 64 lower-case hex digits (got '$CKPT_SHA')" >&2; exit 2
+fi
+out_stem=eval
+log_tag="$mode"
+if [[ $OFF_AXIS -eq 1 ]]; then out_stem=offaxis; log_tag=offaxis; fi
 if [[ $mode == eval && -z $OUT ]]; then
-    OUT="$(dirname "$CHECKPOINT")/eval_$(basename "$CHECKPOINT" .pt)_seed${SEED}_n${EPISODES}.json"
+    OUT="$(dirname "$CHECKPOINT")/${out_stem}_$(basename "$CHECKPOINT" .pt)_seed${SEED}_n${EPISODES}.json"
+fi
+if [[ $mode == eval && $OUT != *.json ]]; then
+    echo "--out must end in .json (got '$OUT')" >&2; exit 2
 fi
 
 commit="$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
@@ -157,9 +181,12 @@ elif [[ $mode == eval ]]; then
     args+=("$IMAGE" "$TREE/isaaclab/primitive_eval.py" --headless --task "$TASK"
            --checkpoint "$CHECKPOINT" --episodes "$EPISODES" --seed "$SEED" --reward "$REWARD"
            --commit "$commit" --out "$OUT")
+    [[ -n $CKPT_SHA ]] && { args+=(--checkpoint-sha256 "$CKPT_SHA"); extra+=(--checkpoint-sha256 "$CKPT_SHA"); }
+    [[ $OFF_AXIS -eq 1 ]] && { args+=(--off-axis); extra+=(--off-axis); }
     marker="PRIMITIVE_EVAL_OK"
     echo "primitive eval: task=$TASK checkpoint=$CHECKPOINT episodes=$EPISODES seed=$SEED reward=$REWARD commit=$commit"
     echo "                summary -> $OUT"
+    [[ $OFF_AXIS -eq 1 ]] && echo "                off-axis diagnostic: per-episode values -> ${OUT%.json}.npz"
 else
     # train.py writes ./logs/rsl_rl/<experiment>/<timestamp>/ relative to the cwd, so the cwd
     # is the NFS run root. The stamp file makes "a checkpoint from THIS run" checkable.
@@ -195,7 +222,7 @@ if [[ ! -d "$NAS_CHECKPOINTS" ]]; then
 fi
 
 mkdir -p logs
-log="logs/primitive_${mode}_${PRIMITIVE}.log"
+log="logs/primitive_${log_tag}_${PRIMITIVE}.log"
 echo "log:   $log"
 t0=$(date +%s)
 timeout "$TIMEOUT" docker "${args[@]}" 2>&1 | tee "$log"

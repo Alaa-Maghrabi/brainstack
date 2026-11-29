@@ -12,6 +12,14 @@ Host half (primitive_eval.py + primitive_lab.py, numpy):
     `TOL["transport_pos"]` or `TOL["tilt_angle_deg"]` fails a test, and the scorer has no
     constant of its own
   * the aggregate: an early end is a failure, Wilson CI, only train / val seeds
+  * verdict lists are compared as arrays (mismatch count), so a broken `held` FAILS at once
+    instead of stalling in unittest's list diff
+  * the opt-in off-axis diagnostic on known trajectories: rotation from the start (world
+    frame, not the object's), off-axis tilt, displacement, units, an early end followed by
+    another episode's state, non-finite values; the per-episode file reproduces the summary;
+    without the flag the summary keys, tags, metrics and wrapper argv are the pinned ones
+  * the checkpoint's full sha256 is checked before anything is loaded (README row parser,
+    mismatch, missing file)
   * the randomisation stays inside the ID partition (never test_shift's)
   * the hold pose and the tilt range fit the Franka's joint limits
   * the GPU check's verdict logic names each failure
@@ -32,6 +40,8 @@ import json
 import math
 import subprocess
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -230,6 +240,19 @@ def vec_tilt(states, refs, axes, angles) -> list[bool]:
     ]
 
 
+def assert_same_verdicts(case: unittest.TestCase, got, ref, what: str = "") -> None:
+    """Two verdict lists are equal. Compared as arrays: `assertEqual` on two long lists that
+    differ in many places spends minutes in `difflib` building its message (t_b83b17fe)."""
+    got, ref = np.asarray(got, dtype=bool), np.asarray(ref, dtype=bool)
+    case.assertEqual(got.shape, ref.shape, what)
+    if not np.array_equal(got, ref):
+        wrong = np.flatnonzero(got != ref)
+        case.fail(
+            f"{what + ': ' if what else ''}{wrong.size} of {ref.size} verdicts differ from the "
+            f"reference (first rows {wrong[:10].tolist()})"
+        )
+
+
 def random_population(n: int, seed: int = 0):
     """States spread across both sides of every threshold of held / transport / tilt."""
     rng = np.random.default_rng(seed)
@@ -313,7 +336,7 @@ class TransportScorerTest(unittest.TestCase):
         pop = random_population(3000, seed=1)
         got = vec_transport([p[0] for p in pop], [p[2] for p in pop])
         ref = [ref_transport(p[0], p[2]) for p in pop]
-        self.assertEqual(got, ref)
+        assert_same_verdicts(self, got, ref, "transport")
         self.assertGreater(sum(ref), 100)  # both verdicts are well represented
         self.assertGreater(len(ref) - sum(ref), 100)
 
@@ -332,7 +355,7 @@ class TransportScorerTest(unittest.TestCase):
         for mutated in (0.028, 0.032, 0.05, 0.01):
             with mock.patch.dict(primitives.TOL, {"transport_pos": mutated}):
                 self.assertNotEqual(vec_transport(states, [TARGET] * len(cases)), expected, mutated)
-        self.assertEqual(vec_transport(states, [TARGET] * len(cases)), expected)
+        assert_same_verdicts(self, vec_transport(states, [TARGET] * len(cases)), expected)
 
     def test_mutating_the_held_tolerance_changes_the_verdicts(self):
         cases = transport_cases()
@@ -375,7 +398,7 @@ class TiltScorerTest(unittest.TestCase):
             [p[0] for p in pop], [p[1] for p in pop], [p[3] for p in pop], [p[4] for p in pop]
         )
         ref = [ref_tilt(p[0], p[1], p[3], p[4]) for p in pop]
-        self.assertEqual(got, ref)
+        assert_same_verdicts(self, got, ref, "tilt")
         self.assertGreater(sum(ref), 100)
         self.assertGreater(len(ref) - sum(ref), 100)
 
@@ -411,7 +434,7 @@ class TiltScorerTest(unittest.TestCase):
         for mutated in (9.8, 10.2, 15.0, 5.0):
             with mock.patch.dict(primitives.TOL, {"tilt_angle_deg": mutated}):
                 self.assertNotEqual(self._run(cases)[0], expected, mutated)
-        self.assertEqual(self._run(cases)[0], expected)
+        assert_same_verdicts(self, self._run(cases)[0], expected)
 
     def test_dispatch_matches_the_named_functions(self):
         cases = tilt_cases()
@@ -430,6 +453,484 @@ class TiltScorerTest(unittest.TestCase):
         )
         with self.assertRaises(KeyError):
             pe.success("press", b, params, ref_quat)
+
+
+class VerdictComparisonTest(unittest.TestCase):
+    """A wrong `held` must FAIL the suite quickly, not hang it (t_b83b17fe OPEN 1)."""
+
+    def test_held_without_its_distance_check_fails_fast_with_a_count(self):
+        import time
+
+        def held_without_distance(state):
+            width = state["gripper_width"]
+            return (
+                state["gripper_closed"]
+                & (width >= primitives.MIN_GRASP_WIDTH)
+                & (width <= state["object_width"] + primitives.GRASP_WIDTH_SLACK)
+            )
+
+        pop = random_population(3000, seed=1)
+        ref = [ref_transport(p[0], p[2]) for p in pop]
+        t0 = time.monotonic()
+        with mock.patch.object(pe, "held", held_without_distance):
+            got = vec_transport([p[0] for p in pop], [p[2] for p in pop])
+            with self.assertRaisesRegex(AssertionError, r"\d+ of 3000 verdicts differ"):
+                assert_same_verdicts(self, got, ref, "transport")
+        self.assertLess(time.monotonic() - t0, 10.0)
+        self.assertGreater(sum(g != r for g, r in zip(got, ref, strict=True)), 50)
+
+    def test_no_long_list_goes_through_assertEqual(self):
+        # the two population tests and the mutation tests compare through the helper
+        text = Path(__file__).read_text()
+        for bad in (
+            "self.assertEqual(got, ref)",
+            "self.assertEqual(self._run(cases)[0], expected)",
+        ):
+            self.assertEqual(text.count(bad), 1, bad)  # only this line itself
+
+
+# --------------------------------------------------------------------------- #
+# The opt-in off-axis diagnostic on trajectories whose numbers are written down.
+# --------------------------------------------------------------------------- #
+PERP3 = (-AXIS[1], AXIS[0], 0.0)
+Z3 = (0.0, 0.0, 1.0)
+
+
+def rotated(ref_quat, rotvec):
+    """`ref_quat` followed by ONE world-frame rotation `rotvec` (left-multiplied)."""
+    return primitives.quat_mul(
+        primitives.quat_from_rotvec(np.asarray(rotvec, dtype=float)),
+        np.asarray(ref_quat, dtype=float),
+    )
+
+
+def tilt_rotvec3(on: float, perp: float, yaw: float) -> np.ndarray:
+    return on * np.array(AXIS3) + perp * np.array(PERP3) + yaw * np.array(Z3)
+
+
+# 5 envs x 3 control steps of a TILT episode. Per env and step: (on-axis, perpendicular, yaw)
+# rotation components in rad and the displacement in m.
+#   env 0, 3, 4  clean, full length
+#   env 1        ends early AT step 2: steps 2 and 3 show another episode (a far-away object)
+#   env 2        a NaN orientation at step 2 only
+OFFAXIS_ROT = [
+    [(0.20, 0.01, 0.00), (0.50, 0.05, -0.03), (0.78, 0.02, 0.04)],
+    [(0.10, 0.02, 0.01), (0.00, 1.00, 1.00), (0.00, 1.20, -1.10)],
+    [(0.30, 0.00, 0.00), None, (0.70, 0.01, 0.01)],
+    [(0.25, -0.04, 0.02), (0.55, -0.08, 0.06), (0.60, -0.03, 0.01)],
+    [(0.15, 0.00, -0.01), (0.40, 0.00, -0.02), (0.52, 0.00, -0.05)],
+]
+OFFAXIS_DISP = [
+    [(0.010, 0.000, 0.000), (0.000, -0.030, 0.000), (0.002, 0.001, -0.004)],
+    [(0.001, 0.001, 0.001), (0.500, 0.500, 0.000), (0.500, -0.500, 0.200)],
+    [(0.000, 0.000, 0.002), (0.000, 0.000, 0.004), (0.000, 0.000, 0.006)],
+    [(0.000, 0.006, 0.000), (0.000, 0.012, 0.000), (-0.020, 0.008, 0.000)],
+    [(0.003, 0.000, 0.000), (0.004, 0.000, 0.000), (0.005, 0.000, 0.001)],
+]
+OFFAXIS_EARLY = [(False, False, False, False, False), (False, True, False, False, False)]
+OFFAXIS_EARLY.append(OFFAXIS_EARLY[1])  # the flag latches
+# the bounded arm action of each step, [dx dy dz | rx ry rz] (m, rad per control step)
+OFFAXIS_ACT_ENV0 = [
+    (0.01, -0.02, 0.00, 0.10, 0.00, 0.00),
+    (0.15, 0.00, 0.00, 0.00, 0.00, -0.60),  # dx and rz on the env's bound
+    (0.00, 0.00, 0.03, 0.00, 0.20, 0.00),
+]
+OFFAXIS_REF_POS = np.array(
+    [[0.5, 0.0, 0.25], [0.45, 0.1, 0.2], [0.55, -0.1, 0.3]] + [[0.5, 0.05, 0.22]] * 2
+)
+
+
+def offaxis_tilt_run(xp=None, nan_action_env: int | None = None):
+    """The table above through `pe.OffAxis`; returns the per-episode columns."""
+    n = len(OFFAXIS_ROT)
+    conv = (lambda a: a) if xp is None else xp
+    ref_quat = np.array([REF_QUAT] * n)
+    params = np.array([[AXIS[0], AXIS[1], math.radians(45.0)]] * n)
+    action = {"now": None}
+    obs = pe.OffAxis(
+        "tilt",
+        conv(OFFAXIS_REF_POS.copy()),
+        conv(ref_quat),
+        conv(params),
+        lambda: action["now"],
+        max_delta=lab.ARM_MAX_DELTA,
+    )
+    for t in range(3):
+        quat, pos = [], []
+        for i in range(n):
+            rv = OFFAXIS_ROT[i][t]
+            quat.append(np.full(4, np.nan) if rv is None else rotated(REF_QUAT, tilt_rotvec3(*rv)))
+            pos.append(OFFAXIS_REF_POS[i] + np.array(OFFAXIS_DISP[i][t]))
+        act = np.zeros((n, 6))
+        act[0] = OFFAXIS_ACT_ENV0[t]
+        act[1] = 0.1 if t == 0 else 9.0  # after its early end: another episode's actions
+        act[3] = (0.02, 0.0, 0.0, 0.0, 0.0, 0.05)
+        if nan_action_env is not None and t == 1:
+            act[nan_action_env, 4] = np.inf
+        action["now"] = conv(act)
+        obs(
+            {"obj_pos": conv(np.array(pos)), "obj_quat": conv(np.array(quat))},
+            conv(np.array(OFFAXIS_EARLY[t])),
+        )
+    result = {
+        "success": conv(np.array([True, False, True, True, False])),
+        "early": conv(np.array(OFFAXIS_EARLY[2])),
+        "held": conv(np.array([True, False, True, True, True])),
+        "error": conv(np.array([0.01, 0.5, 0.1, 0.02, 0.3])),
+    }
+    return obs.per_episode(result)
+
+
+class OffAxisDiagnosticTest(unittest.TestCase):
+    def test_transport_rotation_is_from_the_start_in_the_world_frame(self):
+        # start upside down (REF_QUAT). Env 0 turns about WORLD +z by 0.1, 0.4, then back to
+        # 0.2 rad; env 1 turns about the OBJECT's own z by 0.3, which upside down is world -z;
+        # env 2 does not rotate at all (and moves, which transport does not report here).
+        steps = [(0.1, 0.3), (0.4, 0.3), (0.2, 0.3)]
+        ref = np.array([REF_QUAT] * 3)
+        obs = pe.OffAxis(
+            "transport", np.zeros((3, 3)), ref, np.zeros((3, 3)), lambda: np.zeros((3, 6))
+        )
+        for world_z, body_z in steps:
+            quat = np.array(
+                [
+                    rotated(REF_QUAT, (0.0, 0.0, world_z)),
+                    primitives.quat_mul(
+                        REF_QUAT, primitives.quat_from_rotvec(np.array([0.0, 0.0, body_z]))
+                    ),
+                    REF_QUAT,
+                ]
+            )
+            obs({"obj_pos": np.full((3, 3), 7.0), "obj_quat": quat}, np.zeros(3, dtype=bool))
+        cols = obs.per_episode()
+        np.testing.assert_allclose(cols["rot_final"][0], [0.0, 0.0, 0.2], atol=1e-12)
+        np.testing.assert_allclose(cols["rot_peak"][0], [0.0, 0.0, 0.4], atol=1e-12)
+        self.assertAlmostEqual(cols["rot_angle_final"][0], 0.2, places=12)
+        self.assertAlmostEqual(cols["rot_angle_peak"][0], 0.4, places=12)
+        np.testing.assert_allclose(
+            cols["rot_final"][1], [0.0, 0.0, -0.3], atol=1e-12
+        )  # world frame
+        np.testing.assert_allclose(cols["rot_final"][2], 0.0, atol=1e-12)
+        self.assertEqual(cols["rot_angle_peak"][2], 0.0)
+        self.assertNotIn("disp_final", cols)  # transport: displacement is the controlled part
+        self.assertEqual(cols["steps"].tolist(), [3, 3, 3])
+
+    def test_tilt_off_axis_rotation_and_displacement_of_a_known_episode(self):
+        cols = offaxis_tilt_run()
+        # env 0: last step (0.78 on the axis, 0.02 perpendicular, 0.04 about the vertical)
+        self.assertAlmostEqual(cols["tilt_angle_final"][0], 0.78, places=12)
+        np.testing.assert_allclose(
+            cols["offaxis_final"][0], 0.02 * np.array(PERP3) + 0.04 * np.array(Z3), atol=1e-12
+        )
+        self.assertAlmostEqual(cols["offaxis_final"][0][2], 0.04, places=12)  # z = the yaw
+        self.assertAlmostEqual(cols["offaxis_perp_final"][0], 0.02, places=12)
+        self.assertAlmostEqual(cols["offaxis_perp_peak"][0], 0.05, places=12)
+        self.assertAlmostEqual(cols["offaxis_angle_final"][0], math.hypot(0.02, 0.04), places=12)
+        self.assertAlmostEqual(cols["offaxis_angle_peak"][0], math.hypot(0.05, 0.03), places=12)
+        # displacement in metres along the world axes: signed at the end, largest |.| per axis
+        np.testing.assert_allclose(cols["disp_final"][0], [0.002, 0.001, -0.004], atol=1e-15)
+        np.testing.assert_allclose(cols["disp_peak"][0], [0.010, 0.030, 0.004], atol=1e-15)
+        self.assertAlmostEqual(cols["disp_norm_peak"][0], 0.030, places=15)
+        self.assertAlmostEqual(
+            cols["disp_norm_final"][0], math.sqrt(0.002**2 + 0.001**2 + 0.004**2), places=15
+        )
+        # a tilt purely about the commanded axis has no off-axis part (env 4: yaw only)
+        self.assertAlmostEqual(cols["offaxis_perp_peak"][4], 0.0, places=12)
+        self.assertAlmostEqual(cols["offaxis_angle_final"][4], 0.05, places=12)
+        self.assertNotIn("rot_final", cols)
+
+    def test_arm_action_channels_keep_their_order_units_and_bound(self):
+        cols = offaxis_tilt_run()
+        a = np.array(OFFAXIS_ACT_ENV0)
+        np.testing.assert_allclose(cols["action_abs_mean"][0], np.abs(a).mean(0), atol=1e-15)
+        np.testing.assert_allclose(cols["action_mean"][0], a.mean(0), atol=1e-15)
+        np.testing.assert_allclose(cols["action_peak"][0], [0.15, 0.02, 0.03, 0.10, 0.20, 0.60])
+        self.assertAlmostEqual(cols["action_lin_norm_peak"][0], 0.15, places=15)
+        self.assertAlmostEqual(cols["action_ang_norm_peak"][0], 0.60, places=15)
+        self.assertAlmostEqual(
+            cols["action_lin_norm_mean"][0], (math.hypot(0.01, 0.02) + 0.15 + 0.03) / 3, places=15
+        )
+        self.assertEqual(cols["action_bound_steps"].tolist(), [1.0, 0.0, 0.0, 0.0, 0.0])
+        s = pe.off_axis_summary("tilt", cols)
+        act, obj = s["arm_action"], s["object_motion"]
+        self.assertEqual(act["channels"], ["dx", "dy", "dz", "rx", "ry", "rz"])
+        self.assertIn("root frame", act["frame"])
+        self.assertIn("commanded", act["what"])
+        self.assertEqual(obj["what"], "measured")
+        self.assertIn("world axes", obj["frame"])
+        for name, unit in (
+            ("action_peak_dx", "m per control step"),
+            ("action_abs_mean_dz", "m per control step"),
+            ("action_mean_rx", "rad per control step"),
+            ("action_peak_rz", "rad per control step"),
+            ("action_lin_norm_mean", "m per control step"),
+            ("action_ang_norm_peak", "rad per control step"),
+            ("action_bound_steps", "control steps"),
+        ):
+            self.assertEqual(act["stats"][name]["unit"], unit, name)
+        for name, unit in (
+            ("disp_final_x", "m"),
+            ("disp_norm_peak", "m"),
+            ("offaxis_final_z", "rad"),
+            ("offaxis_angle_peak", "rad"),
+            ("offaxis_perp_final", "rad"),
+            ("tilt_angle_final", "rad"),
+        ):
+            self.assertEqual(obj["stats"][name]["unit"], unit, name)
+        # the two groups do not mix
+        self.assertFalse([k for k in obj["stats"] if k.startswith("action_")])
+        self.assertFalse([k for k in act["stats"] if not k.startswith("action_")])
+
+    def test_an_early_end_keeps_its_own_steps_and_leaves_the_statistics(self):
+        cols = offaxis_tilt_run()
+        self.assertEqual(cols["steps"].tolist(), [3, 1, 3, 3, 3])
+        # env 1's later states (0.5 m away, 1 rad off) and actions (9.0) are another episode's
+        np.testing.assert_allclose(cols["disp_final"][1], [0.001, 0.001, 0.001], atol=1e-15)
+        self.assertAlmostEqual(cols["disp_norm_peak"][1], math.sqrt(3) * 0.001, places=15)
+        self.assertAlmostEqual(cols["offaxis_perp_peak"][1], 0.02, places=12)
+        np.testing.assert_allclose(cols["action_peak"][1], [0.1] * 6)
+        s = pe.off_axis_summary("tilt", cols)
+        self.assertEqual((s["episodes"], s["early_done"], s["nonfinite"], s["used"]), (5, 1, 1, 3))
+        self.assertEqual(s["successes"], 3)  # env 0, 2, 3; the scorer's count, early excluded
+        self.assertLess(s["object_motion"]["stats"]["disp_norm_peak"]["max"], 0.05)
+        self.assertLess(s["arm_action"]["stats"]["action_peak_dx"]["max"], 1.0)
+
+    def test_non_finite_values_are_counted_and_kept_out_of_the_statistics(self):
+        cols = offaxis_tilt_run()
+        self.assertEqual(cols["nonfinite"].tolist(), [False, False, True, False, False])
+        s = pe.off_axis_summary("tilt", cols)
+        self.assertEqual((s["nonfinite"], s["nonfinite_full_length"], s["used"]), (1, 1, 3))
+        for group in ("object_motion", "arm_action"):
+            for name, entry in s[group]["stats"].items():
+                for stat in ("median", "p95", "max", "mean_signed"):
+                    self.assertTrue(math.isfinite(entry[stat]), (name, stat))
+        json.dumps(s, allow_nan=False)  # a strict JSON document
+        # an infinite ACTION is flagged the same way (env 3 this time, too)
+        cols = offaxis_tilt_run(nan_action_env=3)
+        self.assertEqual(cols["nonfinite"].tolist(), [False, False, True, True, False])
+        s = pe.off_axis_summary("tilt", cols)
+        self.assertEqual((s["nonfinite"], s["used"]), (2, 2))
+        # after an early end nothing is flagged: that state is not this episode's
+        cols = offaxis_tilt_run(nan_action_env=1)
+        self.assertFalse(cols["nonfinite"][1])
+        # no usable episode: counts, no numbers
+        cols = offaxis_tilt_run()
+        cols["early"] = np.ones(5, dtype=bool)
+        s = pe.off_axis_summary("tilt", cols)
+        self.assertEqual(s["used"], 0)
+        self.assertIsNone(s["object_motion"]["stats"]["disp_norm_peak"]["median"])
+
+    def test_summary_is_median_p95_max_over_the_used_episodes(self):
+        s = pe.off_axis_summary("tilt", offaxis_tilt_run())
+        # used = env 0, 3, 4. offaxis_perp_peak = 0.05, 0.08, 0.00; disp_final_x signed
+        e = s["object_motion"]["stats"]["offaxis_perp_peak"]
+        self.assertAlmostEqual(e["median"], 0.05, places=12)
+        self.assertAlmostEqual(e["max"], 0.08, places=12)
+        self.assertAlmostEqual(e["p95"], float(np.percentile([0.05, 0.08, 0.0], 95)), places=12)
+        self.assertAlmostEqual(e["p95"], 0.05 + 0.9 * 0.03, places=12)  # linear interpolation
+        e = s["object_motion"]["stats"]["disp_final_x"]  # 0.002, -0.020, 0.005
+        self.assertAlmostEqual(e["median"], 0.005, places=15)  # of the ABSOLUTE values
+        self.assertAlmostEqual(e["max"], 0.020, places=15)
+        self.assertAlmostEqual(e["mean_signed"], (0.002 - 0.020 + 0.005) / 3, places=15)
+        e = s["arm_action"]["stats"]["action_peak_rz"]  # 0.60, 0.05, 0.00
+        self.assertAlmostEqual(e["median"], 0.05, places=15)
+        self.assertAlmostEqual(e["max"], 0.60, places=15)
+
+    def test_the_saved_per_episode_file_reproduces_the_summary(self):
+        cols = offaxis_tilt_run()
+        s = pe.off_axis_summary("tilt", cols)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "offaxis.npz"
+            digest = pe.save_per_episode(path, cols)
+            self.assertEqual(digest, pe.file_sha256(path))
+            back = pe.load_per_episode(path)
+        self.assertEqual(sorted(back), sorted(cols))
+        self.assertTrue(pe.off_axis_reproduces(json.loads(json.dumps(s)), back))
+        back["disp_norm_peak"] = back["disp_norm_peak"].copy()
+        back["disp_norm_peak"][4] += 1e-6
+        self.assertFalse(pe.off_axis_reproduces(s, back))
+        back = dict(cols, early=np.zeros(5, dtype=bool))
+        self.assertFalse(pe.off_axis_reproduces(s, back))
+
+    def test_metrics_are_flat_and_keep_object_and_action_apart(self):
+        m = pe.off_axis_metrics(pe.off_axis_summary("tilt", offaxis_tilt_run()))
+        self.assertEqual((m["oa_used"], m["oa_nonfinite"]), (3, 1))
+        self.assertAlmostEqual(m["oa_object_offaxis_perp_peak_max"], 0.08, places=12)
+        self.assertAlmostEqual(m["oa_action_peak_rz_max"], 0.60, places=15)
+        for key in m:
+            self.assertRegex(
+                key,
+                r"^oa_(used|nonfinite|nonfinite_full_length|(object|action)_\w+_(median|p95|max))$",
+            )
+
+    def test_unknown_primitive_and_missing_columns_raise(self):
+        with self.assertRaises(KeyError):
+            pe.OffAxis("press", np.zeros((1, 3)), np.zeros((1, 4)), np.zeros((1, 3)), lambda: 0)
+        with self.assertRaises(KeyError):
+            pe.off_axis_summary("tilt", {"early": np.zeros(2, dtype=bool)})
+        obs = pe.OffAxis("tilt", np.zeros((1, 3)), np.zeros((1, 4)), np.zeros((1, 3)), lambda: 0)
+        with self.assertRaisesRegex(RuntimeError, "saw no step"):
+            obs.per_episode()
+
+
+SUMMARY_KEYS = {
+    "primitive", "episodes", "successes", "success_rate", "wilson95", "early_done",
+    "held_final", "error_median", "error_unit", "tolerance", "held_tol", "ever_success",
+}  # fmt: skip
+TRACKING_TAGS = {"git_commit", "split", "seed", "prereg", "reward", "primitive", "task", "device"}
+TRACKING_METRICS = {
+    "success_rate", "successes", "episodes", "wilson95_lo", "wilson95_hi", "early_done",
+    "held_final",
+}  # fmt: skip
+
+
+def plain_summary(**over) -> dict:
+    s = pe.score("tilt", [True, True, False, True], [True] * 4, [0.01, 0.02, 0.2, 0.0],
+                 [False, True, False, False], [True, True, False, True])  # fmt: skip
+    s.update(git_commit="abc", split="val", seed=1_000_000, reward="handwritten",
+             task=lab.TILT_TASK)  # fmt: skip
+    s.update(over)
+    return s
+
+
+class DefaultOutputUnchangedTest(unittest.TestCase):
+    """Without --off-axis the evaluation is what it was (pinned field by field)."""
+
+    def test_score_fields_and_values(self):
+        s = plain_summary()
+        self.assertEqual(set(s) - {"git_commit", "split", "seed", "reward", "task"}, SUMMARY_KEYS)
+        self.assertEqual(
+            (s["successes"], s["early_done"], s["held_final"], s["ever_success"]), (2, 1, 3, 3)
+        )
+        self.assertEqual(s["error_median"], 0.01)
+
+    def test_tracking_payload_has_no_diagnostic_field(self):
+        payload = pe.tracking_payload(plain_summary())
+        self.assertEqual(set(payload), {"tags", "metrics"})
+        self.assertEqual(set(payload["tags"]), TRACKING_TAGS)
+        self.assertEqual(set(payload["metrics"]), TRACKING_METRICS)
+
+    def test_tracking_payload_with_the_diagnostic_adds_only_its_own_fields(self):
+        oa = pe.off_axis_summary("tilt", offaxis_tilt_run())
+        base = pe.tracking_payload(plain_summary())
+        payload = pe.tracking_payload(plain_summary(off_axis=oa, checkpoint_sha256="ab" * 32))
+        self.assertEqual(
+            set(payload["tags"]) - TRACKING_TAGS, {"checkpoint_sha256", "diagnostic", "actions"}
+        )
+        self.assertEqual(payload["tags"]["diagnostic"], "off-axis")
+        self.assertEqual(payload["tags"]["checkpoint_sha256"], "ab" * 32)
+        for key in TRACKING_TAGS:
+            self.assertEqual(payload["tags"][key], base["tags"][key])
+        for key in TRACKING_METRICS:
+            self.assertEqual(payload["metrics"][key], base["metrics"][key])
+        extra = set(payload["metrics"]) - TRACKING_METRICS
+        self.assertTrue(extra and all(k.startswith("oa_") for k in extra))
+
+    def test_cli_defaults_leave_the_diagnostic_off(self):
+        tree = ast.parse((HERE / "primitive_eval.py").read_text())
+        calls = [
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "add_argument"
+            and n.args and getattr(n.args[0], "value", "") in ("--off-axis", "--checkpoint-sha256")
+        ]  # fmt: skip
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            kw = {k.arg: getattr(k.value, "value", None) for k in call.keywords}
+            if call.args[0].value == "--off-axis":
+                self.assertEqual(kw.get("action"), "store_true")  # False unless given
+            else:
+                self.assertIsNone(kw.get("default"))
+        src = (HERE / "primitive_eval.py").read_text()
+        self.assertIn("rollout(uenv, primitive: str, step, sim_state, observer=None)", src)
+
+
+def cli_args(checkpoint, **over):
+    base = dict(task=lab.TILT_TASK, checkpoint=str(checkpoint), episodes=4, seed=pe.VAL_SEED,
+                reward="handwritten", commit="abc", out="/nonexistent/out.json",
+                checkpoint_sha256=None, off_axis=False)  # fmt: skip
+    base.update(over)
+    return types.SimpleNamespace(**base)
+
+
+class CheckpointHashTest(unittest.TestCase):
+    TRANSPORT = "f69e504d6049055be716c8a3f09a72d98c32285dbf5e58c831ab79f43650c523"
+    TILT = "64cf2f55e59d16d82ce2e81ede2ba3bc66751a3c476b48c8c656675b7cff2a2b"
+
+    def test_the_readme_lists_one_full_hash_per_reference_teacher(self):
+        self.assertEqual(pe.readme_checkpoint_sha256("transport"), self.TRANSPORT)
+        self.assertEqual(pe.readme_checkpoint_sha256("tilt"), self.TILT)
+        with self.assertRaises(KeyError):
+            pe.readme_checkpoint_sha256("press")
+
+    def test_a_readme_without_exactly_one_full_hash_row_is_refused(self):
+        row = f"| sha256 | `{self.TRANSPORT}` | `{self.TILT}` |"
+        head = "| | transport | tilt |\n|---|---|---|\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            readme = Path(tmp) / "README.md"
+            readme.write_text(f"text\n\n{head}| run | a | b |\n{row}\n\nmore\n")
+            self.assertEqual(pe.readme_checkpoint_sha256("tilt", readme), self.TILT)
+            for bad in (
+                "no table at all\n",
+                f"{head}{row}\n\n{head}{row}\n",  # two rows: which one?
+                f"{head}| sha256 | `{self.TRANSPORT[:8]}` | `{self.TILT[:8]}` |\n",  # short
+                f"| | tilt | transport |\n|---|---|---|\n{row}\n",  # columns the other way
+            ):
+                readme.write_text(bad)
+                with self.assertRaises(pe.CheckpointMismatch, msg=bad[:40]):
+                    pe.readme_checkpoint_sha256("tilt", readme)
+
+    def test_verify_checkpoint(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "model_1499.pt"
+            ckpt.write_bytes(b"not a real checkpoint")
+            good = hashlib.sha256(b"not a real checkpoint").hexdigest()
+            self.assertEqual(pe.verify_checkpoint(ckpt, good), good)
+            with self.assertRaisesRegex(pe.CheckpointMismatch, "not loaded"):
+                pe.verify_checkpoint(ckpt, self.TILT)
+            for short in (good[:8], "", None, good.upper()):
+                with self.assertRaises(pe.CheckpointMismatch):
+                    pe.verify_checkpoint(ckpt, short)
+            with self.assertRaises(OSError):
+                pe.verify_checkpoint(Path(tmp) / "missing.pt", good)
+
+    def _main(self, args):
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with mock.patch.object(pe, "_parse", return_value=args), contextlib.redirect_stdout(out):
+            return pe.main(), out.getvalue()
+
+    def test_main_stops_before_loading_a_mismatched_or_missing_checkpoint(self):
+        # main() returns before `import primitive_envs` / Kit / torch.load: on the host those
+        # imports would raise, so reaching them fails this test.
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "model_1499.pt"
+            ckpt.write_bytes(b"some other weights")
+            rc, out = self._main(cli_args(ckpt, off_axis=True))  # README's tilt hash expected
+            self.assertEqual(rc, 1)
+            self.assertIn("PRIMITIVE_EVAL_FAIL", out)
+            self.assertIn(self.TILT, out)
+            self.assertIn("not loaded", out)
+            rc, out = self._main(cli_args(ckpt, checkpoint_sha256="0" * 64))  # plain eval too
+            self.assertEqual(rc, 1)
+            self.assertIn("not loaded", out)
+            rc, out = self._main(cli_args(Path(tmp) / "gone.pt", off_axis=True))
+            self.assertEqual(rc, 1)
+            self.assertIn("not found", out)
+            rc, out = self._main(cli_args(ckpt, off_axis=True, out=None))
+            self.assertEqual(rc, 2)
+            self.assertIn("needs --out", out)
+
+    def test_a_test_split_seed_is_refused_with_the_diagnostic_too(self):
+        for split in ("calib", "test_id", "test_shift", "test_compound"):
+            rc, out = self._main(
+                cli_args("/nonexistent.pt", off_axis=True, seed=splits.seed_for(split, 0))
+            )
+            self.assertEqual(rc, 2, split)
+            self.assertIn("PRIMITIVE_EVAL_FAIL", out)
 
 
 class ProtocolTest(unittest.TestCase):
@@ -693,6 +1194,44 @@ class WrapperTest(unittest.TestCase):
             "--out /checkpoints/x/eval_model_9_seed1000000_n4096.json",
         ):
             self.assertIn(needle, r.stdout)
+        for absent in ("--off-axis", "--checkpoint-sha256", "offaxis"):  # opt-in only
+            self.assertNotIn(absent, r.stdout)
+        self.assertIn('log="logs/primitive_${log_tag}_${PRIMITIVE}.log"', WRAPPER.read_text())
+        self.assertIn('log_tag="$mode"', WRAPPER.read_text())
+
+    def test_off_axis_is_opt_in_and_writes_beside_the_plain_eval(self):
+        sha = "64cf2f55e59d16d82ce2e81ede2ba3bc66751a3c476b48c8c656675b7cff2a2b"
+        r = self.run_wrapper(
+            "eval", "--primitive", "tilt", "--checkpoint", "/checkpoints/x/model_9.pt", "--off-axis"
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for needle in (
+            "--seed 1000000",
+            "--episodes 4096",
+            "--out /checkpoints/x/offaxis_model_9_seed1000000_n4096.json --off-axis",
+            "per-episode values -> /checkpoints/x/offaxis_model_9_seed1000000_n4096.npz",
+        ):
+            self.assertIn(needle, r.stdout)
+        self.assertNotIn("eval_model_9", r.stdout)  # the plain eval's file is not overwritten
+        r = self.run_wrapper(
+            "eval", "--primitive", "tilt", "--checkpoint", "/checkpoints/x/model_9.pt",
+            "--checkpoint-sha256", sha,
+        )  # fmt: skip
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"--checkpoint-sha256 {sha}", r.stdout)
+        self.assertNotIn("--off-axis", r.stdout)
+        for argv in (
+            ("eval", "--primitive", "tilt", "--checkpoint", "/checkpoints/m.pt",
+             "--checkpoint-sha256", "64cf2f55"),
+            ("eval", "--primitive", "tilt", "--checkpoint", "/checkpoints/m.pt", "--off-axis",
+             "--out", "/checkpoints/x.txt"),
+            ("eval", "--primitive", "tilt", "--checkpoint", "/checkpoints/m.pt", "--off-axis",
+             "--seed", "2000000"),
+            ("check", "--primitive", "tilt", "--off-axis"),
+            ("check", "--primitive", "tilt", "--checkpoint-sha256", sha),
+        ):  # fmt: skip
+            r = self.run_wrapper(*argv)
+            self.assertEqual(r.returncode, 2, (argv, r.stdout, r.stderr))
 
     def test_train_passes_train_py_arguments_through(self):
         r = self.run_wrapper(
@@ -882,6 +1421,104 @@ class TrackTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn("refused", r.stderr)
 
+    # ---- the off-axis diagnostic run: its own experiment, no training log
+    def offaxis_log(self, store: Path, **over) -> str:
+        cols = offaxis_tilt_run()
+        rel = "isaaclab/runs/x/offaxis_model_1499_seed1000000_n5.npz"
+        (store / rel).parent.mkdir(parents=True, exist_ok=True)
+        digest = pe.save_per_episode(store / rel, cols)
+        summary = plain_summary(
+            checkpoint=CKPT, git_commit="abc123def456", episodes=5, scored_at_step=249,
+            checkpoint_sha256=CheckpointHashTest.TILT,
+            off_axis=pe.off_axis_summary("tilt", cols),
+            off_axis_run={
+                "per_episode_file": "/checkpoints/" + rel, "per_episode_sha256": digest,
+                "actions": "deterministic", "arm_action_readback_max_abs_diff": 0.0,
+                "arm_action_scale": list(lab.ARM_ACTION_SCALE),
+                "arm_action_max_delta": list(lab.ARM_MAX_DELTA),
+            },
+        )  # fmt: skip
+        commit = over.pop("commit", "abc123def456")
+        for key in over.pop("drop", ()):
+            del summary[key]
+        summary.update(over)
+        return (
+            "\n".join(
+                [
+                    "PRIMITIVE_EVAL_SUMMARY: " + json.dumps(summary),
+                    "PRIMITIVE_EVAL_TRACKING: " + json.dumps(pe.tracking_payload(summary)),
+                    "PRIMITIVE_EVAL_OK: 2/5",
+                    "PRIMITIVE_WALL_S: 90",
+                    f"PRIMITIVE_RUN: mode=eval primitive=tilt commit={commit} args=--off-axis",
+                ]
+            )
+            + "\n"
+        )
+
+    def test_off_axis_run_is_logged_apart_with_hash_and_labels(self):
+        pt = self.pt
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            argv = pt.offaxis_argv(
+                "tilt", pt.read_eval(self.offaxis_log(store)), "t_x", "/local", host_store=store
+            )
+        joined = " ".join(argv)
+        self.assertIn("--experiment synergy/w1/franka-tilt-offaxis", joined)
+        self.assertNotIn("franka-tilt-ref", joined)
+        self.assertIn("--run-name offaxis-val-seed1000000-t_x", joined)
+        for tag in (
+            "git_commit=abc123def456", "split=val", "seed=1000000", "prereg=none",
+            "reward=handwritten", "primitive=tilt", "device=rtx5090", "task_id=t_x",
+            "diagnostic=off-axis", "actions=deterministic",
+            f"checkpoint_sha256={CheckpointHashTest.TILT}",
+        ):  # fmt: skip
+            self.assertIn(f"--tag {tag}", joined)
+        for metric in ("episodes=5", "successes=2", "early_done=1", "oa_used=3", "oa_nonfinite=1",
+                       "eval_wall_s=90", "gpu_hours=0.025"):  # fmt: skip
+            self.assertIn(f"--metric {metric}", joined)
+        self.assertIn("--metric oa_object_disp_norm_peak_max=", joined)
+        self.assertIn("--metric oa_action_peak_rz_max=", joined)
+        self.assertNotIn("env_steps", joined)  # no training is claimed
+        artifacts = [argv[i + 1] for i, a in enumerate(argv) if a == "--artifact"]
+        self.assertEqual(
+            artifacts,
+            ["/checkpoints/isaaclab/runs/x/offaxis_model_1499_seed1000000_n5.json",
+             "/checkpoints/isaaclab/runs/x/offaxis_model_1499_seed1000000_n5.npz"],
+        )  # fmt: skip
+
+    def test_off_axis_run_refusals(self):
+        pt = self.pt
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            for bad in (
+                {"commit": "abc123def456-dirty"},
+                {"commit": "unknown"},
+                {"git_commit": "ffffffffffff"},
+                {"split": "train"},
+                {"reward": "eureka:0123456789ab"},
+                {"checkpoint_sha256": CheckpointHashTest.TRANSPORT},
+                {"drop": ("checkpoint_sha256",)},
+                {"drop": ("off_axis",)},
+                {"primitive": "transport"},
+            ):
+                with self.assertRaises(pt.LogError, msg=str(bad)):
+                    pt.offaxis_argv(
+                        "tilt", pt.read_eval(self.offaxis_log(store, **dict(bad))), host_store=store
+                    )
+            ev = pt.read_eval(self.offaxis_log(store))
+            npz = store / "isaaclab/runs/x/offaxis_model_1499_seed1000000_n5.npz"
+            cols = pe.load_per_episode(npz)
+            cols["disp_norm_peak"][0] += 0.5  # a per-episode file that is not this run's
+            pe.save_per_episode(npz, cols)
+            with self.assertRaisesRegex(pt.LogError, "sha256 differs"):
+                pt.offaxis_argv("tilt", ev, host_store=store)
+            ev["summary"]["off_axis_run"]["per_episode_sha256"] = pe.file_sha256(npz)
+            with self.assertRaisesRegex(pt.LogError, "does not reproduce"):
+                pt.offaxis_argv("tilt", ev, host_store=store)
+            npz.unlink()
+            with self.assertRaisesRegex(pt.LogError, "per-episode file"):
+                pt.offaxis_argv("tilt", ev, host_store=store)
+
     def test_wrapper_stamps_wall_clock_and_run_identity(self):
         text = WRAPPER.read_text()
         self.assertIn('echo "PRIMITIVE_WALL_S: ', text)
@@ -1032,6 +1669,55 @@ class RolloutTest(unittest.TestCase):
         )
         self.assertEqual((s["horizon_steps"], s["scored_at_step"]), (6, 5))
         self.assertEqual(tuple(s["wilson95"]), stats.wilson_ci(1, 4))
+
+    def test_an_observer_changes_nothing_and_sees_every_scored_step(self):
+        env = _FakeEnv()
+        plain = pe.rollout(env, "transport", env.step, env.state)
+        env = _FakeEnv()
+        seen = []
+        obs = pe.OffAxis(
+            "transport",
+            torch.zeros(4, 3),
+            env.term.ref_obj_quat_w.clone(),
+            env.term.command.clone(),
+            lambda: torch.full((4, 6), 0.01) * env.t,
+        )
+
+        def observer(state, early):
+            seen.append((env.t, early.tolist()))
+            obs(state, early)
+
+        watched = pe.rollout(env, "transport", env.step, env.state, observer)
+        self.assertEqual(sorted(watched), sorted(plain))
+        for key in ("success", "held", "error", "early", "ever", "params"):
+            self.assertTrue(torch.equal(watched[key], plain[key]), key)
+        self.assertEqual(pe.summarise("transport", watched), pe.summarise("transport", plain))
+        self.assertEqual(set(pe.summarise("transport", plain)),
+                         SUMMARY_KEYS | {"horizon_steps", "scored_at_step"})  # fmt: skip
+        self.assertEqual([t for t, _ in seen], [1, 2, 3, 4, 5])
+        self.assertEqual(seen[1][1], [False, False, False, True])  # flagged AT its last step
+        cols = obs.per_episode(watched)
+        self.assertEqual(cols["steps"].tolist(), [5, 5, 5, 1])
+        np.testing.assert_allclose(cols["action_peak"][:, 0], [0.05, 0.05, 0.05, 0.01], rtol=1e-6)
+        s = pe.off_axis_summary("transport", cols)
+        self.assertEqual((s["episodes"], s["early_done"], s["used"], s["successes"]), (4, 1, 3, 1))
+        self.assertEqual(s["object_motion"]["stats"]["rot_angle_peak"]["max"], 0.0)
+
+    def test_off_axis_on_float32_tensors_matches_numpy(self):
+        ref = offaxis_tilt_run()
+        got = offaxis_tilt_run(xp=lambda a: torch.as_tensor(a) if a.dtype == bool
+                               else torch.as_tensor(a, dtype=torch.float32))  # fmt: skip
+        self.assertEqual(sorted(got), sorted(ref))
+        for key in ref:
+            if ref[key].dtype == bool or key == "steps":
+                self.assertEqual(got[key].tolist(), ref[key].tolist(), key)
+            else:
+                np.testing.assert_allclose(got[key], ref[key], atol=2e-6, err_msg=key)
+        a, b = pe.off_axis_summary("tilt", got), pe.off_axis_summary("tilt", ref)
+        self.assertEqual((a["used"], a["nonfinite"], a["early_done"]), (b["used"], 1, 1))
+        self.assertAlmostEqual(
+            a["object_motion"]["stats"]["offaxis_perp_peak"]["max"], 0.08, places=5
+        )
 
     def test_a_mid_episode_resample_raises(self):
         env = _FakeEnv()

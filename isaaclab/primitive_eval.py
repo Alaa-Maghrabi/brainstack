@@ -3,6 +3,7 @@
     isaaclab.sh -p primitive_eval.py --headless --task Isaac-Synergy-Transport-Franka-v0
                 --checkpoint /checkpoints/.../model_1499.pt [--episodes 4096] [--seed 1000000]
                 [--reward handwritten] [--commit SHA] [--out /checkpoints/....json]
+                [--checkpoint-sha256 HEX] [--off-axis]
 
 THE SCORER (importable without Kit, numpy OR torch arrays, one env per row). It is
 ``synergy/primitives.py``'s ``held`` / ``Transport`` / ``Tilt`` written for a batch, with
@@ -27,14 +28,24 @@ belongs to another episode. Seeds: only the ``train`` and ``val`` blocks of
 Prints ``PRIMITIVE_EVAL_SUMMARY: {json}``, ``PRIMITIVE_EVAL_TRACKING: {json}`` (tags + metrics
 for a tracked run: git commit, split, seed, prereg=none, reward) and ``PRIMITIVE_EVAL_OK`` when
 the evaluation RAN (the score is the result, not a pass/fail).
+
+OPT-IN, ``--off-axis``: the same rollout also records what the teacher does on the axes its
+post-condition does not control (object rotation / displacement from the episode start, and
+the six bounded arm-action channels; see "Off-axis diagnostic" below). It needs the
+checkpoint's full sha256 to match (``--checkpoint-sha256``, default: the one isaaclab/README.md
+lists for the reference teacher) BEFORE the file is loaded, writes the per-episode values next
+to the summary (``<out>.npz``), and adds ``off_axis`` to the summary. Without the flag the
+summary, the scoring and the printed lines are what they were.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -254,7 +265,7 @@ def score(
     return out
 
 
-def rollout(uenv, primitive: str, step, sim_state) -> dict:
+def rollout(uenv, primitive: str, step, sim_state, observer=None) -> dict:
     """One episode per env from the CURRENT reset, to the last step before the time-out.
 
     ``step()`` advances every env by one control step with the caller's policy and returns
@@ -262,6 +273,8 @@ def rollout(uenv, primitive: str, step, sim_state) -> dict:
     (``primitive_mdp.sim_state``). The parameters and the tilt reference are frozen here,
     at the reset. Returns torch tensors: success, held, error, early, ever (N,), params (N, 3).
     Call under ``torch.inference_mode()`` after training (rsl_rl leaves inference tensors).
+    ``observer(state, early)``, if given, is called after every step with the state that was
+    just scored and the early flags so far (the off-axis diagnostic); it changes nothing here.
     """
     import torch
 
@@ -281,7 +294,10 @@ def rollout(uenv, primitive: str, step, sim_state) -> dict:
     # overwrite the state that is scored.
     for _ in range(horizon - 1):
         early |= step().bool()
-        ever |= success(primitive, sim_state(uenv), p0, ref_quat0) & ~early
+        state = sim_state(uenv)
+        ever |= success(primitive, state, p0, ref_quat0) & ~early
+        if observer is not None:
+            observer(state, early)
     state = sim_state(uenv)
     keep = ~early
     if bool(keep.any()) and not torch.allclose(term.command[keep], params0[keep]):
@@ -310,7 +326,7 @@ def summarise(primitive: str, result: dict) -> dict:
 
 def tracking_payload(summary: dict) -> dict:
     """Tags + metrics of one evaluation for a tracked run (Part 3 logs it to MLflow)."""
-    return {
+    out = {
         "tags": {
             "git_commit": summary.get("git_commit", "unknown"),
             "split": summary["split"],
@@ -331,6 +347,378 @@ def tracking_payload(summary: dict) -> dict:
             "held_final": summary["held_final"],
         },
     }
+    if "checkpoint_sha256" in summary:
+        out["tags"]["checkpoint_sha256"] = summary["checkpoint_sha256"]
+    if "off_axis" in summary:  # the opt-in diagnostic: its own tags and oa_* metrics
+        out["tags"]["diagnostic"] = "off-axis"
+        out["tags"]["actions"] = "deterministic"
+        out["metrics"].update(off_axis_metrics(summary["off_axis"]))
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Off-axis diagnostic (opt-in: ``--off-axis``). What a teacher does on the axes its
+# post-condition does not control. It measures; it does not score, and nothing above reads it.
+#
+# OBJECT MOTION (measured, from the simulator state after each control step):
+#   rotation      the rotation vector (axis x angle, rad) of the SHORTEST rotation that takes
+#                 the object's orientation at the episode start to its orientation now,
+#                 ``q_now * conj(q_start)``: components along the WORLD axes x, y, z (the
+#                 robot root frame's axes; the root has identity rotation). The same quantity
+#                 the tilt post-condition projects. One rotation vector, not Euler angles.
+#   displacement  object centre now minus object centre at the episode start, metres, along
+#                 the same WORLD axes (the env origin cancels).
+#   transport     ``rot`` (3) and ``rot_angle`` = |rot|.
+#   tilt          ``disp`` (3), ``disp_norm``; ``tilt_angle`` = rot . axis (the controlled
+#                 part, for scale); ``offaxis`` = rot - (rot . axis) axis (3, world axes; its
+#                 z component is the turn about the vertical), ``offaxis_angle`` = |offaxis|,
+#                 ``offaxis_perp`` = rot . (-axis_y, axis_x, 0), the horizontal part.
+# ARM ACTION (commanded, NOT measured motion): the arm action term's processed action of
+#   the step, i.e. raw policy output x scale, bounded per step by the env: [dx dy dz] in
+#   metres per control step and [rx ry rz] in radians per control step, a TCP delta pose in
+#   the robot ROOT frame. The differential-IK controller does not complete an offset within
+#   one control step, so these are requests, kept apart from the object motion above.
+#
+# Per episode each quantity keeps ``_final`` (signed, at the scored step) and ``_peak``
+# (largest absolute value over the episode's steps); actions keep the signed mean, the mean
+# and the largest absolute value per channel, and the two norms. An episode that ended early
+# stops accumulating at its last own step (what follows belongs to another episode) and is
+# left out of the statistics, as is an episode with a non-finite value; both are counted.
+# --------------------------------------------------------------------------- #
+OFF_AXIS_SCHEMA = 1
+ARM_ACTION_TERM = "arm_action"  # primitive_envs.py
+ARM_CHANNELS = ("dx", "dy", "dz", "rx", "ry", "rz")
+XYZ = ("x", "y", "z")
+PERCENTILE = 95
+OFF_AXIS_META = ("success", "early", "held", "error", "nonfinite", "steps", "params")
+OBJECT_FRAME = (
+    "world axes (= robot root frame axes), relative to the object's pose at the episode start"
+)
+ACTION_FRAME = (
+    "robot root frame, TCP delta pose per control step, after the env's scale and per-step bound"
+)
+
+
+def _abs(x):
+    return _where(x < 0, -x, x)
+
+
+def _finite(x):
+    if _is_torch(x):
+        import torch
+
+        return torch.isfinite(x)
+    import numpy as np
+
+    return np.isfinite(x)
+
+
+def _zeros(like, *tail):
+    shape = (like.shape[0], *tail)
+    if _is_torch(like):
+        import torch
+
+        return torch.zeros(shape, dtype=like.dtype, device=like.device)
+    import numpy as np
+
+    return np.zeros(shape, dtype=like.dtype)
+
+
+def _np(x):
+    import numpy as np
+
+    return x.detach().cpu().numpy() if _is_torch(x) else np.asarray(x)
+
+
+class OffAxis:
+    """Accumulates the off-axis diagnostic of one batch of episodes (numpy OR torch rows).
+
+    ``ref_pos`` (N, 3), ``ref_quat`` (N, 4) and ``params`` (N, 3) are the object's pose and the
+    primitive's parameters at the reset (copies: the env overwrites its own on an auto-reset);
+    ``arm_action()`` returns the (N, 6) processed arm action of the step just taken;
+    ``max_delta`` (6 numbers) is the env's per-step bound, to count the steps that hit it.
+    Call the instance after every control step with the state and the (N,) early flags
+    (``rollout(..., observer=...)`` does), then ``per_episode()``.
+    """
+
+    def __init__(self, primitive: str, ref_pos, ref_quat, params, arm_action, max_delta=None):
+        if primitive not in PRIMITIVES:
+            raise KeyError(f"no off-axis diagnostic for {primitive!r}; one of {PRIMITIVES}")
+        self.primitive = primitive
+        self.ref_pos, self.ref_quat, self.params = ref_pos, ref_quat, params
+        self._arm_action = arm_action
+        self._max_delta = None if max_delta is None else tuple(float(v) for v in max_delta)
+        self.steps = _zeros(ref_pos)
+        self.nonfinite = _zeros(ref_pos) > 0
+        self._final: dict = {}
+        self._peak: dict = {}
+        self._acc: dict = {}
+
+    def object_values(self, state: dict) -> dict:
+        """The measured object motion NOW, one row per env (see the block comment above)."""
+        rot = tilt_rotvec(state, self.ref_quat)
+        if self.primitive == "transport":
+            return {"rot": rot, "rot_angle": _norm(rot)}
+        disp = state["obj_pos"] - self.ref_pos
+        ax, ay = self.params[..., 0], self.params[..., 1]
+        on = rot[..., 0] * ax + rot[..., 1] * ay
+        off = _stack([rot[..., 0] - on * ax, rot[..., 1] - on * ay, rot[..., 2]])
+        return {
+            "disp": disp,
+            "disp_norm": _norm(disp),
+            "tilt_angle": on,
+            "offaxis": off,
+            "offaxis_angle": _norm(off),
+            "offaxis_perp": rot[..., 1] * ax - rot[..., 0] * ay,
+        }
+
+    @staticmethod
+    def _add(store: dict, name: str, value, alive):
+        zero = _zeros(value, *value.shape[1:])
+        store[name] = store.get(name, zero) + _where(alive, value, zero)
+
+    @staticmethod
+    def _max(store: dict, name: str, value, alive):
+        old = store.get(name)
+        if old is None:
+            old = _zeros(value, *value.shape[1:])
+        store[name] = _where(alive & (value > old), value, old)  # a nan never enters
+
+    def __call__(self, state: dict, early) -> None:
+        alive = ~early
+        wide = alive[..., None]
+        ok = _finite(self.steps)
+        for name, value in self.object_values(state).items():
+            flat = len(value.shape) == 1
+            a = alive if flat else wide
+            fin = _finite(value)
+            ok = ok & (fin if flat else fin.all(-1))
+            old = self._final.get(name)
+            if old is None:
+                old = _zeros(value, *value.shape[1:])
+            self._final[name] = _where(a, value, old)
+            self._max(self._peak, name, _abs(value), a)
+        act = self._arm_action()
+        ok = ok & _finite(act).all(-1)
+        mag = _abs(act)
+        lin, ang = _norm(act[..., :3]), _norm(act[..., 3:])
+        self._add(self._acc, "action_sum", act, wide)
+        self._add(self._acc, "action_abs_sum", mag, wide)
+        self._add(self._acc, "action_lin_norm_sum", lin, alive)
+        self._add(self._acc, "action_ang_norm_sum", ang, alive)
+        self._max(self._acc, "action_peak", mag, wide)
+        self._max(self._acc, "action_lin_norm_peak", lin, alive)
+        self._max(self._acc, "action_ang_norm_peak", ang, alive)
+        if self._max_delta is not None:
+            bound = _stack([_zeros(act) + m for m in self._max_delta])
+            hit = (mag >= bound).any(-1)
+            self._add(
+                self._acc, "action_bound_steps", _where(hit, _zeros(act) + 1, _zeros(act)), alive
+            )
+        self.nonfinite = self.nonfinite | (alive & ~ok)
+        self.steps = _where(alive, self.steps + 1, self.steps)
+
+    def per_episode(self, result: dict | None = None) -> dict:
+        """numpy columns, one row per episode. With a ``rollout`` result, its success /
+        early / held / error columns are added, so the file stands on its own."""
+        import numpy as np
+
+        if not self._acc:
+            raise RuntimeError("the off-axis diagnostic saw no step")
+        steps = _np(self.steps).astype(np.float64)
+        div = np.maximum(steps, 1.0)
+        cols = {
+            "steps": steps.astype(np.int64),
+            "nonfinite": _np(self.nonfinite).astype(bool),
+            "params": _np(self.params),
+        }
+        for name in self._final:
+            cols[f"{name}_final"] = _np(self._final[name])
+            cols[f"{name}_peak"] = _np(self._peak[name])
+        acc = {k: _np(v).astype(np.float64) for k, v in self._acc.items()}
+        cols["action_mean"] = acc["action_sum"] / div[:, None]
+        cols["action_abs_mean"] = acc["action_abs_sum"] / div[:, None]
+        cols["action_peak"] = acc["action_peak"]
+        for part in ("lin", "ang"):
+            cols[f"action_{part}_norm_mean"] = acc[f"action_{part}_norm_sum"] / div
+            cols[f"action_{part}_norm_peak"] = acc[f"action_{part}_norm_peak"]
+        if "action_bound_steps" in acc:
+            cols["action_bound_steps"] = acc["action_bound_steps"]
+        if result is not None:
+            for key in ("success", "early", "held"):
+                cols[key] = _np(result[key]).astype(bool)
+            cols["error"] = _np(result["error"])
+        return cols
+
+
+def _off_axis_unit(name: str) -> str:
+    if name == "action_bound_steps":
+        return "control steps"
+    if name.startswith("action_"):
+        linear = "_lin_" in name or name[-2:] in ("dx", "dy", "dz")
+        return ("m" if linear else "rad") + " per control step"
+    return "m" if name.startswith("disp") else "rad"
+
+
+def off_axis_summary(primitive: str, cols: dict) -> dict:
+    """Median, 95th percentile and maximum of every per-episode column (of its ABSOLUTE
+    value; ``mean_signed`` keeps the sign), over the full-length episodes without a
+    non-finite value. Object motion and arm action are reported apart. A pure function of
+    the per-episode columns: the saved file reproduces it (``off_axis_reproduces``)."""
+    import numpy as np
+
+    for key in ("early", "nonfinite", "success"):
+        if key not in cols:
+            raise KeyError(f"per-episode columns lack {key!r}")
+    early = np.asarray(cols["early"], dtype=bool)
+    bad = np.asarray(cols["nonfinite"], dtype=bool)
+    n = len(early)
+    if n == 0:
+        raise ValueError("no episodes")
+    used = ~early & ~bad
+    groups: dict = {"object_motion": {}, "arm_action": {}}
+    for name in sorted(cols):
+        if name in OFF_AXIS_META:
+            continue
+        arr = np.asarray(cols[name], dtype=np.float64)
+        if arr.shape[0] != n:
+            raise ValueError(f"column {name!r} has {arr.shape[0]} rows for {n} episodes")
+        if arr.ndim == 1:
+            parts = [(name, arr)]
+        else:
+            labels = ARM_CHANNELS if arr.shape[1] == len(ARM_CHANNELS) else XYZ
+            parts = [(f"{name}_{label}", arr[:, i]) for i, label in enumerate(labels)]
+        for label, values in parts:
+            v = values[used]
+            entry = {"unit": _off_axis_unit(label)}
+            if v.size and np.isfinite(v).all():
+                mag = np.abs(v)
+                entry.update(
+                    median=float(np.median(mag)),
+                    p95=float(np.percentile(mag, PERCENTILE)),
+                    max=float(mag.max()),
+                    mean_signed=float(v.mean()),
+                )
+            else:  # nothing to report (or a value the per-step flag missed): no number
+                entry.update(median=None, p95=None, max=None, mean_signed=None)
+            groups["arm_action" if name.startswith("action_") else "object_motion"][label] = entry
+    return {
+        "schema": OFF_AXIS_SCHEMA,
+        "primitive": primitive,
+        "episodes": n,
+        "successes": int((np.asarray(cols["success"], dtype=bool) & ~early).sum()),
+        "early_done": int(early.sum()),
+        "nonfinite": int(bad.sum()),
+        "nonfinite_full_length": int((bad & ~early).sum()),
+        "used": int(used.sum()),
+        "stats": (
+            "median / p95 / max of the ABSOLUTE per-episode value and mean_signed, over the "
+            "`used` episodes (full length, all values finite); p95 = numpy.percentile, linear"
+        ),
+        "per_episode": (
+            "_final = signed value at the scored step; _peak = largest absolute value over "
+            "the episode; action_mean / action_abs_mean = mean over the episode's steps"
+        ),
+        "object_motion": {
+            "what": "measured",
+            "frame": OBJECT_FRAME,
+            "stats": groups["object_motion"],
+        },
+        "arm_action": {
+            "what": "commanded, not measured motion",
+            "frame": ACTION_FRAME,
+            "channels": list(ARM_CHANNELS),
+            "stats": groups["arm_action"],
+        },
+    }
+
+
+def save_per_episode(path, cols: dict) -> str:
+    """Write the per-episode columns (.npz); returns the file's sha256."""
+    import numpy as np
+
+    with open(path, "wb") as f:
+        np.savez(f, **cols)
+    return file_sha256(path)
+
+
+def load_per_episode(path) -> dict:
+    import numpy as np
+
+    with np.load(path, allow_pickle=False) as z:
+        return {k: z[k] for k in z.files}
+
+
+def off_axis_reproduces(off_axis: dict, cols: dict) -> bool:
+    """The saved per-episode columns give exactly the reported summary."""
+    again = json.loads(json.dumps(off_axis_summary(off_axis["primitive"], cols)))
+    return again == json.loads(json.dumps(off_axis))
+
+
+def off_axis_metrics(off_axis: dict) -> dict:
+    """Flat MLflow metrics: ``oa_<object|action>_<column>_<median|p95|max>`` + the counts."""
+    out = {f"oa_{k}": off_axis[k] for k in ("used", "nonfinite", "nonfinite_full_length")}
+    for group, short in (("object_motion", "object"), ("arm_action", "action")):
+        for name, entry in off_axis[group]["stats"].items():
+            for stat in ("median", "p95", "max"):
+                if entry[stat] is not None:
+                    out[f"oa_{short}_{name.removeprefix('action_')}_{stat}"] = entry[stat]
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Checkpoint identity: the full sha256, checked BEFORE the file is loaded.
+# --------------------------------------------------------------------------- #
+class CheckpointMismatch(ValueError):
+    pass
+
+
+def file_sha256(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def readme_checkpoint_sha256(primitive: str, readme=None) -> str:
+    """The reference teacher's sha256 from isaaclab/README.md: the ``| sha256 |`` row of the
+    table whose header is ``| | transport | tilt |``. Raises unless exactly one such row."""
+    if primitive not in PRIMITIVES:
+        raise KeyError(f"no reference checkpoint for {primitive!r}; one of {PRIMITIVES}")
+    lines = Path(readme or HERE / "README.md").read_text().splitlines()
+    found = []
+    for i, line in enumerate(lines):
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if cells[0] != "sha256":
+            continue
+        top = i
+        while top > 0 and lines[top - 1].startswith("|"):
+            top -= 1
+        header = [c.strip() for c in lines[top].strip().strip("|").split("|")]
+        if header != ["", *PRIMITIVES] or len(cells) != len(header):
+            continue
+        found.append(cells[1 + PRIMITIVES.index(primitive)].strip("`"))
+    if len(found) != 1 or not re.fullmatch(r"[0-9a-f]{64}", found[0]):
+        raise CheckpointMismatch(
+            f"isaaclab/README.md does not list exactly one full sha256 for the {primitive} "
+            f"reference checkpoint (found {found})"
+        )
+    return found[0]
+
+
+def verify_checkpoint(path, expected: str) -> str:
+    """sha256 of ``path`` if it equals ``expected`` (64 hex); raises ``CheckpointMismatch``."""
+    if not re.fullmatch(r"[0-9a-f]{64}", expected or ""):
+        raise CheckpointMismatch(f"expected sha256 {expected!r} is not 64 lower-case hex digits")
+    got = file_sha256(path)
+    if got != expected:
+        raise CheckpointMismatch(
+            f"checkpoint {path} has sha256 {got}, expected {expected}: not loaded"
+        )
+    return got
 
 
 # --------------------------------------------------------------------------- #
@@ -353,6 +741,17 @@ def _parse():
         "--commit", default="unknown", help="git commit of the tree (tag of the tracked run)"
     )
     parser.add_argument("--out", default=None, help="write the summary JSON here")
+    parser.add_argument(
+        "--checkpoint-sha256",
+        default=None,
+        help="full sha256 the checkpoint must have; checked before it is loaded",
+    )
+    parser.add_argument(
+        "--off-axis",
+        action="store_true",
+        help="also record the off-axis diagnostic (needs --out; the sha256 defaults to "
+        "isaaclab/README.md's for the reference teacher)",
+    )
     add_launcher_args(parser)
     args, hydra_args = setup_preset_cli(parser)
     sys.argv = [sys.argv[0]] + hydra_args
@@ -369,6 +768,21 @@ def main() -> int:
     if not os.path.isfile(args.checkpoint):
         print(f"PRIMITIVE_EVAL_FAIL: checkpoint {args.checkpoint} not found", flush=True)
         return 1
+    if args.off_axis and not args.out:
+        print("PRIMITIVE_EVAL_FAIL: --off-axis needs --out (the per-episode file)", flush=True)
+        return 2
+    args.verified_sha256 = None
+    if args.off_axis or args.checkpoint_sha256:
+        # identity first: a file that is not the listed teacher is never loaded (nor replaced)
+        try:
+            expected = args.checkpoint_sha256 or readme_checkpoint_sha256(
+                next(p for p, t in TASKS.items() if t == args.task)
+            )
+            args.verified_sha256 = verify_checkpoint(args.checkpoint, expected)
+        except (CheckpointMismatch, OSError) as exc:
+            print(f"PRIMITIVE_EVAL_FAIL: {exc}", flush=True)
+            return 1
+        print(f"PRIMITIVE_EVAL_CHECKPOINT_SHA256: {args.verified_sha256} (matches)", flush=True)
     import primitive_envs  # noqa: F401  (registers the gym ids; config classes only)
     from isaaclab_tasks.utils import launch_simulation, resolve_task_config
 
@@ -424,14 +838,41 @@ def _run(env_cfg, agent_cfg, args, split: str) -> int:
     policy = runner.get_inference_policy(device=uenv.device)
     obs = env.get_observations()
 
+    observer, readback = None, 0.0
+    if args.off_axis:
+        import primitive_lab
+
+        term = uenv.command_manager.get_term(COMMAND_NAME)
+        arm = uenv.action_manager.get_term(ARM_ACTION_TERM)
+        observer = OffAxis(
+            primitive,
+            term.ref_obj_pos_w.clone(),
+            term.ref_obj_quat_w.clone(),
+            term.command.clone(),
+            lambda: arm.processed_actions,
+            max_delta=primitive_lab.ARM_MAX_DELTA,
+        )
+        scale = torch.tensor(primitive_lab.ARM_ACTION_SCALE, device=uenv.device)
+        bound = torch.tensor(primitive_lab.ARM_MAX_DELTA, device=uenv.device)
+
     def step():
-        nonlocal obs
-        obs, _, dones, _ = env.step(policy(obs))
+        nonlocal obs, readback
+        action = policy(obs)  # the actor's mean: deterministic
+        obs, _, dones, _ = env.step(action)
+        if observer is not None:
+            # what the diagnostic reads must be the documented contract: raw x scale, bounded
+            raw = action[:, : scale.numel()]
+            if agent_cfg.clip_actions is not None:
+                raw = torch.clamp(raw, -agent_cfg.clip_actions, agent_cfg.clip_actions)
+            want = torch.clamp(raw * scale, -bound, bound)
+            diff = (arm.processed_actions - want).abs().max(-1).values[~dones.bool()]
+            if diff.numel():
+                readback = max(readback, float(diff.max()))
         policy.reset(dones)
         return dones
 
     with torch.inference_mode():
-        result = rollout(uenv, primitive, step, primitive_mdp.sim_state)
+        result = rollout(uenv, primitive, step, primitive_mdp.sim_state, observer)
     summary = summarise(primitive, result)
     summary.update(
         {
@@ -447,8 +888,26 @@ def _run(env_cfg, agent_cfg, args, split: str) -> int:
             "eval_s": round(time.time() - t0, 1),
         }
     )
+    if args.verified_sha256:
+        summary["checkpoint_sha256"] = args.verified_sha256
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    if observer is not None:
+        cols = observer.per_episode(result)
+        summary["off_axis"] = off_axis_summary(primitive, cols)
+        per_episode = os.path.splitext(args.out)[0] + ".npz"
+        digest = save_per_episode(per_episode, cols)
+        if not off_axis_reproduces(summary["off_axis"], load_per_episode(per_episode)):
+            raise RuntimeError(f"{per_episode} does not reproduce the off-axis summary")
+        summary["off_axis_run"] = {
+            "per_episode_file": per_episode,
+            "per_episode_sha256": digest,
+            "actions": "deterministic (the actor's mean, runner.get_inference_policy)",
+            "arm_action_readback_max_abs_diff": readback,
+            "arm_action_scale": list(primitive_lab.ARM_ACTION_SCALE),
+            "arm_action_max_delta": list(primitive_lab.ARM_MAX_DELTA),
+        }
+    if args.out:
         with open(args.out, "w") as f:
             f.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     print("PRIMITIVE_EVAL_SUMMARY: " + json.dumps(summary, sort_keys=True), flush=True)
@@ -462,6 +921,14 @@ def _run(env_cfg, agent_cfg, args, split: str) -> int:
         f"(Wilson 95% [{lo:.3f}, {hi:.3f}]) on {args.task}, split {split}, reward={args.reward}",
         flush=True,
     )
+    if observer is not None:
+        oa = summary["off_axis"]
+        print(
+            f"PRIMITIVE_EVAL_OFF_AXIS: {oa['used']}/{oa['episodes']} episodes in the statistics "
+            f"(early {oa['early_done']}, non-finite {oa['nonfinite']}), per-episode values -> "
+            f"{summary['off_axis_run']['per_episode_file']}",
+            flush=True,
+        )
     env.close()
     return 0
 
