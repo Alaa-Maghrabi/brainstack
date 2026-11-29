@@ -616,7 +616,19 @@ class _BlinkScene(fake_sim.RecordingScene):
 
 
 class _SlipScene(fake_sim.RecordingScene):
-    """An object offset moves the object inside the closed fingers; it stays attached."""
+    """An object offset moves the object inside the closed fingers; it stays attached.
+    After the slip the hand turns ``slow`` times as fast as commanded, so the tilt can
+    be made to last longer than the recovery trigger."""
+
+    def __init__(self, slow=1.0):
+        super().__init__()
+        self.slow = slow
+
+    def step(self, action):
+        a = np.array(action, dtype=float)
+        if self.failure_states:
+            a[3:6] *= self.slow
+        return super().step(a)
 
     def apply_failure(self, event):
         assert self.attached
@@ -895,18 +907,35 @@ def test_a_loss_of_hold_shorter_than_the_trigger_starts_no_recovery():
 
 
 def test_a_slip_in_the_grip_during_tilt_starts_no_recovery():
-    scene = _SlipScene()
-    r, st = _run_on(scene, "train", 3, "lift_then_tilt", "slip_tilt")
-    d, m = r.data, r.meta
-    fs = m["failure_step"]
-    assert fs >= 0 and d["active_primitives"][fs, TILT] == 1.0
-    before, after = scene.states[fs], scene.failure_states[0][1]
-    slipped = before.obj_pos[2] - after.obj_pos[2]
-    assert 0.02 <= slipped <= 0.04 and primitives.held(after)              # it moved, and is still held
-    assert all(primitives.held(s) for s in scene.states[fs + 1:int(np.argmax(d["task_done"])) + 2])
-    assert m["recoveries_started"] == 0 and m["hold_loss_ignored"] == [] and m["task_done"]
-    assert _runs_of([s for s in schema.active_sets_of(d["active_primitives"]) if s]) == [("lift",), ("tilt",)]
-    schema.validate_recoveries(d, m)
+    # slow = 1: the tilt ends a few rows after the slip. slow = 1/8: it lasts longer than the
+    # trigger, so a runner that took the slipped (still held) object for a lost one WOULD start
+    # a recovery; without that the test could not fail (t_6c2e7da5).
+    longest = 0
+    for k, slow in ((3, 1.0), (3, 0.125), (9, 0.125)):
+        scene = _SlipScene(slow)
+        r, st = _run_on(scene, "train", k, "lift_then_tilt", "slip_tilt")
+        d, m = r.data, r.meta
+        fs = m["failure_step"]
+        assert fs >= 0 and d["active_primitives"][fs, TILT] == 1.0, (k, slow)
+        before, after = scene.states[fs], scene.failure_states[0][1]
+        slipped = before.obj_pos[2] - after.obj_pos[2]
+        assert 0.02 <= slipped <= 0.04 and primitives.held(after), (k, slow)   # it moved, and is still held
+        off_centre = float(np.linalg.norm(after.obj_pos - after.ee_pos))
+        assert 0.015 < off_centre <= primitives.HELD_TOL, (k, slow, off_centre)
+        assert m["task_done"], (k, slow)
+        done_row = int(np.argmax(d["task_done"]))
+        tilt_rows = int(d["active_primitives"][fs:, TILT].sum())
+        assert tilt_rows == done_row - fs + 1
+        longest = max(longest, tilt_rows) if slow < 1 else longest
+        if slow < 1:
+            assert tilt_rows > N_LOSS, (k, slow, tilt_rows)                   # long enough to trigger, if lost
+        assert all(primitives.held(s) for s in scene.states[fs + 1:done_row + 2]), (k, slow)
+        assert m["recoveries_started"] == 0 and m["recoveries"] == [] and m["hold_loss_ignored"] == [], (k, slow)
+        assert not m["recovery_cap_hit"] and not schema.recovery_rows(m).any()
+        assert _runs_of([s for s in schema.active_sets_of(d["active_primitives"]) if s]) == [("lift",), ("tilt",)]
+        assert d["active_primitives"][fs:done_row + 1, LIFT].sum() == 0
+        schema.validate_recoveries(d, m)
+    assert longest >= N_LOSS + 10, longest
 
 
 def test_a_true_drop_in_tilt_resumes_from_a_fresh_reference_with_the_full_angle():
