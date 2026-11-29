@@ -22,6 +22,9 @@
 #   primitive   isaaclab/test_primitive_envs_offline.py on the host (transport / tilt scorer vs
 #               synergy.primitives, tolerance pins, DR partition, wrapper) + in
 #               brainstack-isaaclab on the TREE (Isaac Lab configs, torch scorer, rollout)
+#   force       isaaclab/test_force_offline.py on the host (normal_force on mocked sensor
+#               tensors, trace analysis, wrapper, tracking) + in brainstack-isaaclab on the
+#               TREE (torch, the sensored scene config)
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
 #               the Cosmos-Reason2 smoke judges its reply by) and
@@ -312,6 +315,34 @@ elif pri_out="$(timeout 600 docker run --rm --platform linux/amd64 \
 else
     fail "primitive: test_primitive_envs_offline.py in-image failed in $ISAACLAB_IMAGE"
     printf '%s\n' "$pri_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3g. contact force — the press / wipe force signal (isaaclab/force*.py): normal_force on
+#     mocked ContactSensor tensors (filtered pair, force_matrix_w = None, per-env normal,
+#     history), the trace analysis and the 5 % static verdict, scripts/force_check.sh argv,
+#     scripts/force_track.py (host, numpy); then the same on torch and the scene config
+#     (one body per filtered sensor, history = decimation) on the TREE in
+#     brainstack-isaaclab (no Kit). The in-image half SKIPs without the image.
+# --------------------------------------------------------------------------- #
+if fo_out="$(timeout 300 python3 isaaclab/test_force_offline.py 2>&1)"; then
+    pass "force: test_force_offline.py (host) ok — $(suite_summary "$fo_out")"
+else
+    fail "force: test_force_offline.py (host) failed"
+    printf '%s\n' "$fo_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "force: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — torch + scene config"
+elif foi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro" \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/isaaclab/test_force_offline.py --require-isaaclab 2>&1)" \
+     && printf '%s\n' "$foi_out" | grep -qE '^force offline: 0 failed, [0-9]+ passed'; then
+    # the only in-image skips are the wrapper and tracking cases (scripts/ is not mounted)
+    pass "force: test_force_offline.py in-image (torch, scene config) ok — $(suite_summary "$foi_out")"
+else
+    fail "force: test_force_offline.py in-image failed in $ISAACLAB_IMAGE"
+    printf '%s\n' "$foi_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #

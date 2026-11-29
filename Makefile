@@ -80,6 +80,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.build isaaclab.check isaaclab.train isaaclab.eval isaaclab.test isaaclab.shell \
         isaaclab.z1.test isaaclab.z1.reach \
         isaaclab.prim.test isaaclab.prim.check isaaclab.prim.train isaaclab.prim.eval isaaclab.prim.track \
+        isaaclab.force.test isaaclab.force.check isaaclab.force.track \
         synergy.test synergy.gen \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
@@ -416,6 +417,21 @@ isaaclab.prim.eval: ## Score a primitive checkpoint on val (GPU): seed block 1,0
 
 isaaclab.prim.track: ## Log one finished primitive train + val-eval pair (logs/primitive_{train,eval}_<PRIM>.log) to MLflow synergy/w1/franka-<PRIM>-ref: reward=handwritten, git commit, seed, split, prereg, env steps, GPU-hours, Wilson CI, checkpoint artifacts — PRIM=transport|tilt ARGS="[--task-id t_x] [--store TEXT] [--print]"
 	@python3 scripts/primitive_track.py --primitive "$(PRIM)" $(ARGS)
+
+# Contact force for press / wipe: a Franka over a sensored plate (isaaclab/force*.py).
+# Measures only: no force band is set here (the prereg band is Alaa's).
+isaaclab.force.test: ## Offline contact-force checks (no GPU): normal_force on mocked sensor tensors (filtered, force_matrix_w=None, history), trace analysis, wrapper + tracking argv — host, then torch + the Isaac Lab scene config in the image on the TREE
+	python3 isaaclab/test_force_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_force_offline.py --require-isaaclab
+
+isaaclab.force.check: ## Contact-force check (GPU): blocks of known mass on a ContactSensor plate (m*g within 5 %), scripted differential-IK presses at >= 3 depths (force, noise, settle step at physics and env dt) — ARGS="[--num-envs 16] [--seed 0] [--depths 0.0005,0.001,0.002,0.005,0.01] [--label NAME]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/force_check.sh $(ARGS)
+
+isaaclab.force.track: ## Log one finished contact-force check (logs/force_check_<label>.log) to MLflow synergy/w1/force-check: git commit, seed, forces, noise, settle steps, summary + trace artifacts — ARGS="[--label check] [--task-id t_x] [--print]"
+	@python3 scripts/force_track.py $(ARGS)
 
 isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
