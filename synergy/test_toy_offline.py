@@ -51,14 +51,16 @@ class _Env:
 
 # =========================================================================== contract
 def test_real_modules_skip_today_with_the_module_name():
-    """selector / forward_model / loop do not exist; synergy.executor exists (the Pilot B
-    core) but has no trained checkpoint, so its entry point raises NotReady."""
-    os.environ.pop("BRAINSTACK_EXECUTOR_CKPT", None)
+    """forward_model / loop do not exist; synergy.executor (the Pilot B core) and
+    synergy.selector (the Pilot C core) exist but have no trained checkpoint, so their
+    entry points raise NotReady."""
+    for var in ("BRAINSTACK_EXECUTOR_CKPT", "BRAINSTACK_SELECTOR_CKPT", "BRAINSTACK_SELECTOR_DATA"):
+        os.environ.pop(var, None)
     for part in contract.PARTS:
         result, msg = contract.load_real(part)
         assert result is None and msg.startswith(f"SKIP real {part}"), msg
         assert contract.REAL_ENTRY[part].split(":")[0] in msg
-        assert ("does not exist yet" in msg) == (part != "executor"), msg
+        assert ("does not exist yet" in msg) == (part not in ("executor", "selector")), msg
 
 
 def test_not_ready_is_a_skip_with_its_reason_and_nothing_else_is():
