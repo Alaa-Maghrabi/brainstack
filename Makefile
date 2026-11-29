@@ -79,7 +79,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaac.harvest isaac.eval isaac.brain isaac.test \
         isaaclab.build isaaclab.check isaaclab.train isaaclab.eval isaaclab.test isaaclab.shell \
         isaaclab.z1.test isaaclab.z1.reach \
-        isaaclab.prim.test isaaclab.prim.check isaaclab.prim.train isaaclab.prim.eval \
+        isaaclab.prim.test isaaclab.prim.check isaaclab.prim.train isaaclab.prim.eval isaaclab.prim.track \
         synergy.test synergy.gen \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
@@ -413,6 +413,9 @@ isaaclab.prim.train: ## PPO on a primitive env (GPU), hand-written reference rew
 
 isaaclab.prim.eval: ## Score a primitive checkpoint on val (GPU): seed block 1,000,000, last step before the time-out, Wilson 95% CI — PRIM=transport|tilt ARGS="--checkpoint /checkpoints/isaaclab/runs/.../model_N.pt [--episodes 4096] [--seed 1000000] [--reward handwritten]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/primitive.sh eval --primitive "$(PRIM)" $(ARGS)
+
+isaaclab.prim.track: ## Log one finished primitive train + val-eval pair (logs/primitive_{train,eval}_<PRIM>.log) to MLflow synergy/w1/franka-<PRIM>-ref: reward=handwritten, git commit, seed, split, prereg, env steps, GPU-hours, Wilson CI, checkpoint artifacts — PRIM=transport|tilt ARGS="[--task-id t_x] [--store TEXT] [--print]"
+	@python3 scripts/primitive_track.py --primitive "$(PRIM)" $(ARGS)
 
 isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
