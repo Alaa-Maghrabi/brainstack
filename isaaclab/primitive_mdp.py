@@ -1,11 +1,11 @@
 """MDP terms of the Synergy primitive envs (`primitive_envs.py`) — import ONLY after Kit has booted.
 
-Like `z1_mdp.py` (which this imports, and which loads `pxr`), so `primitive_envs.py` names
+Like `z1_mdp.py`: this imports `ik_actions.py`, which loads `pxr`, so `primitive_envs.py` names
 everything here by string (`"primitive_mdp:<name>"`) and Isaac Lab resolves the names when
 the env is built.
 
   * actions       `TcpDeltaPoseAction` (TCP delta pose through differential IK, PLAN.md 4.2,
-                  with the corrected body-offset Jacobian of `z1_mdp.TcpDifferentialIKAction`
+                  with the corrected body-offset Jacobian of `ik_actions.TcpDifferentialIKAction`
                   and a per-step bound) and `GripperCommandAction` ([0, 1], 0 open, 1 closed)
   * reset         `reset_held_object`: the arm at a randomised hold pose, the object between
                   the closed fingers at the TCP (DECISIONS.md D20)
@@ -42,7 +42,7 @@ from isaaclab.utils.math import (  # noqa: E402
 
 import primitive_eval  # noqa: E402
 import primitive_lab as lab  # noqa: E402
-from z1_mdp import TcpDifferentialIKAction  # noqa: E402
+from ik_actions import TcpDifferentialIKAction  # noqa: E402
 
 COMMAND = primitive_eval.COMMAND_NAME
 

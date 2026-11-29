@@ -22,20 +22,21 @@ if str(HERE) not in sys.path:
 
 import torch  # noqa: E402
 
-from isaaclab.envs.mdp.actions.task_space_actions import DifferentialInverseKinematicsAction  # noqa: E402
 from isaaclab.envs.mdp.commands.pose_command import UniformPoseCommand  # noqa: E402
 from isaaclab.managers import SceneEntityCfg  # noqa: E402
 from isaaclab.utils.math import (  # noqa: E402
     combine_frame_transforms,
     compute_pose_error,
-    quat_apply,
     quat_error_magnitude,
     quat_mul,
-    skew_symmetric_matrix,
     subtract_frame_transforms,
 )
 
 import z1_lab  # noqa: E402
+
+# The robot-independent IK term lives in ik_actions.py; the names stay importable from here
+# (`"z1_mdp:TcpDifferentialIKAction"` in z1_env.py, `z1_mdp.offset_jacobian` in the tests).
+from ik_actions import TcpDifferentialIKAction, offset_jacobian  # noqa: E402, F401
 
 
 def _offsets(device) -> tuple[torch.Tensor, torch.Tensor]:
@@ -121,38 +122,6 @@ def spawn_z1_from_urdf(prim_path, cfg, translation=None, orientation=None, **kwa
         for root in find_matching_prims(prim_path) or [prim]:
             disable_gravity_under(root)
     return prim
-
-
-def offset_jacobian(jacobian_b: torch.Tensor, body_quat_b: torch.Tensor, offset_pos: torch.Tensor) -> torch.Tensor:
-    """Geometric Jacobian (N, 6, dof, root frame) of a point rigidly attached to a body
-    at `offset_pos` (BODY frame): v_tcp = v_body + w x (R r) = v_body - [R r]x w.
-    Angular rows are unchanged (same rigid body). Returns a new tensor."""
-    r_b = quat_apply(body_quat_b, offset_pos.expand(body_quat_b.shape[0], 3))
-    out = jacobian_b.clone()
-    out[:, 0:3, :] = out[:, 0:3, :] - torch.bmm(skew_symmetric_matrix(r_b), jacobian_b[:, 3:, :])
-    return out
-
-
-class TcpDifferentialIKAction(DifferentialInverseKinematicsAction):
-    """Isaac Lab's differential-IK action with a CORRECT body-offset Jacobian.
-
-    beta2.patch1's `_compute_frame_jacobian` shifts the linear rows by
-    `-skew(offset)` with the offset still in the BODY frame (it is never rotated into
-    the root frame). For the Z1's TCP, 0.185 m along link06 x, that Jacobian is
-    badly wrong: on GPU the arm moved AWAY from +z commands and reached 0/8 targets
-    (smoke2, t_f47d5026); the logged Jacobian equals the body-frame formula to 5e-4
-    and the root-frame one equals the URDF TCP Jacobian to 1e-11
-    (scratch/t_f47d5026/check_jacobian.py). The pose itself (`_compute_frame_pose`)
-    is right and is kept. Only the TCP's offset rotation must be identity (it is)."""
-
-    def _compute_frame_jacobian(self):
-        jacobian = self.jacobian_b
-        if self.cfg.body_offset is None:
-            return jacobian
-        _, body_quat_b = subtract_frame_transforms(
-            self._asset.data.root_pos_w.torch, self._asset.data.root_quat_w.torch,
-            self._asset.data.body_pos_w.torch[:, self._body_idx], self._asset.data.body_quat_w.torch[:, self._body_idx])
-        return offset_jacobian(jacobian, body_quat_b, self._offset_pos)
 
 
 class TcpPoseCommand(UniformPoseCommand):
