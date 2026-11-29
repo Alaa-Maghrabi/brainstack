@@ -15,6 +15,8 @@
 #               pairing, torch sm_120, rsl_rl, task registry) + scripts/test_isaaclab_wrapper.py
 #   synergy     synergy/test_synergy_offline.py on the host + in brainstack-isaaclab on the
 #               TREE (splits/leakage, post-conditions, start states, failures, LeRobot v3 schema)
+#   executor    synergy/executor/test_executor_offline.py on the host (torch-free cases) + in
+#               brainstack-isaaclab on the TREE, CPU (flow matching, F1/F2/F3, DAgger on a toy)
 #   eureka      eureka/test_eureka_offline.py on the host (cache, D2, ledger, 8x3 loop on
 #               fixtures) + in brainstack-isaaclab on the TREE (fixture rewards on torch)
 #   z1          isaaclab/test_z1_offline.py on the host (Z1 + gripper facts, IK contract,
@@ -240,6 +242,32 @@ elif syi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
 else
     fail "synergy: test_synergy_offline.py in-image failed or the dataset case did not run in $ISAACLAB_IMAGE"
     printf '%s\n' "$syi_out" | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3c2. executor — the Pilot B executor core (synergy/executor/, PLAN.md 4.5, 9.3): the
+#     torch-free cases on the host (package import, the contract's NotReady skip, the
+#     synergy/w3 tracking argv, import hygiene; never SKIPs), then the whole suite on CPU
+#     in brainstack-isaaclab on the TREE (no --gpus): config, flow-matching loss +
+#     condition dropout, Euler sampling, F1 / F2 / F3, one network call per Euler step,
+#     weight schedules, DAgger on the 2-D toy, the size report. SKIPs without the image.
+# --------------------------------------------------------------------------- #
+if ex_out="$(timeout 120 python3 synergy/executor/test_executor_offline.py 2>&1)"; then
+    pass "executor: test_executor_offline.py (host, torch-free cases) ok — $(suite_summary "$ex_out")"
+else
+    fail "executor: test_executor_offline.py (host) failed"
+    printf '%s\n' "$ex_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "executor: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — torch cases (toy DAgger, fusion)"
+elif exi_out="$(timeout 900 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/synergy/executor/test_executor_offline.py --require-torch 2>&1)" \
+     && printf '%s\n' "$exi_out" | grep -qE '^synergy executor offline: 0 failed, [0-9]+ passed, 0 skipped'; then
+    pass "executor: test_executor_offline.py in-image (torch, CPU) ok — $(suite_summary "$exi_out")"
+else
+    fail "executor: test_executor_offline.py in-image failed or skipped cases in $ISAACLAB_IMAGE"
+    printf '%s\n' "$exi_out" | grep -v 'WARNING\|INFO' | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #
