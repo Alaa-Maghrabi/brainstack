@@ -454,6 +454,10 @@ class OffAxis:
         self._peak: dict = {}
         self._acc: dict = {}
 
+    def arm_action(self):
+        """The (N, 6) arm action this accumulator reads for the step just taken."""
+        return self._arm_action()
+
     def object_values(self, state: dict) -> dict:
         """The measured object motion NOW, one row per env (see the block comment above)."""
         rot = tilt_rotvec(state, self.ref_quat)
@@ -498,7 +502,7 @@ class OffAxis:
                 old = _zeros(value, *value.shape[1:])
             self._final[name] = _where(a, value, old)
             self._max(self._peak, name, _abs(value), a)
-        act = self._arm_action()
+        act = self.arm_action()
         ok = ok & _finite(act).all(-1)
         mag = _abs(act)
         lin, ang = _norm(act[..., :3]), _norm(act[..., 3:])
@@ -722,6 +726,158 @@ def verify_checkpoint(path, expected: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# One evaluation, without Kit: everything `_run` does once the env and the policy exist.
+# Offline tests run these functions on a fake env, with the diagnostic on and off.
+# --------------------------------------------------------------------------- #
+RUN_META_KEYS = (
+    "task", "checkpoint", "seed", "split", "reward", "git_commit", "prereg", "step_dt",
+    "device", "eval_s",
+)  # fmt: skip
+READBACK_TOL = 1e-6  # m or rad: processed action vs raw x scale, bounded (float32 arithmetic)
+
+
+def checkpoint_gate(args):
+    """The checkpoint's sha256 once it is verified, or ``None`` when no check was asked for.
+
+    A plain evaluation (no ``--off-axis``, no ``--checkpoint-sha256``) is NOT hash-checked:
+    it scores any checkpoint, as before. With ``--off-axis`` the expected hash defaults to
+    the reference teacher's in isaaclab/README.md. Raises ``CheckpointMismatch`` / ``OSError``
+    before anything is loaded."""
+    if not (args.off_axis or args.checkpoint_sha256):
+        return None
+    expected = args.checkpoint_sha256 or readme_checkpoint_sha256(
+        next(p for p, t in TASKS.items() if t == args.task)
+    )
+    return verify_checkpoint(args.checkpoint, expected)
+
+
+def off_axis_observer(uenv, primitive: str, enabled: bool):
+    """The diagnostic's accumulator for the CURRENT reset, or ``None`` unless ``enabled``.
+
+    The start pose and the parameters are COPIES (the command term overwrites its buffers on
+    an auto-reset); the arm action read is the term's PROCESSED action (after the env's scale
+    and bound), never the raw policy output."""
+    if not enabled:
+        return None
+    import primitive_lab
+
+    term = uenv.command_manager.get_term(COMMAND_NAME)
+    arm = uenv.action_manager.get_term(ARM_ACTION_TERM)
+    return OffAxis(
+        primitive,
+        term.ref_obj_pos_w.clone(),
+        term.ref_obj_quat_w.clone(),
+        term.command.clone(),
+        lambda: arm.processed_actions,
+        max_delta=primitive_lab.ARM_MAX_DELTA,
+    )
+
+
+def run_meta(args, split: str, step_dt: float, device, eval_s: float) -> dict:
+    """The run's identity fields of the summary (``RUN_META_KEYS``, nothing else)."""
+    return {
+        "task": args.task,
+        "checkpoint": args.checkpoint,
+        "seed": args.seed,
+        "split": split,
+        "reward": args.reward,
+        "git_commit": args.commit,
+        "prereg": PREREG,
+        "step_dt": float(step_dt),
+        "device": str(device),
+        "eval_s": eval_s,
+    }
+
+
+def run_eval(
+    env, uenv, policy, args, split: str, primitive: str, sim_state, clip_actions=None, t0=None
+) -> int:
+    """Roll the policy out once, score it, write and print the summary. ``env`` is the
+    RSL-RL wrapper (``get_observations``, ``step``), ``uenv`` the env under it, ``policy``
+    the deterministic inference policy. With ``args.off_axis`` the same rollout feeds the
+    off-axis diagnostic; without it nothing of the diagnostic is built, written or printed."""
+    import torch
+
+    import primitive_lab
+
+    t0 = time.time() if t0 is None else t0
+    verified = getattr(args, "verified_sha256", None)
+    observer = off_axis_observer(uenv, primitive, bool(args.off_axis))
+    scale = torch.tensor(primitive_lab.ARM_ACTION_SCALE, device=uenv.device)
+    bound = torch.tensor(primitive_lab.ARM_MAX_DELTA, device=uenv.device)
+    obs = env.get_observations()
+    readback = 0.0
+
+    def step():
+        nonlocal obs, readback
+        action = policy(obs)  # the actor's mean: deterministic
+        obs, _, dones, _ = env.step(action)
+        if observer is not None:
+            # what the diagnostic READS must be the documented contract: raw x scale, bounded
+            raw = action[:, : scale.numel()]
+            if clip_actions is not None:
+                raw = torch.clamp(raw, -clip_actions, clip_actions)
+            want = torch.clamp(raw * scale, -bound, bound)
+            diff = (observer.arm_action() - want).abs().max(-1).values[~dones.bool()]
+            if diff.numel():
+                readback = max(readback, float(diff.max()))
+        policy.reset(dones)
+        return dones
+
+    with torch.inference_mode():
+        result = rollout(uenv, primitive, step, sim_state, observer)
+    if readback > READBACK_TOL:
+        raise RuntimeError(
+            f"the arm action the diagnostic read differs from raw x scale, bounded, by "
+            f"{readback:g}: not the processed action"
+        )
+    summary = summarise(primitive, result)
+    summary.update(run_meta(args, split, uenv.step_dt, uenv.device, round(time.time() - t0, 1)))
+    if verified:
+        summary["checkpoint_sha256"] = verified
+    if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    if observer is not None:
+        cols = observer.per_episode(result)
+        summary["off_axis"] = off_axis_summary(primitive, cols)
+        per_episode = os.path.splitext(args.out)[0] + ".npz"
+        digest = save_per_episode(per_episode, cols)
+        if not off_axis_reproduces(summary["off_axis"], load_per_episode(per_episode)):
+            raise RuntimeError(f"{per_episode} does not reproduce the off-axis summary")
+        summary["off_axis_run"] = {
+            "per_episode_file": per_episode,
+            "per_episode_sha256": digest,
+            "actions": "deterministic (the actor's mean, runner.get_inference_policy)",
+            "arm_action_readback_max_abs_diff": readback,
+            "arm_action_scale": list(primitive_lab.ARM_ACTION_SCALE),
+            "arm_action_max_delta": list(primitive_lab.ARM_MAX_DELTA),
+        }
+    if args.out:
+        with open(args.out, "w") as f:
+            f.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    print("PRIMITIVE_EVAL_SUMMARY: " + json.dumps(summary, sort_keys=True), flush=True)
+    print(
+        "PRIMITIVE_EVAL_TRACKING: " + json.dumps(tracking_payload(summary), sort_keys=True),
+        flush=True,
+    )
+    lo, hi = summary["wilson95"]
+    print(
+        f"PRIMITIVE_EVAL_OK: {summary['successes']}/{summary['episodes']} = {summary['success_rate']:.3f} "
+        f"(Wilson 95% [{lo:.3f}, {hi:.3f}]) on {args.task}, split {split}, reward={args.reward}",
+        flush=True,
+    )
+    if observer is not None:
+        oa = summary["off_axis"]
+        print(
+            f"PRIMITIVE_EVAL_OFF_AXIS: {oa['used']}/{oa['episodes']} episodes in the statistics "
+            f"(early {oa['early_done']}, non-finite {oa['nonfinite']}), per-episode values -> "
+            f"{summary['off_axis_run']['per_episode_file']}",
+            flush=True,
+        )
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # CLI: score an RSL-RL checkpoint (Kit).
 # --------------------------------------------------------------------------- #
 def _parse():
@@ -771,17 +927,13 @@ def main() -> int:
     if args.off_axis and not args.out:
         print("PRIMITIVE_EVAL_FAIL: --off-axis needs --out (the per-episode file)", flush=True)
         return 2
-    args.verified_sha256 = None
-    if args.off_axis or args.checkpoint_sha256:
-        # identity first: a file that is not the listed teacher is never loaded (nor replaced)
-        try:
-            expected = args.checkpoint_sha256 or readme_checkpoint_sha256(
-                next(p for p, t in TASKS.items() if t == args.task)
-            )
-            args.verified_sha256 = verify_checkpoint(args.checkpoint, expected)
-        except (CheckpointMismatch, OSError) as exc:
-            print(f"PRIMITIVE_EVAL_FAIL: {exc}", flush=True)
-            return 1
+    # identity first: a file that is not the listed teacher is never loaded (nor replaced)
+    try:
+        args.verified_sha256 = checkpoint_gate(args)
+    except (CheckpointMismatch, OSError) as exc:
+        print(f"PRIMITIVE_EVAL_FAIL: {exc}", flush=True)
+        return 1
+    if args.verified_sha256 is not None:
         print(f"PRIMITIVE_EVAL_CHECKPOINT_SHA256: {args.verified_sha256} (matches)", flush=True)
     import primitive_envs  # noqa: F401  (registers the gym ids; config classes only)
     from isaaclab_tasks.utils import launch_simulation, resolve_task_config
@@ -836,101 +988,19 @@ def _run(env_cfg, agent_cfg, args, split: str) -> int:
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
     runner.load(args.checkpoint)
     policy = runner.get_inference_policy(device=uenv.device)
-    obs = env.get_observations()
-
-    observer, readback = None, 0.0
-    if args.off_axis:
-        import primitive_lab
-
-        term = uenv.command_manager.get_term(COMMAND_NAME)
-        arm = uenv.action_manager.get_term(ARM_ACTION_TERM)
-        observer = OffAxis(
-            primitive,
-            term.ref_obj_pos_w.clone(),
-            term.ref_obj_quat_w.clone(),
-            term.command.clone(),
-            lambda: arm.processed_actions,
-            max_delta=primitive_lab.ARM_MAX_DELTA,
-        )
-        scale = torch.tensor(primitive_lab.ARM_ACTION_SCALE, device=uenv.device)
-        bound = torch.tensor(primitive_lab.ARM_MAX_DELTA, device=uenv.device)
-
-    def step():
-        nonlocal obs, readback
-        action = policy(obs)  # the actor's mean: deterministic
-        obs, _, dones, _ = env.step(action)
-        if observer is not None:
-            # what the diagnostic reads must be the documented contract: raw x scale, bounded
-            raw = action[:, : scale.numel()]
-            if agent_cfg.clip_actions is not None:
-                raw = torch.clamp(raw, -agent_cfg.clip_actions, agent_cfg.clip_actions)
-            want = torch.clamp(raw * scale, -bound, bound)
-            diff = (arm.processed_actions - want).abs().max(-1).values[~dones.bool()]
-            if diff.numel():
-                readback = max(readback, float(diff.max()))
-        policy.reset(dones)
-        return dones
-
-    with torch.inference_mode():
-        result = rollout(uenv, primitive, step, primitive_mdp.sim_state, observer)
-    summary = summarise(primitive, result)
-    summary.update(
-        {
-            "task": args.task,
-            "checkpoint": args.checkpoint,
-            "seed": args.seed,
-            "split": split,
-            "reward": args.reward,
-            "git_commit": args.commit,
-            "prereg": PREREG,
-            "step_dt": float(uenv.step_dt),
-            "device": str(uenv.device),
-            "eval_s": round(time.time() - t0, 1),
-        }
+    rc = run_eval(
+        env,
+        uenv,
+        policy,
+        args,
+        split,
+        primitive,
+        primitive_mdp.sim_state,
+        clip_actions=agent_cfg.clip_actions,
+        t0=t0,
     )
-    if args.verified_sha256:
-        summary["checkpoint_sha256"] = args.verified_sha256
-    if args.out:
-        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    if observer is not None:
-        cols = observer.per_episode(result)
-        summary["off_axis"] = off_axis_summary(primitive, cols)
-        per_episode = os.path.splitext(args.out)[0] + ".npz"
-        digest = save_per_episode(per_episode, cols)
-        if not off_axis_reproduces(summary["off_axis"], load_per_episode(per_episode)):
-            raise RuntimeError(f"{per_episode} does not reproduce the off-axis summary")
-        summary["off_axis_run"] = {
-            "per_episode_file": per_episode,
-            "per_episode_sha256": digest,
-            "actions": "deterministic (the actor's mean, runner.get_inference_policy)",
-            "arm_action_readback_max_abs_diff": readback,
-            "arm_action_scale": list(primitive_lab.ARM_ACTION_SCALE),
-            "arm_action_max_delta": list(primitive_lab.ARM_MAX_DELTA),
-        }
-    if args.out:
-        with open(args.out, "w") as f:
-            f.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-    print("PRIMITIVE_EVAL_SUMMARY: " + json.dumps(summary, sort_keys=True), flush=True)
-    print(
-        "PRIMITIVE_EVAL_TRACKING: " + json.dumps(tracking_payload(summary), sort_keys=True),
-        flush=True,
-    )
-    lo, hi = summary["wilson95"]
-    print(
-        f"PRIMITIVE_EVAL_OK: {summary['successes']}/{summary['episodes']} = {summary['success_rate']:.3f} "
-        f"(Wilson 95% [{lo:.3f}, {hi:.3f}]) on {args.task}, split {split}, reward={args.reward}",
-        flush=True,
-    )
-    if observer is not None:
-        oa = summary["off_axis"]
-        print(
-            f"PRIMITIVE_EVAL_OFF_AXIS: {oa['used']}/{oa['episodes']} episodes in the statistics "
-            f"(early {oa['early_done']}, non-finite {oa['nonfinite']}), per-episode values -> "
-            f"{summary['off_axis_run']['per_episode_file']}",
-            flush=True,
-        )
     env.close()
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

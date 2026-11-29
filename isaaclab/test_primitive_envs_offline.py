@@ -19,7 +19,10 @@ Host half (primitive_eval.py + primitive_lab.py, numpy):
     another episode's state, non-finite values; the per-episode file reproduces the summary;
     without the flag the summary keys, tags, metrics and wrapper argv are the pinned ones
   * the checkpoint's full sha256 is checked before anything is loaded (README row parser,
-    mismatch, missing file)
+    mismatch, missing file); a plain eval without --checkpoint-sha256 is not hash-checked
+  * `run_eval` (everything `_run` does once the env and the policy exist) on a fake env, flag
+    off and on: the default summary's exact keys, no diagnostic file or line without the flag,
+    start-pose copies, the PROCESSED arm action, the observer reaching the rollout
   * the randomisation stays inside the ID partition (never test_shift's)
   * the hold pose and the tilt range fit the Franka's joint limits
   * the GPU check's verdict logic names each failure
@@ -778,6 +781,12 @@ SUMMARY_KEYS = {
     "held_final", "error_median", "error_unit", "tolerance", "held_tol", "ever_success",
 }  # fmt: skip
 TRACKING_TAGS = {"git_commit", "split", "seed", "prereg", "reward", "primitive", "task", "device"}
+RUN_META = {
+    "task", "checkpoint", "seed", "split", "reward", "git_commit", "prereg", "step_dt", "device",
+    "eval_s",
+}  # fmt: skip
+# every field of a plain evaluation's summary JSON (what `make isaaclab.prim.eval` wrote before)
+DEFAULT_RUN_KEYS = SUMMARY_KEYS | {"horizon_steps", "scored_at_step"} | RUN_META
 TRACKING_METRICS = {
     "success_rate", "successes", "episodes", "wilson95_lo", "wilson95_hi", "early_done",
     "held_final",
@@ -923,6 +932,60 @@ class CheckpointHashTest(unittest.TestCase):
             rc, out = self._main(cli_args(ckpt, off_axis=True, out=None))
             self.assertEqual(rc, 2)
             self.assertIn("needs --out", out)
+
+    def test_a_plain_eval_is_not_hash_checked(self):
+        # no --off-axis, no --checkpoint-sha256: any checkpoint is scored, as before this task
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "model_7.pt"
+            ckpt.write_bytes(b"an eureka candidate, not a reference teacher")
+            with mock.patch.object(pe, "file_sha256", side_effect=AssertionError("hashed")):
+                with mock.patch.object(
+                    pe, "readme_checkpoint_sha256", side_effect=AssertionError("README read")
+                ):
+                    self.assertIsNone(pe.checkpoint_gate(cli_args(ckpt)))
+                    self.assertIsNone(pe.checkpoint_gate(cli_args(ckpt, task=lab.TRANSPORT_TASK)))
+            # asked for: the given hash, or with --off-axis the README's for THIS task
+            import hashlib
+
+            good = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+            self.assertEqual(pe.checkpoint_gate(cli_args(ckpt, checkpoint_sha256=good)), good)
+            self.assertEqual(
+                pe.checkpoint_gate(cli_args(ckpt, checkpoint_sha256=good, off_axis=True)), good
+            )
+            with self.assertRaisesRegex(pe.CheckpointMismatch, self.TILT):
+                pe.checkpoint_gate(cli_args(ckpt, off_axis=True))
+            with self.assertRaisesRegex(pe.CheckpointMismatch, self.TRANSPORT):
+                pe.checkpoint_gate(cli_args(ckpt, off_axis=True, task=lab.TRANSPORT_TASK))
+
+    def test_main_uses_the_gate_and_reports_only_a_verified_hash(self):
+        src = (HERE / "primitive_eval.py").read_text()
+        body = src[src.index("def main() -> int:") : src.index("def _run(")]
+        self.assertIn("args.verified_sha256 = checkpoint_gate(args)", body)
+        self.assertIn("if args.verified_sha256 is not None:", body)
+        self.assertNotIn("verify_checkpoint(", body)  # one gate, in one place
+        self.assertLess(body.index("checkpoint_gate(args)"), body.index("import primitive_envs"))
+
+    def test_a_malformed_expected_hash_is_named_as_such(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "m.pt"
+            ckpt.write_bytes(b"x")
+            for short in ("64cf2f55", "", None, "G" * 64):
+                with mock.patch.object(pe, "file_sha256", side_effect=AssertionError("hashed")):
+                    with self.assertRaisesRegex(pe.CheckpointMismatch, "64 lower-case hex"):
+                        pe.verify_checkpoint(ckpt, short)
+
+    def test_run_meta_is_exactly_the_identity_fields(self):
+        meta = pe.run_meta(cli_args("/checkpoints/m.pt"), "val", 0.02, "cuda:0", 12.3)
+        self.assertEqual(tuple(meta), pe.RUN_META_KEYS)
+        self.assertEqual(set(meta), RUN_META)
+        self.assertEqual(
+            meta,
+            {
+                "task": lab.TILT_TASK, "checkpoint": "/checkpoints/m.pt", "seed": 1_000_000,
+                "split": "val", "reward": "handwritten", "git_commit": "abc", "prereg": "none",
+                "step_dt": 0.02, "device": "cuda:0", "eval_s": 12.3,
+            },
+        )  # fmt: skip
 
     def test_a_test_split_seed_is_refused_with_the_diagnostic_too(self):
         for split in ("calib", "test_id", "test_shift", "test_compound"):
@@ -1492,6 +1555,10 @@ class TrackTest(unittest.TestCase):
             store = Path(tmp)
             for bad in (
                 {"commit": "abc123def456-dirty"},
+                # the SAME dirty commit in the run line and the summary: only the dirty check
+                # can refuse it
+                {"commit": "abc123def456-dirty", "git_commit": "abc123def456-dirty"},
+                {"commit": "unknown", "git_commit": "unknown"},
                 {"commit": "unknown"},
                 {"git_commit": "ffffffffffff"},
                 {"split": "train"},
@@ -1505,6 +1572,11 @@ class TrackTest(unittest.TestCase):
                     pt.offaxis_argv(
                         "tilt", pt.read_eval(self.offaxis_log(store, **dict(bad))), host_store=store
                     )
+            for commit, why in (("abc123def456-dirty", "not one clean commit"),
+                                ("unknown", "not one clean commit")):  # fmt: skip
+                log = self.offaxis_log(store, commit=commit, git_commit=commit)
+                with self.assertRaisesRegex(pt.LogError, why):
+                    pt.offaxis_argv("tilt", pt.read_eval(log), host_store=store)
             ev = pt.read_eval(self.offaxis_log(store))
             npz = store / "isaaclab/runs/x/offaxis_model_1499_seed1000000_n5.npz"
             cols = pe.load_per_episode(npz)
@@ -1730,6 +1802,308 @@ class RolloutTest(unittest.TestCase):
         env.episode_length_buf += 3
         with self.assertRaisesRegex(RuntimeError, "right after a reset"):
             pe.rollout(env, "transport", env.step, env.state)
+
+
+# --------------------------------------------------------------------------- #
+# `run_eval` on a fake env: the gate, the wiring and the summary `_run` hands over to.
+# --------------------------------------------------------------------------- #
+RUN_ACTION = (1.0, -2.0, 0.5, 4.0, 0.0, -1.0, 1.0)  # raw policy output, every env, every step
+# raw x (5 cm, 0.2 rad), bounded to (15 cm, 0.6 rad): rx 0.8 is cut to 0.6
+RUN_PROCESSED = (0.05, -0.10, 0.025, 0.60, 0.0, -0.20)
+RUN_REF_POS = ((0.50, 0.00, 0.25), (0.45, 0.10, 0.20), (0.55, -0.10, 0.30), (0.50, 0.05, 0.22))
+
+
+class _FakeArm:
+    def __init__(self, n: int, processed_is_raw: bool = False):
+        self.raw_actions = torch.zeros(n, 6)
+        self.processed_actions = torch.zeros(n, 6)
+        self.processed_is_raw = processed_is_raw
+
+    def apply(self, action):
+        self.raw_actions[:] = action[:, :6]
+        scale = torch.tensor(lab.ARM_ACTION_SCALE)
+        bound = torch.tensor(lab.ARM_MAX_DELTA)
+        self.processed_actions[:] = (
+            self.raw_actions
+            if self.processed_is_raw
+            else torch.clamp(self.raw_actions * scale, -bound, bound)
+        )
+
+
+class _FakeRunEnv:
+    """The wrapper AND the env under it: 4 envs, a 6-step horizon, 5 scored steps.
+
+      env 0  reaches the goal at step 3 and stays
+      env 1  never reaches it
+      env 2  is off the goal at step 1, ENDS EARLY at step 2, and the episode that follows in
+             its slot sits on the goal: neither `success` nor `ever` may count it
+      env 3  on the goal from the first step
+
+    transport: every object turns about WORLD z by 0.1 rad per step. tilt: every object moves
+    1 cm per step along world x from its start position. At step 3 the command term's start
+    pose buffers are overwritten in place, as an auto-reset would: a diagnostic holding the
+    live buffers instead of copies reads different numbers."""
+
+    num_envs = 4
+    max_episode_length = 6
+    device = "cpu"
+    step_dt = 0.02
+
+    def __init__(self, primitive: str, processed_is_raw: bool = False):
+        self.primitive = primitive
+        self.t = 0
+        n = self.num_envs
+        self.term = _FakeTerm(primitive, n)
+        self.term.ref_obj_pos_w = torch.tensor(RUN_REF_POS)
+        self.ref_pos = self.term.ref_obj_pos_w.clone()
+        self.ref_quat = self.term.ref_obj_quat_w.clone()
+        self.arm = _FakeArm(n, processed_is_raw)
+        self.term_calls = []
+        self.command_manager = mock.Mock()
+        self.command_manager.get_term = lambda name: self.term
+        self.action_manager = mock.Mock()
+        self.action_manager.get_term = self._action_term
+        self.episode_length_buf = torch.zeros(n, dtype=torch.long)
+
+    def _action_term(self, name):
+        self.term_calls.append(name)
+        if name != pe.ARM_ACTION_TERM:
+            raise KeyError(name)
+        return self.arm
+
+    # ---- the RSL-RL wrapper's side
+    def get_observations(self):
+        return torch.zeros(self.num_envs, 3)
+
+    def step(self, action):
+        self.t += 1
+        self.episode_length_buf += 1
+        self.arm.apply(action)
+        if self.t == 3:  # another episode's start pose lands in the term's buffers
+            self.term.ref_obj_pos_w[:] = 9.0
+            self.term.ref_obj_quat_w[:] = torch.tensor([0.0, 0.0, 0.0, 1.0])
+        dones = torch.tensor([False, False, self.t == 2, False])
+        return self.get_observations(), None, dones, {}
+
+    # ---- the env's side
+    def on_goal(self):
+        return [self.t >= 3, False, self.t >= 2, True]
+
+    def state(self, _uenv=None) -> dict:
+        n = self.num_envs
+        goal = self.on_goal()
+        if self.primitive == "transport":
+            target = self.term.target_w
+            far = torch.tensor([0.3, 0.3, 0.0])
+            pos = torch.stack([target[i] if goal[i] else target[i] + far for i in range(n)])
+            turn = torch.tensor(
+                primitives.quat_from_rotvec(np.array([0.0, 0.0, 0.1 * self.t])), dtype=torch.float32
+            )
+            quat = torch.stack([_torch_quat_mul(turn, self.ref_quat[i]) for i in range(n)])
+        else:
+            pos = self.ref_pos + torch.tensor([0.01 * self.t, 0.0, 0.0])
+            tilt = torch.tensor(
+                primitives.quat_from_rotvec(np.array(AXIS3) * math.radians(45.0)),
+                dtype=torch.float32,
+            )
+            quat = torch.stack(
+                [
+                    _torch_quat_mul(tilt, self.ref_quat[i]) if goal[i] else self.ref_quat[i]
+                    for i in range(n)
+                ]
+            )
+        return {
+            "ee_pos": pos.clone(),
+            "gripper_width": torch.full((n,), 0.048),
+            "gripper_closed": torch.ones(n, dtype=torch.bool),
+            "obj_pos": pos,
+            "obj_quat": quat,
+            "object_width": torch.full((n,), 0.048),
+        }
+
+
+def _torch_quat_mul(a, b):
+    return torch.tensor(
+        primitives.quat_mul(a.numpy().astype(float), b.numpy().astype(float)), dtype=torch.float32
+    )
+
+
+class _FakePolicy:
+    def __init__(self):
+        self.resets = 0
+
+    def __call__(self, obs):
+        return torch.tensor([RUN_ACTION] * obs.shape[0])
+
+    def reset(self, dones):
+        self.resets += 1
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the in-image half runs these)")
+class RunEvalTest(unittest.TestCase):
+    """What `_run` does after building the env and the policy, flag off and flag on."""
+
+    def run_eval(self, primitive: str, off_axis: bool, env=None, **over):
+        import contextlib
+        import io
+
+        env = env or _FakeRunEnv(primitive)
+        task = lab.TRANSPORT_TASK if primitive == "transport" else lab.TILT_TASK
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        out = Path(self.tmp.name) / "sub" / "result.json"
+        args = cli_args("/checkpoints/m.pt", task=task, off_axis=off_axis, out=str(out), **over)
+        buf = io.StringIO()
+        policy = _FakePolicy()
+        with contextlib.redirect_stdout(buf):
+            rc = pe.run_eval(env, env, policy, args, "val", primitive, env.state)
+        self.assertEqual(rc, 0)
+        self.assertEqual(policy.resets, 5)
+        return env, json.loads(out.read_text()), out, buf.getvalue()
+
+    def test_without_the_flag_the_summary_is_exactly_the_default_one(self):
+        for primitive in pe.PRIMITIVES:
+            env, summary, out, printed = self.run_eval(primitive, off_axis=False)
+            self.assertEqual(set(summary), DEFAULT_RUN_KEYS, primitive)
+            self.assertEqual(env.term_calls, [])  # the diagnostic was not even built
+            self.assertEqual(sorted(f.name for f in out.parent.iterdir()), ["result.json"])
+            self.assertNotIn("OFF_AXIS", printed)
+            self.assertNotIn("oa_", printed)
+            self.assertNotIn("CHECKPOINT_SHA256", printed)
+            lines = [line.split(":")[0] for line in printed.splitlines()]
+            self.assertEqual(
+                lines, ["PRIMITIVE_EVAL_SUMMARY", "PRIMITIVE_EVAL_TRACKING", "PRIMITIVE_EVAL_OK"]
+            )
+            tracking = json.loads(printed.splitlines()[1].split(": ", 1)[1])
+            self.assertEqual(set(tracking["tags"]), TRACKING_TAGS)
+            self.assertEqual(set(tracking["metrics"]), TRACKING_METRICS)
+            self.assertEqual(json.loads(printed.splitlines()[0].split(": ", 1)[1]), summary)
+            # the score of the table in _FakeRunEnv: env 0 and 3 succeed, env 2 ended early
+            self.assertEqual(
+                (summary["episodes"], summary["successes"], summary["early_done"],
+                 summary["ever_success"], summary["held_final"]),
+                (4, 2, 1, 2, 3),
+            )  # fmt: skip
+            self.assertEqual((summary["split"], summary["prereg"], summary["seed"]),
+                             ("val", "none", 1_000_000))  # fmt: skip
+
+    def test_an_early_ended_env_that_succeeds_later_never_counts_as_ever_success(self):
+        for primitive in pe.PRIMITIVES:
+            env = _FakeRunEnv(primitive)
+            policy = _FakePolicy()
+
+            def step(env=env, policy=policy):
+                return env.step(policy(env.get_observations()))[2]
+
+            result = pe.rollout(env, primitive, step, env.state)
+            self.assertEqual(result["early"].tolist(), [False, False, True, False])
+            self.assertEqual(result["success"].tolist(), [True, False, False, True])
+            # env 2 is on the goal from step 2 on, but that is the NEXT episode in its slot
+            self.assertEqual(result["ever"].tolist(), [True, False, False, True], primitive)
+            self.assertEqual(pe.summarise(primitive, result)["ever_success"], 2)
+
+    def test_with_the_flag_only_the_diagnostic_fields_are_added_and_the_score_is_the_same(self):
+        for primitive in pe.PRIMITIVES:
+            _, plain, _, _ = self.run_eval(primitive, off_axis=False)
+            env, summary, out, printed = self.run_eval(
+                primitive, off_axis=True, verified_sha256="ab" * 32
+            )
+            self.assertEqual(
+                set(summary) - DEFAULT_RUN_KEYS, {"off_axis", "off_axis_run", "checkpoint_sha256"}
+            )
+            for key in DEFAULT_RUN_KEYS - {"eval_s"}:
+                self.assertEqual(summary[key], plain[key], (primitive, key))
+            self.assertEqual(env.term_calls, [pe.ARM_ACTION_TERM])
+            self.assertEqual(
+                sorted(f.name for f in out.parent.iterdir()), ["result.json", "result.npz"]
+            )
+            run = summary["off_axis_run"]
+            self.assertEqual(run["per_episode_file"], str(out.with_suffix(".npz")))
+            self.assertEqual(run["per_episode_sha256"], pe.file_sha256(out.with_suffix(".npz")))
+            self.assertTrue(
+                pe.off_axis_reproduces(
+                    summary["off_axis"], pe.load_per_episode(out.with_suffix(".npz"))
+                )
+            )
+            self.assertEqual(run["arm_action_readback_max_abs_diff"], 0.0)
+            self.assertIn("PRIMITIVE_EVAL_OFF_AXIS: 3/4 episodes in the statistics", printed)
+            oa = summary["off_axis"]
+            self.assertEqual(
+                (oa["episodes"], oa["successes"], oa["early_done"], oa["nonfinite"], oa["used"]),
+                (4, 2, 1, 0, 3),
+            )
+
+    def test_the_observer_reaches_the_rollout_and_reads_the_start_pose_copies(self):
+        # transport: 0.1 rad about world z per step from the START orientation -> 0.5 at the
+        # scored step for a full episode, 0.1 for env 2 (one own step). The term's buffers are
+        # overwritten at step 3; a live reference would measure from the new orientation.
+        _, _, out, _ = self.run_eval("transport", off_axis=True)
+        cols = pe.load_per_episode(out.with_suffix(".npz"))
+        self.assertEqual(cols["steps"].tolist(), [5, 5, 1, 5])  # every scored step was seen
+        np.testing.assert_allclose(cols["rot_angle_final"], [0.5, 0.5, 0.1, 0.5], atol=1e-5)
+        np.testing.assert_allclose(cols["rot_final"][0], [0.0, 0.0, 0.5], atol=1e-5)
+        np.testing.assert_allclose(cols["rot_angle_peak"], [0.5, 0.5, 0.1, 0.5], atol=1e-5)
+        # tilt: 1 cm per step along world x from the START position (not from the origin, not
+        # from the overwritten buffer); 45 deg about the commanded axis where the goal is met
+        _, _, out, _ = self.run_eval("tilt", off_axis=True)
+        cols = pe.load_per_episode(out.with_suffix(".npz"))
+        np.testing.assert_allclose(cols["disp_final"][:, 0], [0.05, 0.05, 0.01, 0.05], atol=1e-6)
+        np.testing.assert_allclose(cols["disp_final"][:, 1:], 0.0, atol=1e-6)
+        np.testing.assert_allclose(cols["disp_norm_peak"], [0.05, 0.05, 0.01, 0.05], atol=1e-6)
+        np.testing.assert_allclose(
+            cols["tilt_angle_final"], [math.radians(45.0), 0.0, 0.0, math.radians(45.0)], atol=1e-5
+        )
+        np.testing.assert_allclose(cols["offaxis_angle_peak"], 0.0, atol=1e-5)
+        np.testing.assert_allclose(cols["params"][:, 2], math.radians(45.0), atol=1e-6)
+
+    def test_the_arm_action_recorded_is_the_processed_one(self):
+        env, summary, out, _ = self.run_eval("tilt", off_axis=True)
+        cols = pe.load_per_episode(out.with_suffix(".npz"))
+        for i in range(4):
+            np.testing.assert_allclose(cols["action_mean"][i], RUN_PROCESSED, atol=1e-6)
+            np.testing.assert_allclose(cols["action_peak"][i], np.abs(RUN_PROCESSED), atol=1e-6)
+        self.assertEqual(cols["action_bound_steps"].tolist(), [5.0, 5.0, 1.0, 5.0])  # rx on 0.6
+        self.assertFalse(np.allclose(cols["action_peak"][0], np.abs(RUN_ACTION[:6])))  # not raw
+        self.assertEqual(summary["off_axis_run"]["arm_action_scale"], list(lab.ARM_ACTION_SCALE))
+        self.assertEqual(summary["off_axis_run"]["arm_action_max_delta"], list(lab.ARM_MAX_DELTA))
+        # the accessor itself: the term's processed tensor, not its raw one
+        obs = pe.off_axis_observer(env, "tilt", True)
+        self.assertTrue(torch.equal(obs.arm_action(), env.arm.processed_actions))
+        self.assertFalse(torch.equal(obs.arm_action(), env.arm.raw_actions))
+        self.assertIsNone(pe.off_axis_observer(env, "tilt", False))
+
+    def test_a_term_whose_processed_action_is_not_the_contract_stops_the_run(self):
+        env = _FakeRunEnv("transport", processed_is_raw=True)
+        with self.assertRaisesRegex(RuntimeError, "not the processed action"):
+            self.run_eval("transport", off_axis=True, env=env)
+        # the same term is no obstacle to a plain evaluation: it does not look at it
+        env = _FakeRunEnv("transport", processed_is_raw=True)
+        _, summary, _, _ = self.run_eval("transport", off_axis=False, env=env)
+        self.assertEqual(set(summary), DEFAULT_RUN_KEYS)
+
+    def test_start_pose_references_are_copies_of_the_term_buffers(self):
+        env = _FakeRunEnv("tilt")
+        obs = pe.off_axis_observer(env, "tilt", True)
+        for mine, theirs in (
+            (obs.ref_pos, env.term.ref_obj_pos_w),
+            (obs.ref_quat, env.term.ref_obj_quat_w),
+            (obs.params, env.term.command),
+        ):
+            self.assertTrue(torch.equal(mine, theirs))
+            self.assertIsNot(mine, theirs)
+            before = mine.clone()
+            theirs += 1.0
+            self.assertTrue(torch.equal(mine, before))
+        np.testing.assert_allclose(obs.ref_pos.numpy(), np.array(RUN_REF_POS), atol=1e-6)
+
+    def test_run_is_only_kit_construction_around_run_eval(self):
+        src = (HERE / "primitive_eval.py").read_text()
+        body = src[src.index("def _run(") : src.index('if __name__ == "__main__":')]
+        self.assertIn("rc = run_eval(", body)
+        for moved in ("off_axis", "OffAxis", "rollout(", "summarise(", "json.dumps", "observer"):
+            self.assertNotIn(moved, body, moved)  # nothing of the gate or the wiring is left here
+        self.assertIn("primitive_mdp.sim_state,", body)
+        self.assertIn("clip_actions=agent_cfg.clip_actions,", body)
 
 
 # --------------------------------------------------------------------------- #
