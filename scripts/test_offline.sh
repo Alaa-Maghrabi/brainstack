@@ -29,6 +29,10 @@
 #               and recorded states, start-state save / restore, PLAN.md 4.9 post-condition
 #               columns, wrapper, tracking) + in brainstack-isaaclab on the TREE (torch, the
 #               scene config: no bead fraction, no env)
+#   wipe        isaaclab/test_wipe_offline.py on the host (force-band success on hand-built
+#               and recorded episodes, start-state save / restore, press + push
+#               post-conditions, wrapper, tracking) + in brainstack-isaaclab on the TREE
+#               (torch, the scene config: no force band, no env)
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
 #               the Cosmos-Reason2 smoke judges its reply by) and
@@ -377,6 +381,37 @@ elif poi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
 else
     fail "pour: test_pour_offline.py in-image failed in $ISAACLAB_IMAGE"
     printf '%s\n' "$poi_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3i. wipe — the Pilot B wipe scene (isaaclab/wipe*.py, press + push in
+#     isaaclab/postcond.py), a held-out pair: the force-band success function on hand-built
+#     episodes (79 % vs 81 % of the path in band, force above / below a FIXTURE band; no
+#     band raises) and on episodes recorded by the GPU check, start states (seed -> draw,
+#     save / load, restore errors at 1e-5, test seeds refused), the press / push
+#     post-conditions against synergy.primitives and the PLAN.md 4.9 columns,
+#     scripts/wipe_check.sh argv, scripts/wipe_track.py (host, numpy); then torch and the
+#     scene config on the TREE in brainstack-isaaclab (no Kit). The in-image half SKIPs
+#     without the image.
+# --------------------------------------------------------------------------- #
+if wo_out="$(timeout 300 python3 isaaclab/test_wipe_offline.py 2>&1)"; then
+    pass "wipe: test_wipe_offline.py (host) ok — $(suite_summary "$wo_out")"
+else
+    fail "wipe: test_wipe_offline.py (host) failed"
+    printf '%s\n' "$wo_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "wipe: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — torch + scene config"
+elif woi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro" \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/isaaclab/test_wipe_offline.py --require-isaaclab 2>&1)" \
+     && printf '%s\n' "$woi_out" | grep -qE '^wipe offline: 0 failed, [0-9]+ passed'; then
+    # the only in-image skips are the wrapper and tracking cases (scripts/ is not mounted)
+    pass "wipe: test_wipe_offline.py in-image (torch, scene config) ok — $(suite_summary "$woi_out")"
+else
+    fail "wipe: test_wipe_offline.py in-image failed in $ISAACLAB_IMAGE"
+    printf '%s\n' "$woi_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #
