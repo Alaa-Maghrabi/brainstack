@@ -3,7 +3,7 @@
     isaaclab.sh -p synergy/generate.py --headless --split train --episodes 8
         [--first 0] [--instance-index 0] [--failure-fraction 0.5] [--max-steps 600]
         [--name p0sample] [--datasets-root /data] [--prereg none] [--git-commit SHA]
-        [--overwrite]
+        [--ik-term corrected|stock] [--overwrite]
 
 Writes (container paths; /data = $NAS_DATASETS = /mnt/nas/datasets/brainstack):
 
@@ -49,6 +49,9 @@ def _parse():
     p.add_argument("--datasets-root", default="/data")
     p.add_argument("--prereg", default="none")
     p.add_argument("--git-commit", default="unknown")
+    p.add_argument("--ik-term", default="corrected", choices=("corrected", "stock"),
+                   help="arm action term: the corrected differential IK (default, D29) or Isaac Lab's "
+                        "stock one (paired comparisons only)")
     p.add_argument("--overwrite", action="store_true")
     add_launcher_args(p)
     args, hydra_args = setup_preset_cli(p)
@@ -84,7 +87,7 @@ def main() -> int:
         shutil.rmtree(out)
     scale = splits.dr_partition(args.split)["object_scale"][args.instance_index]
     env_cfg, _ = resolve_task_config(franka_adapter.TASK, None)   # no agent config: scripted expert
-    franka_adapter.configure(env_cfg, scale, episode_s=(args.max_steps + 100) * 0.02)
+    franka_adapter.configure(env_cfg, scale, episode_s=(args.max_steps + 100) * 0.02, ik_term=args.ik_term)
     env_cfg.seed = splits.seed_for(args.split, args.first)
     if args.device is not None:
         env_cfg.sim.device = args.device
@@ -110,7 +113,7 @@ def _run(env_cfg, args, out: Path, scale: float) -> int:
     t0 = time.time()
     held = splits.load_compound_split()["held_out_pairs"]
     env = gym.make(franka_adapter.TASK, cfg=env_cfg)
-    adapter = franka_adapter.FrankaLiftAdapter(env, scale)
+    adapter = franka_adapter.FrankaLiftAdapter(env, scale, ik_term=args.ik_term)
     store = start_states.StartStateStore(start_state_root(args.datasets_root))
     writer = schema.SynergyWriter(out, split=args.split, fps=round(1 / adapter.dt),
                                   held_out_pairs=held, prereg_version=args.prereg)
@@ -152,6 +155,7 @@ def _run(env_cfg, args, out: Path, scale: float) -> int:
         "failures_scheduled": sum(r["failure_type"] != "none" for r in rows),
         "failures_injected": sum(r["failure_step"] >= 0 for r in rows),
         "object_instance_scale": scale, "prereg": args.prereg, "git_commit": args.git_commit,
+        "ik_term": adapter.ik_term, "ik_term_class": adapter.ik_term_class,
         "max_restore_err": {k: max(r["restore_errors"].get(k, 0.0) for r in rows)
                             for k in ("joint", "pos", "quat", "settled_obj_xy_drift")},
         "wall_s": round(time.time() - t0, 1), "episodes": rows,

@@ -626,8 +626,15 @@ def test_wrapper_dry_run_mounts_the_tree_and_the_nas_and_validates_args():
     for frag in ("/opt/brainstack-tree/synergy/generate.py", "--headless", "--split calib",
                  "--episodes 3", "/tmp/nas-ds:/data", "synergy:/opt/brainstack-tree/synergy:ro",
                  "isaac:/opt/brainstack-tree/isaac:ro", "--prereg none", "--git-commit",
-                 "synergy_franka_p0sample_calib"):
+                 "isaaclab:/opt/brainstack-tree/isaaclab:ro", "synergy_franka_p0sample_calib"):
         assert frag in out, (frag, out)
+    assert "--ik-term" not in out   # the default (corrected) is generate.py's, not the wrapper's
+    r = subprocess.run(["bash", str(script), "gen", "--split", "val", "--ik-term", "stock", "--dry-run"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0 and "--ik-term stock" in r.stdout, (r.stdout, r.stderr)
+    r = subprocess.run(["bash", str(script), "gen", "--split", "val", "--ik-term", "other", "--dry-run"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 2, (r.stdout, r.stderr)
     for bad in (["--split", "test"], ["--split", "train", "--name", "a/b"], ["--split", "train", "--bogus"]):
         r = subprocess.run(["bash", str(script), "gen", *bad, "--dry-run"], capture_output=True, text=True, env=env)
         assert r.returncode == 2, (bad, r.stdout, r.stderr)
@@ -693,6 +700,31 @@ def test_generate_entry_point_checks_the_guard_before_kit_boots():
     main_src = src[src.index("def main()"):src.index("def _run(")]
     assert "check_generation_allowed(args.split, args.prereg)" in main_src
     assert main_src.index("check_generation_allowed") < main_src.index("launch_simulation(")
+
+
+def test_franka_adapter_selects_the_corrected_ik_term_by_default():
+    """D29: the generator's Franka adapter uses the corrected IK term unless told otherwise.
+    Host half: constants, the refusal, and generate.py's wiring (the Isaac Lab half, the real
+    scene config, is isaaclab/test_ik_offline.py::AdapterTermTest)."""
+    from synergy import franka_adapter as fa
+
+    assert fa.DEFAULT_IK_TERM == "corrected" and sorted(fa.IK_TERMS) == ["corrected", "stock"]
+    assert fa.IK_TERMS["corrected"] == ("ik_actions:TcpDifferentialIKAction",
+                                        "ik_actions.TcpDifferentialIKAction")
+    assert fa.IK_TERMS["stock"][0] is None      # the stock scene's own term is left in place
+
+    class _Cfg:
+        pass
+
+    assert _raises(ValueError, fa.select_ik_term, _Cfg(), "pinv")
+    cfg = _Cfg()
+    fa.select_ik_term(cfg, "stock")
+    assert not hasattr(cfg, "actions")          # stock = nothing touched
+    src = (HERE / "generate.py").read_text()
+    assert 'p.add_argument("--ik-term", default="corrected", choices=("corrected", "stock")' in src
+    assert "ik_term=args.ik_term)" in src[src.index("franka_adapter.configure("):][:200]
+    assert "FrankaLiftAdapter(env, scale, ik_term=args.ik_term)" in src
+    assert '"ik_term": adapter.ik_term, "ik_term_class": adapter.ik_term_class' in src
 
 
 # =========================================================================== hygiene

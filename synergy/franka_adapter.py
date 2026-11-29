@@ -10,7 +10,13 @@ generator needs and says so:
 * contact sensors on the two fingers (``activate_contact_sensors`` on the robot
   spawn) — the press post-condition reads their net +z force;
 * the cube's uniform scale = the run's object instance (split DR partition);
-* the command's debug marker off.
+* the command's debug marker off;
+* the arm term = ``ik_actions.TcpDifferentialIKAction`` (``isaaclab/ik_actions.py``), the
+  stock differential-IK term with a correct body-offset Jacobian. The stock term's linear
+  rows are 36 to 51 % off for this TCP (measured, t_b04ddf36, DECISIONS.md D29): a commanded
+  pure rotation also moved the TCP about 19 cm per radian. Offset (0.107 m), scale, DLS and
+  relative mode are the stock scene's, so what an action MEANS is unchanged.
+  ``ik_term="stock"`` keeps the stock term, for paired comparisons only.
 
 Conventions (match ``synergy.primitives``): env-local positions (env origin
 subtracted), quaternions ``(x, y, z, w)`` (Isaac Lab 3.0's order), the schema
@@ -21,6 +27,9 @@ scale 0.5, ``BinaryJointPositionAction``: negative = close).
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import numpy as np
 
 from synergy import start_states
@@ -30,15 +39,41 @@ TASK = "Isaac-Lift-Cube-Franka-IK-Rel-v0"
 IK_SCALE = 0.5
 DEXCUBE_EDGE = 2 * start_states.DEXCUBE_HALF
 SETTLE_STEPS = 15          # zero-action steps after a restore, before step 0 (not logged)
+# The arm action term per `ik_term`: (class_type to set or None = leave the stock scene's, the
+# class the built env must then hold). "corrected" is the default (D29).
+IK_TERMS = {
+    "corrected": ("ik_actions:TcpDifferentialIKAction", "ik_actions.TcpDifferentialIKAction"),
+    "stock": (None, "isaaclab.envs.mdp.actions.task_space_actions.DifferentialInverseKinematicsAction"),
+}
+DEFAULT_IK_TERM = "corrected"
+IK_ACTIONS_DIR = Path(__file__).resolve().parents[1] / "isaaclab"   # holds ik_actions.py
 
 
 def _t(x):
     return x.torch if hasattr(x, "torch") else x
 
 
-def configure(env_cfg, object_scale: float, episode_s: float) -> None:
+def select_ik_term(env_cfg, ik_term: str = DEFAULT_IK_TERM) -> None:
+    """Point the scene's arm action at the term named by `ik_term`; nothing else changes."""
+    if ik_term not in IK_TERMS:
+        raise ValueError(f"ik_term must be one of {sorted(IK_TERMS)}, got {ik_term!r}")
+    class_type, _ = IK_TERMS[ik_term]
+    if class_type is None:
+        return
+    if not (IK_ACTIONS_DIR / "ik_actions.py").is_file():
+        raise RuntimeError(f"{IK_ACTIONS_DIR}/ik_actions.py is missing (mount isaaclab/ beside synergy/)")
+    if str(IK_ACTIONS_DIR) not in sys.path:
+        sys.path.insert(0, str(IK_ACTIONS_DIR))   # the managers resolve "ik_actions:..." by import
+    # a plain str set on a built config is not callable; beta2 wraps its defaults the same way
+    from isaaclab.utils.string import ResolvableString
+
+    env_cfg.actions.arm_action.class_type = ResolvableString(class_type)
+
+
+def configure(env_cfg, object_scale: float, episode_s: float, ik_term: str = DEFAULT_IK_TERM) -> None:
     from isaaclab.sensors import ContactSensorCfg
 
+    select_ik_term(env_cfg, ik_term)
     env_cfg.scene.num_envs = 1
     env_cfg.episode_length_s = float(episode_s)
     env_cfg.terminations.object_dropping = None
@@ -51,7 +86,7 @@ def configure(env_cfg, object_scale: float, episode_s: float) -> None:
 
 
 class FrankaLiftAdapter:
-    def __init__(self, env, object_scale: float):
+    def __init__(self, env, object_scale: float, ik_term: str = DEFAULT_IK_TERM):
         import torch
 
         self.torch = torch
@@ -72,6 +107,12 @@ class FrankaLiftAdapter:
         self.closed = False
         self.t = 0.0
         self.env_ids = torch.tensor([0], device=self.dev, dtype=torch.long)
+        cls = type(self.u.action_manager.get_term("arm_action"))
+        self.ik_term = ik_term
+        self.ik_term_class = f"{cls.__module__}.{cls.__qualname__}"
+        if self.ik_term_class != IK_TERMS[ik_term][1]:   # exact class: a subclass is another term
+            raise RuntimeError(f"ik_term={ik_term!r} but the env's arm term is {self.ik_term_class} "
+                               "(was the env config built by franka_adapter.configure?)")
 
     # ------------------------------------------------------------- helpers
     def default_joint_pos(self) -> np.ndarray:

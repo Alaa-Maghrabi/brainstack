@@ -7,9 +7,11 @@
 #
 #   scripts/synergy.sh gen --split S [--episodes N] [--first K] [--instance-index I]
 #                          [--failure-fraction F] [--max-steps N] [--name TAG] [--prereg V]
-#                          [--overwrite] [--timeout SEC] [--dry-run]
-#       synergy/generate.py --headless, from the TREE (bind-mounted read-only, no
-#       image rebuild needed). Writes $NAS_DATASETS/lerobot/brainstack/synergy_franka_<TAG>_<S>/
+#                          [--ik-term corrected|stock] [--overwrite] [--timeout SEC] [--dry-run]
+#       synergy/generate.py --headless, from the TREE (synergy/, isaac/ and isaaclab/
+#       bind-mounted read-only, no image rebuild needed). --ik-term: the arm's differential-IK
+#       term, default the corrected one (isaaclab/ik_actions.py, DECISIONS.md D29); stock =
+#       Isaac Lab's own, for paired comparisons. Writes $NAS_DATASETS/lerobot/brainstack/synergy_franka_<TAG>_<S>/
 #       and the start states to $NAS_DATASETS/synergy/start_states/franka/.
 #       Success = SYNERGY_GEN_OK in the output (dataset written and re-validated from disk).
 #
@@ -23,7 +25,7 @@ cd "$repo_root"
 IMAGE="${ISAACLAB_IMAGE:-brainstack-isaaclab:latest}"
 NAS_DATASETS="${NAS_DATASETS:-/mnt/nas/datasets/brainstack}"
 
-usage() { sed -n '2,16p' "$0"; }
+usage() { sed -n '2,19p' "$0"; }
 
 mode="${1:-}"
 [[ $# -gt 0 ]] && shift
@@ -49,6 +51,11 @@ while [[ $# -gt 0 ]]; do
         --overwrite) pass+=("$1"); shift ;;
         --episodes|--first|--instance-index|--failure-fraction|--max-steps)
             pass+=("$1" "${2:-}"); shift 2 ;;
+        --ik-term)
+            case "${2:-}" in
+                corrected|stock) pass+=("$1" "$2"); shift 2 ;;
+                *) echo "--ik-term must be corrected or stock (got '${2:-}')" >&2; exit 2 ;;
+            esac ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -73,7 +80,7 @@ case "$SPLIT" in
         fi ;;
 esac
 commit="$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
-if [[ -n "$(git status --porcelain -- synergy isaac/lerobot_writer.py 2>/dev/null)" ]]; then
+if [[ -n "$(git status --porcelain -- synergy isaac/lerobot_writer.py isaaclab/ik_actions.py 2>/dev/null)" ]]; then
     commit="${commit}-dirty"
 fi
 
@@ -92,6 +99,7 @@ args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g --name "$name"
       -e ACCEPT_EULA=Y -e PRIVACY_CONSENT=Y -e OMNI_KIT_ACCEPT_EULA=YES
       -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro"
       -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro"
+      -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro"
       -v "$NAS_DATASETS:/data")
 for c in "${caches[@]}"; do args+=(-v "$c"); done
 args+=("$IMAGE" /opt/brainstack-tree/synergy/generate.py --headless

@@ -872,6 +872,100 @@ class OneImplementationTest(unittest.TestCase):
             franka_ik_check.configure(resolve_task_config(ik_lab.TASK, None)[0], "other", 0)
 
 
+@unittest.skipUnless(HAVE_ISAACLAB, "isaaclab not importable (host) — runs in brainstack-isaaclab")
+class AdapterTermTest(unittest.TestCase):
+    """synergy/franka_adapter.configure on the REAL stock scene config (D29)."""
+
+    def cfg(self, **kw):
+        import isaaclab_tasks  # noqa: F401
+        from isaaclab_tasks.utils import resolve_task_config
+
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        from synergy import franka_adapter
+
+        cfg, _ = resolve_task_config(franka_adapter.TASK, None)
+        before = cfg.actions.arm_action.to_dict()
+        franka_adapter.configure(cfg, 0.8, 10.0, **kw)
+        return franka_adapter, cfg, before
+
+    def test_default_is_the_shared_corrected_term_and_nothing_else_moves(self):
+        import ik_actions
+
+        fa, cfg, before = self.cfg()
+        arm = cfg.actions.arm_action
+        self.assertTrue(callable(arm.class_type))
+        self.assertIs(_resolve(arm.class_type), ik_actions.TcpDifferentialIKAction)
+        cls = ik_actions.TcpDifferentialIKAction
+        self.assertEqual(f"{cls.__module__}.{cls.__qualname__}", fa.IK_TERMS["corrected"][1])
+        self.assertEqual(fa.IK_TERMS["corrected"][0], ik_lab.CORRECTED_CLASS_TYPE)
+        self.assertEqual(fa.TASK, ik_lab.TASK)
+        after = arm.to_dict()
+        before.pop("class_type"), after.pop("class_type")
+        self.assertEqual(
+            after, before
+        )  # offset 0.107, scale 0.5, DLS, relative: the action's meaning
+        self.assertEqual((tuple(arm.body_offset.pos), arm.scale), ((0.0, 0.0, 0.107), fa.IK_SCALE))
+
+    def test_stock_is_kept_only_when_asked(self):
+        from isaaclab.envs.mdp.actions.task_space_actions import (
+            DifferentialInverseKinematicsAction as Stock,
+        )
+
+        fa, cfg, _ = self.cfg(ik_term="stock")
+        self.assertIs(_resolve(cfg.actions.arm_action.class_type), Stock)
+        self.assertEqual(f"{Stock.__module__}.{Stock.__qualname__}", fa.IK_TERMS["stock"][1])
+        with self.assertRaises(ValueError):
+            self.cfg(ik_term="pinv")
+
+    def test_adapter_refuses_an_env_whose_term_is_not_the_one_asked_for(self):
+        import ik_actions
+        from isaaclab.envs.mdp.actions.task_space_actions import (
+            DifferentialInverseKinematicsAction as Stock,
+        )
+
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        from synergy import franka_adapter as fa
+
+        def fake_env(term_cls):
+            import torch
+
+            term = object.__new__(term_cls)
+            robot = type(
+                "R",
+                (),
+                {
+                    "joint_names": [f"panda_joint{i}" for i in range(1, 8)]
+                    + ["panda_finger_joint1", "panda_finger_joint2"]
+                },
+            )()
+            scene = {"robot": robot, "object": None, "ee_frame": None, "contact_fingers": None}
+            u = type("U", (), {})()
+            u.scene = type("S", (dict,), {"env_origins": torch.zeros((1, 3))})(scene)
+            u.device, u.step_dt = "cpu", 0.02
+            u.action_manager = type("A", (), {"get_term": lambda self, name: term})()
+            return type("E", (), {"unwrapped": u})()
+
+        a = fa.FrankaLiftAdapter(fake_env(ik_actions.TcpDifferentialIKAction), 0.8)
+        self.assertEqual(
+            (a.ik_term, a.ik_term_class), ("corrected", "ik_actions.TcpDifferentialIKAction")
+        )
+        self.assertEqual(
+            fa.FrankaLiftAdapter(fake_env(Stock), 0.8, ik_term="stock").ik_term_class,
+            fa.IK_TERMS["stock"][1],
+        )
+        import primitive_mdp
+
+        for cls, term in (
+            (Stock, "corrected"),
+            (ik_actions.TcpDifferentialIKAction, "stock"),
+            (primitive_mdp.TcpDeltaPoseAction, "corrected"),
+        ):
+            with self.assertRaises(RuntimeError):
+                fa.FrankaLiftAdapter(fake_env(cls), 0.8, ik_term=term)
+
+
 if __name__ == "__main__":
     if REQUIRE_ISAACLAB and not HAVE_ISAACLAB:
         print("ik offline: FAIL — --require-isaaclab but isaaclab is not importable")
