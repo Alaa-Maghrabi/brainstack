@@ -10,6 +10,10 @@ Pure modules (numpy + stdlib, importable on the host and in the Isaac Lab image)
     generator    task families -> plans, the scripted expert, the episode runner
     fake_sim     a kinematic stand-in for the Franka scene (offline tests only)
 
+Torch (the Isaac Lab image; CPU is enough): ``executor/``, the Pilot B executor core
+(flow matching, F1 / F2 / F3 fusion, DAgger; PLAN.md §4.5). The package itself imports
+without torch.
+
 Isaac-only (Kit python, needs a GPU): ``franka_adapter.py`` and ``generate.py``.
 """
 

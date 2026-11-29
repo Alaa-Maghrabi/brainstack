@@ -89,6 +89,13 @@ class ForwardModel(Protocol):
 
 
 # --------------------------------------------------------------------------- real modules
+class NotReady(RuntimeError):
+    """Raised by a real module's entry point when its code exists but what the notebook
+    needs does not yet (no trained checkpoint, no finished run). ``load_real`` turns it
+    into a SKIP that names the reason. It is for "not built yet" only: a broken module
+    must raise something else."""
+
+
 def entry_point(part: str) -> str:
     if part not in PARTS:
         raise KeyError(f"unknown part {part!r}; one of {PARTS}")
@@ -98,8 +105,9 @@ def entry_point(part: str) -> str:
 def load_real(part: str) -> tuple[Any, str]:
     """``(result, message)``. ``result`` is what the real module's entry point returned,
     or ``None`` when the module does not exist yet (the message says which module was
-    looked for). Only "the module is not there" skips: a real module that exists but
-    fails to import, lacks the entry point, or raises is an error, not a skip."""
+    looked for) or its entry point raised ``NotReady`` (the message says what is
+    missing). Nothing else skips: a real module that exists but fails to import, lacks
+    the entry point, or raises anything else is an error, not a skip."""
     spec = entry_point(part)
     mod_name, _, func_name = spec.partition(":")
     if not mod_name or not func_name:
@@ -116,7 +124,11 @@ def load_real(part: str) -> tuple[Any, str]:
     if func is None:
         raise AttributeError(f"real {part}: {mod_name} exists but has no {func_name}() "
                              f"(the notebook entry point, see synergy/contract.py)")
-    return func(), f"real {part}: loaded through {spec}"
+    try:
+        result = func()
+    except NotReady as exc:
+        return None, f"SKIP real {part}: {exc} (entry point {spec}; see synergy/contract.py)"
+    return result, f"real {part}: loaded through {spec}"
 
 
 # --------------------------------------------------------------------------- no text scoring

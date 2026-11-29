@@ -50,11 +50,33 @@ class _Env:
 
 
 # =========================================================================== contract
-def test_real_modules_are_absent_today_and_skip_with_the_module_name():
+def test_real_modules_skip_today_with_the_module_name():
+    """selector / forward_model / loop do not exist; synergy.executor exists (the Pilot B
+    core) but has no trained checkpoint, so its entry point raises NotReady."""
+    os.environ.pop("BRAINSTACK_EXECUTOR_CKPT", None)
     for part in contract.PARTS:
         result, msg = contract.load_real(part)
         assert result is None and msg.startswith(f"SKIP real {part}"), msg
         assert contract.REAL_ENTRY[part].split(":")[0] in msg
+        assert ("does not exist yet" in msg) == (part != "executor"), msg
+
+
+def test_not_ready_is_a_skip_with_its_reason_and_nothing_else_is():
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "half_built_mod.py").write_text(
+            "from synergy import contract\n"
+            "def notebook_probe():\n    raise contract.NotReady('half_built_mod has no checkpoint yet')\n"
+            "def broken():\n    raise RuntimeError('boom')\n")
+        sys.path.insert(0, tmp)
+        try:
+            with _Env(BRAINSTACK_REAL_SELECTOR="half_built_mod:notebook_probe"):
+                result, msg = contract.load_real("selector")
+                assert result is None and msg.startswith("SKIP real selector: half_built_mod has no checkpoint yet")
+            with _Env(BRAINSTACK_REAL_SELECTOR="half_built_mod:broken"):
+                assert _raises(RuntimeError, contract.load_real, "selector")
+        finally:
+            sys.path.remove(tmp)
+            sys.modules.pop("half_built_mod", None)
 
 
 def test_real_entry_point_override_loads_and_the_toys_meet_the_protocols():
