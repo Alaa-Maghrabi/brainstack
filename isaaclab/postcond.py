@@ -8,17 +8,24 @@ under the column names of PLAN.md 4.9 (`synergy/schema.py`):
     failure_injected  failure_type  conformal_set (11,)  surprise
 
   * `CHECKS` maps a primitive to its vectorised checker `fn(state, params, ref) -> (N,) bool`.
-    Here: transport (#5) and tilt (#10), from `primitive_eval` (the D9 constants of
-    `synergy/primitives.py`). The wipe scene adds press (#11) and push (#7) with `register`.
-  * `evaluate(state, plan, refs)` -> {primitive: (N,) bool}, NOW (no memory), for every
-    primitive of the plan, active or not.
+    Pour: transport (#5) and tilt (#10), from `primitive_eval`. Wipe: push (#7) and press (#11),
+    here. All use the D9 constants of `synergy/primitives.py` unchanged; `register` adds more.
+  * `evaluate(state, plan, refs)` -> {primitive: (N,) bool}, NOW, for every primitive of the
+    plan, active or not. A checker has no memory: what it measures from is in `refs`.
+  * `PressClock` is the one piece of memory press needs: for how long the normal force has
+    been inside the band without a break. Its output is press's ref.
   * `EpisodeLog` collects one env's steps: `postcond` is masked by `active_primitives` and
     `task_done` is latched, as the schema demands; the unmasked values go to `raw_postcond`.
     `arrays()` passes `schema.validate_episode_arrays`.
 
-`state` is a dict of per-env rows in ONE frame (`primitive_eval.STATE_KEYS`); `plan` is
+`state` is a dict of per-env rows in ONE frame (`primitive_eval.STATE_KEYS`; press also reads
+`normal_force`, (N,) newtons from `force.normal_force`); `plan` is
 `{primitive: {param name: value}}` with `primitives.PARAMS` names; `refs` holds what a checker
-measures from (tilt: `ref_quat`, the object's orientation when tilt became active).
+measures from:
+
+    tilt   ref_quat    the object's orientation when tilt became active
+    push   ref_pos     the object's position when push became active
+    press  in_band_s   `PressClock.update(...)`: seconds in band without a break, < 0 = out
 """
 
 from __future__ import annotations
@@ -70,11 +77,70 @@ def _tilt(state: dict, params: dict, ref: dict):
     return primitive_eval.success("tilt", state, p, ref["ref_quat"])
 
 
-CHECKS = {"transport": _transport, "tilt": _tilt}
+def push_components(state: dict, params: dict, ref: dict):
+    """(along, lateral) movement of the object (m) in the table plane since `ref['ref_pos']`,
+    along and across the push direction (`primitives.Push.components` per row)."""
+    if ref.get("ref_pos") is None:
+        raise KeyError(
+            "push needs refs['push']['ref_pos']: the object's position when push became active"
+        )
+    d = state["obj_pos"] - ref["ref_pos"]
+    ux, uy = params["dir_x"], params["dir_y"]
+    along = d[..., 0] * ux + d[..., 1] * uy
+    lateral = ((d[..., 0] - along * ux) ** 2 + (d[..., 1] - along * uy) ** 2) ** 0.5
+    return along, lateral
+
+
+def _push(state: dict, params: dict, ref: dict):
+    along, lateral = push_components(state, params, ref)
+    dist = params["distance"]
+    return (
+        ~primitive_eval.held(state)
+        & (abs(along - dist) <= primitives.TOL["push_rel"] * dist)
+        & (lateral < primitives.TOL["push_lateral"])
+    )
+
+
+def in_band(force, f_lo, f_hi):
+    """(N,) bool: f_lo <= force <= f_hi, both ends inside (`primitives.Press`)."""
+    return (force >= f_lo) & (force <= f_hi)
+
+
+def _press(state: dict, params: dict, ref: dict):
+    if ref.get("in_band_s") is None:
+        raise KeyError(
+            "press needs refs['press']['in_band_s']: PressClock.update(...) of this step"
+        )
+    return in_band(state["normal_force"], params["force_min"], params["force_max"]) & (
+        ref["in_band_s"] >= primitives.TOL["press_hold_s"] - 1e-9
+    )
+
+
+class PressClock:
+    """Seconds the normal force has been inside the band WITHOUT A BREAK, per env: PLAN.md 4.3
+    #11's ">= 0.5 s". The first in-band sample reads 0 s (as `primitives.Press`: the time from
+    the first in-band sample to now); a sample outside the band reads -dt and restarts it.
+    Call `update` once per control step, `reset` when press becomes active again."""
+
+    def __init__(self, dt: float):
+        self.dt = float(dt)
+        self.count = None  # (N,) consecutive in-band samples, this one included
+
+    def reset(self) -> None:
+        self.count = None
+
+    def update(self, force, f_lo, f_hi) -> dict:
+        ok = in_band(force, f_lo, f_hi)
+        ok = ok.long() if primitive_eval._is_torch(ok) else np.asarray(ok).astype(np.int64)
+        self.count = ok if self.count is None else (self.count + 1) * ok
+        return {"in_band_s": (self.count - 1) * self.dt}
+
+
+CHECKS = {"transport": _transport, "tilt": _tilt, "push": _push, "press": _press}
 
 
 def register(primitive: str, fn) -> None:
-    """Add a checker `fn(state, params, ref) -> (N,) bool` (the wipe scene: press, push)."""
+    """Add (or replace) a checker `fn(state, params, ref) -> (N,) bool`."""
     if primitive not in primitives.VOCAB:
         raise KeyError(f"{primitive!r} is not in the primitive vocabulary {primitives.VOCAB}")
     CHECKS[primitive] = fn
@@ -92,7 +158,8 @@ def evaluate(state: dict, plan: dict, refs: dict | None = None) -> dict:
 
 
 def errors(state: dict, plan: dict, refs: dict | None = None) -> dict:
-    """{primitive: (N,) error} in the checker's unit (transport m, tilt rad): diagnostics."""
+    """{primitive: (N,) error} in the checker's unit (transport m, tilt rad, push m along
+    the direction, press N outside the band): diagnostics."""
     refs = refs or {}
     out = {}
     if "transport" in plan:
@@ -103,6 +170,12 @@ def errors(state: dict, plan: dict, refs: dict | None = None) -> dict:
         t = plan["tilt"]
         p = _rows(state["obj_pos"], [t[k] for k in ("axis_x", "axis_y", "angle")])
         out["tilt"] = primitive_eval.error("tilt", state, p, refs["tilt"]["ref_quat"])
+    if "push" in plan:
+        along, _ = push_components(state, plan["push"], refs.get("push", {}))
+        out["push"] = abs(along - plan["push"]["distance"])
+    if "press" in plan:
+        f, lo, hi = state["normal_force"], plan["press"]["force_min"], plan["press"]["force_max"]
+        out["press"] = (lo - f) * (f < lo) + (f - hi) * (f > hi)
     return out
 
 
@@ -111,7 +184,8 @@ def state_row(
     contact_force=(0.0, 0.0, 0.0), origin=(0.0, 0.0, 0.0),
 ) -> np.ndarray:  # fmt: skip
     """The (39,) `observation.state` row of the schema (env-local positions). `contact_force`
-    is zero where a scene has no contact sensor (pour)."""
+    is zero where a scene has no contact sensor (pour); the wipe scene passes
+    `force.contact_force`, the surface's force on the fingertips."""
     s = primitives.SimState(
         t=0.0,
         ee_pos=np.asarray(ee_pos, dtype=float),

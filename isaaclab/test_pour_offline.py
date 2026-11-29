@@ -497,7 +497,8 @@ class PostConditions(unittest.TestCase):
                 "surprise",
             ),
         )
-        self.assertEqual(sorted(postcond.CHECKS), ["tilt", "transport"])
+        # pour's pair, and the wipe scene's (press, push: test_wipe_offline.py)
+        self.assertEqual(sorted(postcond.CHECKS), ["press", "push", "tilt", "transport"])
         self.assertEqual(primitives.VOCAB.index("transport") + 1, 5)  # PLAN.md 4.3 item 5
         self.assertEqual(primitives.VOCAB.index("tilt") + 1, 10)  # PLAN.md 4.3 item 10
 
@@ -558,13 +559,16 @@ class PostConditions(unittest.TestCase):
         with self.assertRaises(KeyError):
             postcond.register("stir", lambda s, p, r: None)
 
-    def test_register_extends_for_the_wipe_scene(self):
+    def test_register_adds_a_checker(self):
+        self.assertNotIn("lift", postcond.CHECKS)
         try:
-            postcond.register("press", lambda s, p, r: s["gripper_closed"])
-            ok = postcond.evaluate(held_state(), {"press": {}}, {})
-            self.assertTrue(ok["press"].all())
+            postcond.register("lift", lambda s, p, r: s["gripper_closed"])
+            ok = postcond.evaluate(held_state(), {"lift": {}}, {})
+            self.assertTrue(ok["lift"].all())
         finally:
-            postcond.CHECKS.pop("press", None)
+            postcond.CHECKS.pop("lift", None)
+        with self.assertRaises(KeyError):
+            postcond.register("wipe", lambda s, p, r: None)  # not a primitive of the vocabulary
 
     def _log(self, steps):
         log = postcond.EpisodeLog()
