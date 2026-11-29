@@ -854,6 +854,17 @@ class OneImplementationTest(unittest.TestCase):
             out[term] = cfg.actions.arm_action
         self.assertIs(_resolve(out["stock"].class_type), DifferentialInverseKinematicsAction)
         self.assertEqual(out["corrected"].class_type, "ik_actions:TcpDifferentialIKAction")
+        # the action manager CALLS class_type: a plain str here failed the first GPU run
+        import ik_actions
+
+        for term in ik_lab.TERMS:
+            self.assertTrue(callable(out[term].class_type), term)
+        with self.assertRaises(
+            ValueError
+        ):  # calling it builds the term, which checks its offset first
+            bad = type("Cfg", (), {"body_offset": type("O", (), {"rot": (1.0, 0.0, 0.0, 0.0)})()})()
+            out["corrected"].class_type(bad, None)
+        self.assertIs(_resolve(out["corrected"].class_type), ik_actions.TcpDifferentialIKAction)
         a, b = out["stock"].to_dict(), out["corrected"].to_dict()
         a.pop("class_type"), b.pop("class_type")
         self.assertEqual(a, b)

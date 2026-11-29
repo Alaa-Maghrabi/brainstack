@@ -72,7 +72,11 @@ def configure(env_cfg, term: str, seed: int) -> None:
         prim_path="{ENV_REGEX_NS}/Robot/" + CONTACT_BODIES, history_length=0
     )
     if term == "corrected":
-        env_cfg.actions.arm_action.class_type = ik_lab.CORRECTED_CLASS_TYPE
+        # A plain string set on a built config is not resolved by the managers: beta2 wraps
+        # the "module:Class" defaults in ResolvableString when the config class is created.
+        from isaaclab.utils.string import ResolvableString
+
+        env_cfg.actions.arm_action.class_type = ResolvableString(ik_lab.CORRECTED_CLASS_TYPE)
     elif term != "stock":
         raise ValueError(f"unknown term {term!r}")
 
