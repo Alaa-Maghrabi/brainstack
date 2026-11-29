@@ -360,6 +360,24 @@ def test_generator_dataset_carries_the_generators_own_labels():
     assert g["active"].sum(1).max() == 1.0                              # placeholder split: no compound in calib
     assert g["done"].sum() > 0 and g["failing"].sum() > 0
     assert set(np.unique(g["seed"])) == {splits.seed_for("calib", k) for k in range(10)}
+    assert g["recovery"].dtype == bool and g["recovery"].shape == g["done"].shape
+
+
+def test_generator_dataset_labels_a_recovered_object_as_lift():
+    # every hook armed: train episode 3 (lift_then_transport) loses its object mid-transport
+    g = td.generator_dataset("train", 5, failure_fraction=1.0)
+    lift, transport = primitives.VOCAB.index("lift"), primitives.VOCAB.index("transport")
+    ep = g["episode"] == 3
+    rec = g["recovery"] & ep
+    assert rec.sum() > 10 and not (g["recovery"] & ~ep).any()
+    assert (g["active"][rec, lift] == 1.0).all() and g["active"][rec].sum() == rec.sum()
+    assert not (g["active"][:, lift] * g["active"][:, transport]).any()
+    steps = g["step"][rec]
+    before = ep & (g["step"] == steps.min() - 1)
+    after = ep & (g["step"] == steps.max() + 1)
+    assert g["active"][before, transport] == 1.0 and g["active"][after, transport] == 1.0
+    assert np.array_equal(g["params"][before], g["params"][after])     # the target is kept
+    assert g["failing"][rec].all() and g["done"][ep].sum() > 0
 
 
 def test_model_learns_the_heads_and_sigmoid_beats_softmax_on_concurrent_steps():

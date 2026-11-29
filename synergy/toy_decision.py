@@ -372,13 +372,16 @@ def generator_dataset(split: str, n_episodes: int, held_out_pairs=None, failure_
     the 39-number privileged state, the task family (one-hot) and the plan's parameters
     (the numbers the instruction carries). Labels: the generator's own columns;
     ``failing`` is its ``failure_injected`` flag, which LATCHES from the injection to
-    the end of the episode (the generator has no per-step "attempt failing" label)."""
-    from synergy import fake_sim, generator, start_states   # the simulator-free generator path
+    the end of the episode (the generator has no per-step "attempt failing" label).
+    ``recovery`` marks the rows of a recovery lift (DECISIONS.md D30): an object lost in
+    a transport / tilt stage is picked up again under the lift label, so ``active``
+    goes transport -> lift -> transport there; it is a row tag, not a model label."""
+    from synergy import fake_sim, generator, schema, start_states   # the simulator-free generator path
 
     _require_non_test(split)
     held = splits.load_compound_split()["held_out_pairs"] if held_out_pairs is None else held_out_pairs
     fam_names = list(generator.FAMILIES)
-    rows = {k: [] for k in ("X", *LABELS, "episode", "step", "family", "seed")}
+    rows = {k: [] for k in ("X", *LABELS, "episode", "step", "family", "seed", "recovery")}
     for e, spec in enumerate(generator.episode_specs(split, n_episodes, held, failure_fraction)):
         scene = fake_sim.FakeFrankaScene()
         start = start_states.sample_start_state(split, spec["seed"], scene.default_joint_pos)
@@ -398,6 +401,7 @@ def generator_dataset(split: str, n_episodes: int, held_out_pairs=None, failure_
         rows["step"] += list(range(steps))
         rows["family"] += [fam_names.index(spec["family"])] * steps
         rows["seed"] += [spec["seed"]] * steps
+        rows["recovery"] += list(schema.recovery_rows(res.meta, steps))
     return _stack(rows)
 
 

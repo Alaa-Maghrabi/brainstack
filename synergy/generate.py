@@ -3,7 +3,7 @@
     isaaclab.sh -p synergy/generate.py --headless --split train --episodes 8
         [--first 0] [--instance-index 0] [--failure-fraction 0.5] [--max-steps 600]
         [--name p0sample] [--datasets-root /data] [--prereg none] [--git-commit SHA]
-        [--ik-term corrected|stock] [--overwrite]
+        [--ik-term corrected|stock] [--hold-loss-steps N] [--overwrite]
 
 Writes (container paths; /data = $NAS_DATASETS = /mnt/nas/datasets/brainstack):
 
@@ -14,7 +14,9 @@ Writes (container paths; /data = $NAS_DATASETS = /mnt/nas/datasets/brainstack):
 Every episode: seed from the split's block -> start state sampled, SAVED, re-LOADED
 and restored (read-back checked) -> plan from the seed -> scripted expert with the
 optional failure hook -> labels -> validated by the writer (split / seed block /
-held-out pairs) before it is accepted. A restore mismatch or an env abort is counted
+held-out pairs, recovery records) before it is accepted. An object lost in a transport
+or tilt stage that follows a lift is picked up again under the LIFT label (D30); the
+summary counts recoveries started / completed and cap hits. A restore mismatch or an env abort is counted
 in the summary and the episode is NOT written; an unfinished episode IS written
 (task_done False). Prints ``SYNERGY_GEN_SUMMARY: {json}`` then ``SYNERGY_GEN_OK``
 once the dataset is on disk and re-validated from disk.
@@ -52,6 +54,9 @@ def _parse():
     p.add_argument("--ik-term", default="corrected", choices=("corrected", "stock"),
                    help="arm action term: the corrected differential IK (default, D29) or Isaac Lab's "
                         "stock one (paired comparisons only)")
+    p.add_argument("--hold-loss-steps", type=int, default=generator.HOLD_LOSS_STEPS,
+                   help="consecutive not-held steps that start a recovery lift (default: the D30 constant; "
+                        "another value is for measuring it, recorded in every episode's metadata)")
     p.add_argument("--overwrite", action="store_true")
     add_launcher_args(p)
     args, hydra_args = setup_preset_cli(p)
@@ -126,7 +131,7 @@ def _run(env_cfg, args, out: Path, scale: float) -> int:
         try:
             r = generator.run_episode(adapter, store.load(sid), sid, spec["family"], spec["failure_type"],
                                       max_steps=args.max_steps, prereg_version=args.prereg,
-                                      git_commit=args.git_commit)
+                                      git_commit=args.git_commit, hold_loss_steps=args.hold_loss_steps)
         except (RuntimeError, franka_adapter.EpisodeAborted) as exc:
             skipped.append({**spec, "error": f"{type(exc).__name__}: {exc}"})
             print(f"  episode seed={spec['seed']} {spec['family']}: SKIPPED {exc}", flush=True)
@@ -134,10 +139,16 @@ def _run(env_cfg, args, out: Path, scale: float) -> int:
         writer.add_synergy_episode(r.data, r.meta, r.task)
         row = {"seed": spec["seed"], "family": spec["family"], "failure_type": r.meta["failure_type"],
                "failure_step": r.meta["failure_step"], "task_done": r.meta["task_done"],
-               "steps": r.meta["steps"], "start_state_id": sid, "restore_errors": r.restore_errors}
+               "steps": r.meta["steps"], "start_state_id": sid, "restore_errors": r.restore_errors,
+               "recoveries_started": r.meta["recoveries_started"],
+               "recoveries_completed": r.meta["recoveries_completed"],
+               "recovery_cap_hit": r.meta["recovery_cap_hit"], "recoveries": r.meta["recoveries"],
+               "hold_loss_ignored": r.meta["hold_loss_ignored"]}
         rows.append(row)
         print(f"  episode seed={spec['seed']} {spec['family']:20s} failure={row['failure_type']:18s} "
-              f"at={row['failure_step']:4d} done={row['task_done']} steps={row['steps']}", flush=True)
+              f"at={row['failure_step']:4d} done={row['task_done']} steps={row['steps']} "
+              f"recoveries={row['recoveries_completed']}/{row['recoveries_started']}"
+              f"{' CAP' if row['recovery_cap_hit'] else ''}", flush=True)
     if not rows:
         print("SYNERGY_GEN_FAIL: no episode was written", flush=True)
         return 1
@@ -154,6 +165,16 @@ def _run(env_cfg, args, out: Path, scale: float) -> int:
         "per_family_done": {k: f"{a}/{b}" for k, (a, b) in per_family.items()},
         "failures_scheduled": sum(r["failure_type"] != "none" for r in rows),
         "failures_injected": sum(r["failure_step"] >= 0 for r in rows),
+        # recovery lifts (D30); an episode with one keeps its outcome, done or not
+        "recoveries_started": sum(r["recoveries_started"] for r in rows),
+        "recoveries_completed": sum(r["recoveries_completed"] for r in rows),
+        "recovery_cap_hits": sum(bool(r["recovery_cap_hit"]) for r in rows),
+        "episodes_with_recovery": sum(r["recoveries_started"] > 0 for r in rows),
+        "episodes_with_recovery_done": sum(r["recoveries_started"] > 0 and r["task_done"] for r in rows),
+        "hold_loss_ignored_lengths": sorted(n for r in rows for _, n in r["hold_loss_ignored"]),
+        "recovery_rule": {"hold_loss_steps": args.hold_loss_steps, "max_recoveries": generator.MAX_RECOVERIES,
+                          "min_height": generator.RECOVERY_MIN_HEIGHT},
+        "schema_version": check["schema_version"],
         "object_instance_scale": scale, "prereg": args.prereg, "git_commit": args.git_commit,
         "ik_term": adapter.ik_term, "ik_term_class": adapter.ik_term_class,
         "max_restore_err": {k: max(r["restore_errors"].get(k, 0.0) for r in rows)

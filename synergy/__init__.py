@@ -17,4 +17,8 @@ without torch.
 Isaac-only (Kit python, needs a GPU): ``franka_adapter.py`` and ``generate.py``.
 """
 
-SCHEMA_VERSION = "synergy-v0.1"
+# v0.2 (DECISIONS.md D30): a lost object in a transport / tilt stage that follows a lift is
+# recovered by a lift-labelled stage, and the episode metadata records it. The per-step
+# columns are those of v0.1; readers accept both (schema.SCHEMA_VERSIONS).
+SCHEMA_VERSION = "synergy-v0.2"
+SCHEMA_VERSIONS = ("synergy-v0.1", "synergy-v0.2")

@@ -7,12 +7,14 @@
 #
 #   scripts/synergy.sh gen --split S [--episodes N] [--first K] [--instance-index I]
 #                          [--failure-fraction F] [--max-steps N] [--name TAG] [--prereg V]
-#                          [--ik-term corrected|stock] [--overwrite] [--timeout SEC] [--dry-run]
+#                          [--ik-term corrected|stock] [--hold-loss-steps N] [--overwrite]
+#                          [--timeout SEC] [--dry-run]
 #       synergy/generate.py --headless, from the TREE (synergy/, isaac/ and isaaclab/
 #       bind-mounted read-only, no image rebuild needed). --ik-term: the arm's differential-IK
 #       term, default the corrected one (isaaclab/ik_actions.py, DECISIONS.md D29); stock =
-#       Isaac Lab's own, for paired comparisons. Writes $NAS_DATASETS/lerobot/brainstack/synergy_franka_<TAG>_<S>/
-#       and the start states to $NAS_DATASETS/synergy/start_states/franka/.
+#       Isaac Lab's own, for paired comparisons. --hold-loss-steps: the not-held steps that start
+#       a recovery lift (default = generator.HOLD_LOSS_STEPS, DECISIONS.md D30).
+#       Writes $NAS_DATASETS/lerobot/brainstack/synergy_franka_<TAG>_<S>/ and the start states to $NAS_DATASETS/synergy/start_states/franka/.
 #       Success = SYNERGY_GEN_OK in the output (dataset written and re-validated from disk).
 #
 # Exit codes: 0 ok · 1 the run failed · 2 preconditions / usage.
@@ -25,7 +27,7 @@ cd "$repo_root"
 IMAGE="${ISAACLAB_IMAGE:-brainstack-isaaclab:latest}"
 NAS_DATASETS="${NAS_DATASETS:-/mnt/nas/datasets/brainstack}"
 
-usage() { sed -n '2,19p' "$0"; }
+usage() { sed -n '2,21p' "$0"; }
 
 mode="${1:-}"
 [[ $# -gt 0 ]] && shift
@@ -49,7 +51,7 @@ while [[ $# -gt 0 ]]; do
         --timeout)  TIMEOUT="${2:-}"; shift 2 ;;
         --dry-run)  DRY_RUN=1; shift ;;
         --overwrite) pass+=("$1"); shift ;;
-        --episodes|--first|--instance-index|--failure-fraction|--max-steps)
+        --episodes|--first|--instance-index|--failure-fraction|--max-steps|--hold-loss-steps)
             pass+=("$1" "${2:-}"); shift 2 ;;
         --ik-term)
             case "${2:-}" in

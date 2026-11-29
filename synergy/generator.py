@@ -22,6 +22,18 @@ failure hook -> expert action (or the failure's override) -> adapter.step ->
 post-conditions -> stage advance. A stage completes on the first step where every
 active post-condition holds; ``task_done`` latches when the last stage completes;
 the episode ends ``settle_steps`` later, or at ``max_steps`` (task_done False, kept).
+
+RECOVERY (DECISIONS.md D30). A single-primitive transport or tilt stage that directly
+follows a lift stage does not pick a lost object up again inside its own primitive.
+The runner counts the consecutive steps on which ``primitives.held`` is false after the
+object was held in the stage; at ``HOLD_LOSS_STEPS`` it interrupts the stage and runs
+a lift-only RECOVERY stage (the grasp-included lift expert, a fresh lift checker,
+height = back to the carry height, i.e. the height the plan's lift stage was asked to
+reach, measured from where the object is when the recovery starts). When that lift's
+post-condition holds, the interrupted stage starts again with its original
+parameters, a fresh checker and a fresh reference. Lift is never active on the same
+step as the interrupted primitive. At most ``MAX_RECOVERIES`` per episode; one more
+qualifying loss ends the episode there (task_done False, kept).
 """
 
 from __future__ import annotations
@@ -157,6 +169,12 @@ PRESS_MAX_OFFSET = 0.03  # m
 GRASP_ABOVE = 0.08       # m, pre-grasp height above the object centre
 CLOSE_STEPS = 12         # control steps to let the fingers close
 
+# Recovery of a lost object (DECISIONS.md D30)
+RECOVERABLE = ("transport", "tilt")   # single-primitive stages, directly after a lift stage
+HOLD_LOSS_STEPS = 5          # consecutive not-held control steps (0.1 s at 50 Hz) that start a recovery
+RECOVERY_MIN_HEIGHT = 0.02   # m, recovery lift height when the object is less than this below the carry height
+MAX_RECOVERIES = 3           # recovery lifts per episode; one more qualifying loss ends the episode
+
 
 def _clip(v: np.ndarray, cap: float) -> np.ndarray:
     n = float(np.linalg.norm(v))
@@ -219,8 +237,11 @@ class GraspHelper:
 
 
 class PrimitiveExpert:
-    def __init__(self, prim: str, params: dict[str, float], grasp: GraspHelper):
+    def __init__(self, prim: str, params: dict[str, float], grasp: GraspHelper, regrasp: bool = True):
         self.prim, self.p, self.grasp = prim, params, grasp
+        # False = the runner recovers a lost object with a lift stage (D30): transport and
+        # tilt then wait, fingers closed, instead of opening the hand to grasp again
+        self.regrasp = regrasp
         self.ref: SimState | None = None
         self.phase = 0
 
@@ -241,20 +262,28 @@ class PrimitiveExpert:
         target_obj_z = self.ref.obj_pos[2] + self.p["height"]
         return np.array([0.0, 0.0, target_obj_z - s.obj_pos[2]]), None, 1.0
 
+    def _wait_if_lost(self, s):
+        """Not held in a stage the runner recovers: stay put with the fingers closed (a
+        momentary loss of hold must not open the hand; a lasting one becomes a lift)."""
+        if primitives.held(s):
+            return None
+        return np.zeros(3), np.zeros(3), 1.0
+
     def _transport(self, s):
-        g = self.grasp.act(s)
+        g = self.grasp.act(s) if self.regrasp else self._wait_if_lost(s)
         if g is not None:
             return g
         target = np.array([self.p["target_x"], self.p["target_y"], self.p["target_z"]])
         return target - s.obj_pos, None, 1.0
 
     def _tilt(self, s):
-        g = self.grasp.act(s)
-        if g is not None:   # slipped out / not yet grasped: regrasp (shared, memoised)
+        # slipped out / not yet grasped: regrasp (shared, memoised), or wait for the runner
+        g = self.grasp.act(s) if self.regrasp else self._wait_if_lost(s)
+        if g is not None:
             return g
         if s.obj_pos[2] < self.ref.obj_pos[2] - 0.03:   # regrasped low: back up before tilting
             return np.array([0.0, 0.0, self.ref.obj_pos[2] - s.obj_pos[2]]), None, 1.0
-        rel =primitives.quat_mul(s.obj_quat, primitives.quat_conj(self.ref.obj_quat))
+        rel = primitives.quat_mul(s.obj_quat, primitives.quat_conj(self.ref.obj_quat))
         axis = np.array([self.p["axis_x"], self.p["axis_y"], 0.0])
         cur = float(np.dot(primitives.rotvec_from_quat(rel), axis))
         return None, axis * float(np.clip(self.p["angle"] - cur, -MAX_STEP_ROT, MAX_STEP_ROT)), 1.0
@@ -315,8 +344,8 @@ class ScriptedExpert:
         self.experts: dict[str, PrimitiveExpert] = {}
         self.weights: dict[str, float] = {}
 
-    def start_stage(self, stage: Stage, s: SimState):
-        self.experts = {p: PrimitiveExpert(p, prm, self.grasp) for p, prm in stage.params.items()}
+    def start_stage(self, stage: Stage, s: SimState, regrasp: bool = True):
+        self.experts = {p: PrimitiveExpert(p, prm, self.grasp, regrasp) for p, prm in stage.params.items()}
         self.weights = dict(stage.weights)
         for e in self.experts.values():
             e.start(s)
@@ -349,12 +378,42 @@ class EpisodeResult:
     restore_errors: dict = field(default_factory=dict)
 
 
+def recoverable(plan: Plan, i: int) -> str | None:
+    """The primitive of plan stage ``i`` if a loss of hold in it is recovered by a lift
+    stage: a single transport or tilt directly after a single lift. None otherwise
+    (co-active stages keep the expert's own regrasp)."""
+    st = plan.stages[i]
+    if (i > 0 and len(st.active) == 1 and st.active[0] in RECOVERABLE
+            and plan.stages[i - 1].active == ("lift",)):
+        return st.active[0]
+    return None
+
+
+def recovery_height(carry_z: float, obj_z: float) -> tuple[float, bool]:
+    """-> (lift height, fallback). The height that brings the object from ``obj_z`` back
+    to the interrupted stage's carry height. An object lost less than
+    ``RECOVERY_MIN_HEIGHT`` below the carry height (still up there, or above it) gets
+    ``RECOVERY_MIN_HEIGHT`` instead: the height is always positive and larger than the
+    lift tolerance, so the lift's post-condition cannot hold without a rise."""
+    h = float(carry_z) - float(obj_z)
+    if not math.isfinite(h):
+        raise ValueError(f"recovery height from carry_z={carry_z}, obj_z={obj_z}")
+    if h < RECOVERY_MIN_HEIGHT:
+        return RECOVERY_MIN_HEIGHT, True
+    return h, False
+
+
 def run_episode(adapter, start: start_states.StartState, start_state_id: str, family: str,
                 failure_type: str | None = None, max_steps: int = 600, settle_steps: int = 10,
                 prereg_version: str = "none", git_commit: str = "unknown",
-                expert: ScriptedExpert | None = None) -> EpisodeResult:
+                expert: ScriptedExpert | None = None, hold_loss_steps: int = HOLD_LOSS_STEPS,
+                max_recoveries: int = MAX_RECOVERIES) -> EpisodeResult:
     """One labelled episode. ``adapter`` provides ``dt``, ``restore(start) -> (SimState,
-    errors)``, ``step(action) -> SimState`` and ``apply_failure(event)``."""
+    errors)``, ``step(action) -> SimState`` and ``apply_failure(event)``.
+    ``hold_loss_steps`` / ``max_recoveries`` default to the D30 constants; other values
+    are for measuring them and for tests, and are recorded in the metadata."""
+    if hold_loss_steps < 1 or max_recoveries < 0:
+        raise ValueError("hold_loss_steps must be >= 1 and max_recoveries >= 0")
     seed, split = start.seed, start.split
     splits.check_seed(split, seed)
     plan = make_plan(family, seed, start)
@@ -366,33 +425,70 @@ def run_episode(adapter, start: start_states.StartState, start_state_id: str, fa
 
     s, errs = adapter.restore(start)
     stage_i = 0
+    cur: Stage = plan.stages[0]      # the stage being run: a plan stage or a recovery lift
     checkers = {}
+    carry_z: dict[int, float] = {}   # plan stage -> the height the lift stage before it was asked to reach
+    recovering: dict | None = None
+    recoveries: list[dict] = []
+    ignored: list[list[int]] = []    # [first step, length] of not-held runs shorter than the trigger
+    seen_held, unheld, cap_hit = False, 0, False
 
-    def begin(i, state):
-        nonlocal checkers
-        st = plan.stages[i]
+    def begin(st: Stage, state, regrasp=True):
+        nonlocal cur, checkers
+        cur = st
         checkers = {p: primitives.make_checker(p, prm) for p, prm in st.params.items()}
         for c in checkers.values():
             c.start(state)
-        expert.start_stage(st, state)
+        expert.start_stage(st, state, regrasp=regrasp)
 
-    begin(0, s)
+    def begin_plan_stage(i, state):
+        """Also the RESUME after a recovery: same parameters, fresh checker and expert,
+        so the reference (tilt: the object's orientation) is ``state``."""
+        nonlocal seen_held, unheld
+        begin(plan.stages[i], state, regrasp=recoverable(plan, i) is None)
+        if plan.stages[i].active == ("lift",):   # carry height of the stage that follows
+            carry_z[i + 1] = float(state.obj_pos[2]) + plan.stages[i].params["lift"]["height"]
+        seen_held, unheld = primitives.held(state), 0
+
+    begin_plan_stage(0, s)
     rows = {k: [] for k in schema.FEATURES}
     done_at = None
     for step in range(max_steps):
-        st = plan.stages[stage_i]
-        active = st.active if done_at is None else ()
+        active = cur.active if done_at is None else ()
         event = injector.due(step, active)
         if event is not None and event.kind == "object_offset":
             adapter.apply_failure(event)
             s = adapter.observe()
+        prim = recoverable(plan, stage_i) if (done_at is None and recovering is None) else None
+        if prim is not None:
+            if primitives.held(s):
+                if unheld:
+                    ignored.append([step - unheld, unheld])
+                seen_held, unheld = True, 0
+            elif seen_held:
+                unheld += 1
+                if unheld >= hold_loss_steps:
+                    if len(recoveries) >= max_recoveries:
+                        cap_hit = True   # this row is not logged: the episode ends here
+                        break
+                    height, fallback = recovery_height(carry_z[stage_i], s.obj_pos[2])
+                    recovering = {
+                        "primitive": prim, "stage": stage_i, "lost_step": step - unheld + 1,
+                        "start_step": step, "end_step": -1, "height": height, "fallback": fallback,
+                        "object_z": float(s.obj_pos[2]), "carry_z": carry_z[stage_i],
+                        "resume_params": dict(plan.stages[stage_i].params[prim]),
+                        "resume_obj_quat": None,
+                    }
+                    recoveries.append(recovering)
+                    begin(Stage(params={"lift": {"height": height}}, weights={"lift": 1.0}), s)
+                    active = cur.active
         override = injector.override()
         action = np.asarray(override, dtype=np.float32) if override is not None else expert.act(s)
         rows["observation.state"].append(schema.state_vector(s))
         rows["action"].append(action)
         rows["active_primitives"].append(primitives.multi_hot(active))
-        rows["weights"].append(primitives.weights_vec({p: st.weights[p] for p in active}))
-        rows["params"].append(primitives.pack_params({p: st.params[p] for p in active}))
+        rows["weights"].append(primitives.weights_vec({p: cur.weights[p] for p in active}))
+        rows["params"].append(primitives.pack_params({p: cur.params[p] for p in active}))
         s = adapter.step(action)
         pc = {p: checkers[p].update(s) for p in active}
         rows["postcond"].append(primitives.multi_hot([p for p, ok in pc.items() if ok]))
@@ -400,9 +496,14 @@ def run_episode(adapter, start: start_states.StartState, start_state_id: str, fa
         rows["failure_injected"].append(inj)
         rows["failure_type"].append(code)
         if done_at is None and active and all(pc.values()):
-            if stage_i + 1 < len(plan.stages):
+            if recovering is not None:   # back to the interrupted stage, original parameters
+                recovering["end_step"] = step + 1
+                recovering["resume_obj_quat"] = [float(x) for x in s.obj_quat]
+                recovering = None
+                begin_plan_stage(stage_i, s)
+            elif stage_i + 1 < len(plan.stages):
                 stage_i += 1
-                begin(stage_i, s)
+                begin_plan_stage(stage_i, s)
             else:
                 done_at = step
         rows["task_done"].append(done_at is not None)
@@ -423,6 +524,12 @@ def run_episode(adapter, start: start_states.StartState, start_state_id: str, fa
         "failure_type": failure_type or "none", "failure_step": injector.fired_step,
         "task_done": done_at is not None, "steps": T,
         "schema_version": SCHEMA_VERSION, "git_commit": git_commit,
+        # recovery lifts (D30): rows [start_step, end_step) are labelled lift; end_step -1 = not completed
+        "recoveries": recoveries, "recoveries_started": len(recoveries),
+        "recoveries_completed": sum(r["end_step"] >= 0 for r in recoveries),
+        "recovery_cap_hit": cap_hit, "hold_loss_ignored": ignored,
+        "recovery_rule": {"hold_loss_steps": int(hold_loss_steps), "max_recoveries": int(max_recoveries),
+                          "min_height": RECOVERY_MIN_HEIGHT},
     }
     return EpisodeResult(data=data, meta=meta, task=plan.instruction, restore_errors=errs)
 

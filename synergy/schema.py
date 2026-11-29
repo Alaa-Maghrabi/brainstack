@@ -29,8 +29,16 @@ EPISODE METADATA (extra columns of ``meta/episodes/chunk-000/file-000.parquet``,
 prefixed ``synergy/``; LeRobot ignores unknown episode columns): seed,
 start_state_id, split, embodiment, dr (JSON), prereg_version, task_family, plan
 (JSON), failure (JSON, "" when none), failure_type, failure_step (-1 = not
-injected), task_done, steps, schema_version, git_commit. The same dicts are also
-written to ``meta/synergy_episodes.jsonl`` for readers without pyarrow.
+injected), task_done, steps, schema_version, git_commit; from ``synergy-v0.2`` on also
+recoveries (JSON list), recoveries_started, recoveries_completed, recovery_cap_hit,
+hold_loss_ignored (JSON), recovery_rule (JSON). The same dicts are also written to
+``meta/synergy_episodes.jsonl`` for readers without pyarrow.
+
+SCHEMA VERSIONS. The per-step columns are the same in ``synergy-v0.1`` and
+``synergy-v0.2``. v0.2 (DECISIONS.md D30) labels the recovery of an object lost in a
+transport / tilt stage as lift and records it in the metadata; in v0.1 those rows are
+labelled transport / tilt (``stale_recovery_labels``). The writer writes the current
+version only; ``validate_meta`` / ``validate_dataset`` read both.
 """
 
 from __future__ import annotations
@@ -42,7 +50,7 @@ from pathlib import Path
 
 import numpy as np
 
-from synergy import SCHEMA_VERSION, failures, primitives, splits
+from synergy import SCHEMA_VERSION, SCHEMA_VERSIONS, failures, primitives, splits
 
 STATE_NAMES: list[str] = (
     [f"joint_pos.{i}" for i in range(9)] + [f"joint_vel.{i}" for i in range(9)]
@@ -72,9 +80,19 @@ FEATURES: dict[str, dict] = {
 EXTRA_COLUMNS = ("active_primitives", "weights", "params", "postcond", "task_done",
                  "failure_injected", "failure_type", "conformal_set", "surprise")
 NULLABLE = ("conformal_set", "surprise")
-META_KEYS = ("seed", "start_state_id", "split", "embodiment", "dr", "prereg_version",
-             "task_family", "plan", "failure", "failure_type", "failure_step", "task_done",
-             "steps", "schema_version", "git_commit")
+META_KEYS_V01 = ("seed", "start_state_id", "split", "embodiment", "dr", "prereg_version",
+                 "task_family", "plan", "failure", "failure_type", "failure_step", "task_done",
+                 "steps", "schema_version", "git_commit")
+RECOVERY_META_KEYS = ("recoveries", "recoveries_started", "recoveries_completed",
+                      "recovery_cap_hit", "hold_loss_ignored", "recovery_rule")
+META_KEYS = META_KEYS_V01 + RECOVERY_META_KEYS          # the current version's keys
+META_KEYS_OF = {"synergy-v0.1": META_KEYS_V01, "synergy-v0.2": META_KEYS}
+assert tuple(META_KEYS_OF) == SCHEMA_VERSIONS and SCHEMA_VERSIONS[-1] == SCHEMA_VERSION
+# stored as JSON strings in the episodes parquet ("failure" is "" when there is none)
+JSON_META_KEYS = ("dr", "plan", "recoveries", "hold_loss_ignored", "recovery_rule")
+RECOVERY_KEYS = ("primitive", "stage", "lost_step", "start_step", "end_step", "height", "fallback",
+                 "object_z", "carry_z", "resume_params", "resume_obj_quat")
+RECOVERABLE = ("transport", "tilt")   # generator.RECOVERABLE (the generator imports this module)
 
 
 def state_vector(s: primitives.SimState, origin=(0.0, 0.0, 0.0)) -> np.ndarray:
@@ -141,14 +159,118 @@ def validate_episode_arrays(data: dict[str, np.ndarray]) -> None:
 
 
 def validate_meta(meta: dict) -> None:
-    missing = set(META_KEYS) - set(meta)
+    """Episode metadata of any known schema version (its own key set is required)."""
+    version = meta.get("schema_version")
+    if version not in SCHEMA_VERSIONS:
+        raise ValueError(f"schema_version {version!r} is not one of {SCHEMA_VERSIONS}")
+    missing = set(META_KEYS_OF[version]) - set(meta)
     if missing:
-        raise ValueError(f"episode metadata missing {sorted(missing)}")
+        raise ValueError(f"episode metadata ({version}) missing {sorted(missing)}")
     splits.check_seed(meta["split"], meta["seed"])
-    if meta["schema_version"] != SCHEMA_VERSION:
-        raise ValueError(f"schema_version {meta['schema_version']!r} != {SCHEMA_VERSION!r}")
     if not meta["prereg_version"]:
         raise ValueError("prereg_version must be set ('none' until PREREGISTRATION.md is approved)")
+    if version == "synergy-v0.1":
+        return
+    recs, rule = meta["recoveries"], meta["recovery_rule"]
+    if set(rule) != {"hold_loss_steps", "max_recoveries", "min_height"}:
+        raise ValueError(f"recovery_rule keys {sorted(rule)}")
+    done = [r["end_step"] >= 0 for r in recs]
+    if meta["recoveries_started"] != len(recs) or meta["recoveries_completed"] != sum(done):
+        raise ValueError("recoveries_started / recoveries_completed disagree with the recoveries list")
+    if len(recs) > rule["max_recoveries"]:
+        raise ValueError(f"{len(recs)} recoveries, the cap is {rule['max_recoveries']}")
+    if not all(done[:-1]):
+        raise ValueError("only the last recovery of an episode may be unfinished")
+    if meta["recovery_cap_hit"] and (meta["task_done"] or len(recs) != rule["max_recoveries"] or not all(done)):
+        raise ValueError("recovery_cap_hit needs the cap's worth of finished recoveries and task_done False")
+    if meta["task_done"] and not all(done):
+        raise ValueError("task_done with an unfinished recovery")
+    for r in recs:
+        if set(r) != set(RECOVERY_KEYS):
+            raise ValueError(f"recovery record keys {sorted(r)}")
+        if r["primitive"] not in RECOVERABLE:
+            raise ValueError(f"recovery of {r['primitive']!r}")
+        if not (math.isfinite(r["height"]) and r["height"] >= rule["min_height"] > 0):
+            raise ValueError(f"recovery height {r['height']} below the minimum {rule['min_height']}")
+        if r["fallback"] != (r["carry_z"] - r["object_z"] < rule["min_height"]):
+            raise ValueError("recovery fallback flag disagrees with carry_z - object_z")
+        if not r["fallback"] and abs(r["height"] - (r["carry_z"] - r["object_z"])) > 1e-9:
+            raise ValueError("recovery height is not carry_z - object_z")
+
+
+def _only(rows: np.ndarray, prim: str) -> bool:
+    return bool((rows == primitives.multi_hot([prim])).all())
+
+
+def validate_recoveries(data: dict[str, np.ndarray], meta: dict) -> None:
+    """The per-step labels against the recovery records (v0.2; nothing to check in v0.1):
+    rows [start_step, end_step) are lift alone with the recorded height and weight 1,
+    the rows around them are the interrupted primitive alone with unchanged parameters,
+    and a finished recovery ends on the step lift's post-condition held."""
+    if meta["schema_version"] == "synergy-v0.1":
+        return
+    act = np.asarray(data["active_primitives"])
+    params, weights, post = (np.asarray(data[k]) for k in ("params", "weights", "postcond"))
+    T = len(act)
+    li = primitives.VOCAB.index("lift")
+    h_slot = primitives.PARAM_OFFSETS["lift"]
+    need = meta["recovery_rule"]["hold_loss_steps"]
+    prev_end = 0
+    for n, r in enumerate(meta["recoveries"]):
+        a, b, prim = r["start_step"], r["end_step"], r["primitive"]
+        end = T if b < 0 else b
+        if not (prev_end < r["lost_step"] <= a < end <= T and a - r["lost_step"] + 1 == need):
+            raise ValueError(f"recovery {n}: steps lost {r['lost_step']} start {a} end {b} of {T}")
+        if not _only(act[a:end], "lift"):
+            raise ValueError(f"recovery {n}: rows {a}:{end} must be lift alone")
+        if not (weights[a:end, li] == 1.0).all() or not np.allclose(params[a:end, h_slot], r["height"], atol=1e-6):
+            raise ValueError(f"recovery {n}: lift weight / height rows disagree with the record")
+        if (post[a:end].sum(axis=1) != post[a:end, li]).any():
+            raise ValueError(f"recovery {n}: a post-condition other than lift is set")
+        if not _only(act[r["lost_step"] - 1:a], prim):
+            raise ValueError(f"recovery {n}: the rows before it must be {prim} alone")
+        if b >= 0:
+            if post[b - 1, li] != 1.0:
+                raise ValueError(f"recovery {n}: ended without lift's post-condition")
+            if b < T and not (_only(act[b:b + 1], prim) and np.array_equal(params[b], params[r["lost_step"] - 1])):
+                raise ValueError(f"recovery {n}: row {b} must resume {prim} with its original parameters")
+        elif meta["task_done"]:
+            raise ValueError(f"recovery {n}: unfinished in a task_done episode")
+        prev_end = end
+
+
+def stale_recovery_labels(meta: dict) -> bool:
+    """True for a ``synergy-v0.1`` episode whose plan has a single transport or tilt stage
+    directly after a lift stage: there the scripted expert picked a lost object up again
+    under the transport / tilt label (D30). Leave such episodes out of selector training
+    and calibration; other v0.1 episodes are labelled as v0.2 would label them."""
+    if meta["schema_version"] != "synergy-v0.1":
+        return False
+    stages = [tuple(s["params"]) for s in meta["plan"]["stages"]]
+    return any(a == ("lift",) and len(b) == 1 and b[0] in RECOVERABLE for a, b in zip(stages, stages[1:]))
+
+
+def recovery_rows(meta: dict, steps: int | None = None) -> np.ndarray:
+    """(T,) bool: the rows of recovery lifts (all False for v0.1, which has no record)."""
+    T = int(meta["steps"] if steps is None else steps)
+    mask = np.zeros(T, dtype=bool)
+    for r in meta.get("recoveries", ()):
+        mask[r["start_step"]:(T if r["end_step"] < 0 else r["end_step"])] = True
+    return mask
+
+
+def decode_meta(ep_row: dict) -> dict:
+    """One row of the episodes parquet -> the metadata dict (JSON columns parsed; keys
+    of another schema version, which a concatenated table pads with nulls, dropped)."""
+    meta = {k[len("synergy/"):]: v for k, v in ep_row.items() if k.startswith("synergy/")}
+    keep = META_KEYS_OF.get(meta.get("schema_version"), META_KEYS)
+    meta = {k: v for k, v in meta.items() if k in keep}
+    for k in JSON_META_KEYS:
+        if k in meta:
+            meta[k] = json.loads(meta[k])
+    if meta.get("failure"):
+        meta["failure"] = json.loads(meta["failure"])
+    return meta
 
 
 def active_sets_of(active_primitives: np.ndarray) -> list[tuple[str, ...]]:
@@ -186,6 +308,9 @@ class SynergyWriter(_writer_mod.LeRobotV3Writer):
     def add_synergy_episode(self, data: dict[str, np.ndarray], meta: dict, task: str) -> dict:
         validate_episode_arrays(data)
         validate_meta(meta)
+        if meta["schema_version"] != SCHEMA_VERSION:
+            raise ValueError(f"the writer writes {SCHEMA_VERSION} only, got {meta['schema_version']!r}")
+        validate_recoveries(data, meta)
         if meta["split"] != self.split:
             raise splits.SplitLeakError(f"{meta['split']} episode offered to the {self.split} dataset")
         if meta["prereg_version"] != self.prereg_version:
@@ -256,11 +381,13 @@ def validate_dataset(root, held_out_pairs=None) -> dict:
     cols = frames.to_pydict()
     ep_rows = eps.to_pylist()
     seeds = set()
+    version = info["synergy"]["schema_version"]
+    recov = {"started": 0, "completed": 0, "cap_hit": 0, "stale_label_episodes": 0}
     for ep in ep_rows:
-        meta = {k[len("synergy/"):]: v for k, v in ep.items() if k.startswith("synergy/")}
-        for k in ("dr", "plan"):
-            meta[k] = json.loads(meta[k])
+        meta = decode_meta(ep)
         validate_meta(meta)
+        if meta["schema_version"] != version:
+            raise ValueError(f"episode {ep['episode_index']} is {meta['schema_version']!r} in a {version!r} dataset")
         if meta["split"] != split:
             raise splits.SplitLeakError(f"episode {ep['episode_index']} is {meta['split']} in a {split} dataset")
         if meta["seed"] in seeds:
@@ -272,11 +399,16 @@ def validate_dataset(root, held_out_pairs=None) -> dict:
             col = cols[key][lo:hi]
             data[key] = np.asarray(col, dtype=ft["dtype"] if ft["dtype"] != "bool" else bool)
         validate_episode_arrays(data)
+        validate_recoveries(data, meta)
+        recov["started"] += meta.get("recoveries_started", 0)
+        recov["completed"] += meta.get("recoveries_completed", 0)
+        recov["cap_hit"] += bool(meta.get("recovery_cap_hit", False))
+        recov["stale_label_episodes"] += stale_recovery_labels(meta)
         splits.check_episode_split(split, active_sets_of(data["active_primitives"]), pairs)
         if bool(data["task_done"][-1]) != bool(meta["task_done"]):
             raise ValueError(f"episode {ep['episode_index']}: task_done column and metadata disagree")
     return {"split": split, "episodes": len(ep_rows), "frames": info["total_frames"],
-            "seeds": sorted(seeds)}
+            "seeds": sorted(seeds), "schema_version": version, "recoveries": recov}
 
 
 def nan_scalar(T: int) -> np.ndarray:

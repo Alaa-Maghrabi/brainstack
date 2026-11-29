@@ -84,7 +84,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.force.test isaaclab.force.check isaaclab.force.track \
         isaaclab.pour.test isaaclab.pour.track \
         isaaclab.wipe.test isaaclab.wipe.track \
-        synergy.test synergy.gen \
+        synergy.test synergy.gen synergy.track \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
         notebooks.run notebooks.strip notebooks.strip.check notebooks.gitfilter notebooks.shell \
@@ -506,6 +506,9 @@ synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/le
 
 synergy.gen: ## Synergy Phase 0 sample dataset for ONE split on the Franka (GPU) — ARGS="--split train [--episodes 8] [--name p0sample] [--overwrite]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy.sh gen $(ARGS)
+
+synergy.track: ## Log one finished synergy.gen run (its meta/synergy_run.json) to MLflow synergy/w1/franka-generator: git commit, seeds, split, task_done, failures scheduled / injected, recovery lifts started / completed, cap hits — train and val only — ARGS="--split train [--name p0sample] [--wall-s SEC] [--task-id t_x] [--print]"
+	@python3 scripts/synergy_gen_track.py $(ARGS)
 
 # Notebooks (objective t_507b2ec6, W8; notebooks/README.md). JupyterLab binds 127.0.0.1:8605
 # ONLY (token auth, token in ~/.config/brainstack/notebooks.token, never in git); from the
