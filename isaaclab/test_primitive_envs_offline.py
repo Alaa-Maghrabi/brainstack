@@ -31,6 +31,9 @@ Host half (primitive_eval.py + primitive_lab.py, numpy):
     evaluation, no hash, its tags, its tracking; the v2 hand-written reward terms
     (primitive_reward_v2.py) on a fake env: zero at the start pose, tanh scale, the weighted
     size and sign; `--reward` at training; the v2 teacher's experiment and README table
+  * the v2 pass limits (primitive_limits.py, D33): each limit at and just above its value,
+    the success bound with early ends and non-finite episodes counted, the protocol's run
+    only, the hold-still baseline against half of each limit, the CLI's exit codes
 In-image half (primitive_envs.py, Isaac Lab config classes, no Kit; torch):
   * both gym ids register and resolve; action = relative DLS differential IK at the TCP +
     [0, 1] gripper; never the stock joint-position action
@@ -2940,6 +2943,244 @@ class RewardV2CfgTest(unittest.TestCase):
             self.assertAlmostEqual(float(value[0]), 0.0, places=9)
             self.assertAlmostEqual(float(value[1]), want[primitive], places=6)
             self.assertLess(float(value[1]), -0.5)
+
+
+# --------------------------------------------------------------------------- #
+# t_c1c4c41e: the v2 teachers' pass limits (primitive_limits.py, DECISIONS.md D33).
+# --------------------------------------------------------------------------- #
+import primitive_limits as pl  # noqa: E402
+
+DEG = math.pi / 180.0
+GOOD_STATS = {
+    "transport": {"rot_angle_final": (2.0 * DEG, 6.0 * DEG, 12.0 * DEG)},
+    "tilt": {
+        "disp_norm_final": (0.004, 0.012, 0.060),
+        "offaxis_angle_final": (1.5 * DEG, 5.0 * DEG, 8.0 * DEG),
+    },
+}
+
+
+def limits_summary(
+    primitive, successes=4096, early=0, nonfinite=0, policy=None, stats=None, **over
+):
+    """An off-axis summary as `primitive_eval.run_eval` writes it, with chosen statistics
+    (column -> (median, p95, max), rad or m)."""
+    cols = dict(GOOD_STATS[primitive])
+    cols.update(stats or {})
+    s = {
+        "primitive": primitive, "split": "val", "seed": 1_000_000, "episodes": 4096,
+        "successes": successes, "early_done": early, "held_final": 4096 - early,
+        "reward": "none" if policy else "handwritten-v2",
+        "off_axis": {
+            "primitive": primitive, "episodes": 4096, "early_done": early, "nonfinite": nonfinite,
+            "nonfinite_full_length": nonfinite, "used": 4096 - early - nonfinite,
+            "object_motion": {"stats": {
+                name: {"median": v[0], "p95": v[1], "max": v[2], "unit": "m" if "disp" in name else "rad"}
+                for name, v in cols.items()
+            }},
+        },
+    }  # fmt: skip
+    if policy:
+        s["policy"] = policy
+    s.update(over)
+    return s
+
+
+class LimitsTest(unittest.TestCase):
+    def failed(self, primitive, **kw):
+        return [
+            r["name"]
+            for r in pl.evaluate(primitive, limits_summary(primitive, **kw))
+            if not r["ok"]
+        ]
+
+    def test_the_limits_are_the_written_ones(self):
+        self.assertEqual(pl.DECISION, "D33")
+        self.assertEqual((pl.VAL_SEED, pl.VAL_EPISODES), (pe.VAL_SEED, 4096))
+        self.assertEqual(pl.MIN_WILSON_LO, 0.95)
+        self.assertEqual(pl.BASELINE_FRACTION, 0.5)
+        self.assertEqual(pl.HOLD_STILL, pe.HOLD_STILL)
+        tr, ti = pl.OFF_AXIS_LIMITS["transport"], pl.OFF_AXIS_LIMITS["tilt"]
+        self.assertEqual([(c, s) for c, s, _ in tr],
+                         [("rot_angle_final", "median"), ("rot_angle_final", "p95")])  # fmt: skip
+        self.assertAlmostEqual(math.degrees(tr[0][2]), 5.0, places=9)
+        self.assertAlmostEqual(math.degrees(tr[1][2]), 10.0, places=9)
+        self.assertEqual(
+            [(c, s) for c, s, _ in ti],
+            [
+                ("disp_norm_final", "median"),
+                ("disp_norm_final", "p95"),
+                ("offaxis_angle_final", "median"),
+            ],
+        )
+        self.assertEqual((ti[0][2], ti[1][2]), (0.010, 0.025))
+        self.assertAlmostEqual(math.degrees(ti[2][2]), 2.2348, places=4)  # the v1 teacher's (D28)
+        self.assertEqual(sorted(pl.OFF_AXIS_LIMITS), sorted(pe.PRIMITIVES))
+
+    def test_a_good_teacher_passes_and_each_limit_fails_alone(self):
+        for primitive in pe.PRIMITIVES:
+            self.assertEqual(self.failed(primitive), [], primitive)
+        eps = 1e-9
+        for primitive, column, stat, limit in (
+            ("transport", "rot_angle_final", "median", 5.0 * DEG),
+            ("transport", "rot_angle_final", "p95", 10.0 * DEG),
+            ("tilt", "disp_norm_final", "median", 0.010),
+            ("tilt", "disp_norm_final", "p95", 0.025),
+            ("tilt", "offaxis_angle_final", "median", pl.V1_TILT_OFFAXIS_MEDIAN),
+        ):
+            base = list(GOOD_STATS[primitive][column])
+            i = ("median", "p95").index(stat)
+            at, above = list(base), list(base)
+            at[i], above[i] = limit, limit + eps
+            self.assertEqual(self.failed(primitive, stats={column: tuple(at)}), [], (column, stat))
+            self.assertEqual(
+                self.failed(primitive, stats={column: tuple(above)}), [f"{column} {stat}"]
+            )
+        # the maximum is reported, never a limit
+        self.assertEqual(self.failed("transport", stats={"rot_angle_final": (0.01, 0.02, 3.0)}), [])
+
+    def test_success_bound_counts_early_ends_and_non_finite_episodes(self):
+        k_min = next(k for k in range(3800, 4097) if stats.wilson_ci(k, 4096)[0] >= 0.95)
+        self.assertGreater(k_min / 4096, 0.95)  # the BOUND, not the rate, is what must reach 0.95
+        name = "val success, Wilson 95% lower bound"
+        for primitive in pe.PRIMITIVES:
+            self.assertEqual(self.failed(primitive, successes=k_min), [])
+            self.assertEqual(self.failed(primitive, successes=k_min - 1), [name])
+            # early ends are already out of `successes`; a non-finite episode is taken out too
+            self.assertEqual(self.failed(primitive, successes=k_min, early=4096 - k_min), [])
+            self.assertEqual(self.failed(primitive, successes=k_min, nonfinite=1), [name])
+            self.assertEqual(self.failed(primitive, successes=k_min + 1, nonfinite=1), [])
+        s = pl.success_lower_bound(limits_summary("tilt", successes=4000, early=50, nonfinite=3))
+        self.assertEqual((s["successes_counted"], s["episodes"], s["early_done"], s["nonfinite"]),
+                         (3997, 4096, 50, 3))  # fmt: skip
+        self.assertAlmostEqual(s["wilson95_lo"], stats.wilson_ci(3997, 4096)[0], places=12)
+
+    def test_only_the_protocols_run_is_judged(self):
+        good = limits_summary("tilt")
+        for over in (
+            {"split": "train"}, {"seed": 1_000_001}, {"episodes": 4095}, {"primitive": "transport"},
+            {"policy": "hold-still"}, {"off_axis": None},
+        ):  # fmt: skip
+            with self.assertRaises(pl.NotTheProtocol, msg=str(over)):
+                pl.evaluate("tilt", {**good, **over})
+        bad = limits_summary("tilt")
+        bad["off_axis"]["used"] -= 1  # an episode that is neither used, early nor non-finite
+        with self.assertRaises(pl.NotTheProtocol):
+            pl.evaluate("tilt", bad)
+        bad = limits_summary("tilt")
+        del bad["off_axis"]["object_motion"]["stats"]["offaxis_angle_final"]
+        with self.assertRaises(pl.NotTheProtocol):
+            pl.evaluate("tilt", bad)
+        with self.assertRaises(pl.NotTheProtocol):
+            pl.evaluate("press", good)
+
+    def test_the_baseline_stops_the_task_at_half_of_a_limit(self):
+        quiet = {"transport": {"rot_angle_final": (0.5 * DEG, 1.0 * DEG, 2.0 * DEG)},
+                 "tilt": {"disp_norm_final": (0.001, 0.002, 0.004),
+                          "offaxis_angle_final": (0.2 * DEG, 0.5 * DEG, 1.0 * DEG)}}  # fmt: skip
+        for primitive in pe.PRIMITIVES:
+            base = limits_summary(
+                primitive, successes=0, policy="hold-still", stats=quiet[primitive]
+            )
+            lines, stop = pl.baseline_report(primitive, base)
+            self.assertEqual(stop, [], lines)
+            for column, stat, limit in pl.OFF_AXIS_LIMITS[primitive]:
+                i = ("median", "p95").index(stat)
+                for value, stops in ((0.5 * limit, True), (0.5 * limit * (1 - 1e-9), False)):
+                    row = list(quiet[primitive][column])
+                    row[i] = value
+                    b = limits_summary(primitive, successes=0, policy="hold-still",
+                                       stats={**quiet[primitive], column: tuple(row)})  # fmt: skip
+                    _, stop = pl.baseline_report(primitive, b)
+                    self.assertEqual(len(stop), int(stops), (column, stat, value))
+                    if stops:
+                        self.assertIn(f"{column} {stat}", stop[0])
+            # an object that was not held to the end is no hold-still baseline
+            dropped = limits_summary(primitive, successes=0, early=3, policy="hold-still",
+                                     stats=quiet[primitive])  # fmt: skip
+            self.assertIn("hold-still", pl.baseline_report(primitive, dropped)[1][0])
+            with self.assertRaises(pl.NotTheProtocol):  # a teacher's run is not a baseline
+                pl.baseline_report(primitive, limits_summary(primitive, stats=quiet[primitive]))
+
+    def test_report_puts_the_reference_and_the_baseline_beside_each_number(self):
+        v1 = limits_summary("tilt", reward="handwritten",
+                            stats={"disp_norm_final": (0.041, 0.085, 0.225)})  # fmt: skip
+        base = limits_summary("tilt", successes=0, policy="hold-still",
+                              stats={"disp_norm_final": (0.001, 0.002, 0.004)})  # fmt: skip
+        lines, failed = pl.report("tilt", limits_summary("tilt"), base, v1)
+        self.assertEqual(failed, [])
+        text = "\n".join(lines)
+        self.assertIn(
+            "PASS  disp_norm_final median: 4.00 <= 10.00 mm  [reference v1 41.00, hold-still 1.00]",
+            text,
+        )
+        self.assertIn("disp_norm_final max: 60.00 mm  [reference v1 225.00, hold-still 4.00]", text)
+        self.assertIn("reward=handwritten-v2", lines[0])
+        lines, failed = pl.report("tilt", v1)
+        self.assertEqual(failed, ["disp_norm_final median", "disp_norm_final p95"])
+        self.assertIn("FAIL  disp_norm_final p95: 85.00 <= 25.00 mm  [reference v1 -, hold-still -]",
+                      "\n".join(lines))  # fmt: skip
+
+    def test_cli_exit_codes_and_markers(self):
+        import contextlib
+        import io
+
+        def run(*argv):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                return pl.main(list(argv)), out.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {}
+            for name, summary in (
+                ("good", limits_summary("transport")),
+                ("bad", limits_summary("transport", stats={"rot_angle_final": (0.4, 0.6, 0.8)})),
+                ("base", limits_summary("transport", successes=0, policy="hold-still",
+                                        stats={"rot_angle_final": (0.001, 0.002, 0.003)})),
+                ("loud", limits_summary("transport", successes=0, policy="hold-still",
+                                        stats={"rot_angle_final": (4.0 * DEG, 6.0 * DEG, 9.0 * DEG)})),
+            ):  # fmt: skip
+                paths[name] = str(Path(tmp) / f"{name}.json")
+                Path(paths[name]).write_text(json.dumps(summary))
+            rc, out = run("--primitive", "transport", "--summary", paths["good"],
+                          "--baseline", paths["base"], "--v1", paths["bad"])  # fmt: skip
+            self.assertEqual(rc, 0, out)
+            self.assertIn("PRIMITIVE_LIMITS_PASS: transport", out)
+            rc, out = run("--primitive", "transport", "--summary", paths["bad"])
+            self.assertEqual(rc, 1)
+            self.assertIn(
+                "PRIMITIVE_LIMITS_FAIL: transport: rot_angle_final median; rot_angle_final p95", out
+            )
+            rc, out = run(
+                "--primitive", "transport", "--baseline-only", "--baseline", paths["base"]
+            )
+            self.assertEqual(rc, 0, out)
+            self.assertIn("PRIMITIVE_BASELINE_OK", out)
+            rc, out = run(
+                "--primitive", "transport", "--baseline-only", "--baseline", paths["loud"]
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("PRIMITIVE_BASELINE_STOP: transport: rot_angle_final median", out)
+            for argv in (
+                ("--primitive", "tilt", "--summary", paths["good"]),  # another primitive's run
+                ("--primitive", "transport", "--summary", paths["base"]),  # a baseline as a teacher
+                (
+                    "--primitive",
+                    "transport",
+                    "--summary",
+                    paths["good"],
+                    "--baseline",
+                    paths["good"],
+                ),
+                ("--primitive", "transport", "--baseline-only", "--baseline", paths["good"]),
+                ("--primitive", "transport", "--baseline-only"),
+                ("--primitive", "transport"),
+                ("--primitive", "transport", "--summary", str(Path(tmp) / "missing.json")),
+            ):
+                rc, out = run(*argv)
+                self.assertEqual(rc, 2, (argv, out))
+                self.assertNotIn("PRIMITIVE_LIMITS_PASS", out)
+                self.assertNotIn("PRIMITIVE_BASELINE_OK", out)
 
 
 if __name__ == "__main__":

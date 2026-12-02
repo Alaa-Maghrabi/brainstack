@@ -81,7 +81,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.build isaaclab.check isaaclab.train isaaclab.eval isaaclab.test isaaclab.shell \
         isaaclab.z1.test isaaclab.z1.reach \
         isaaclab.ik.test isaaclab.ik.check isaaclab.ik.track \
-        isaaclab.prim.test isaaclab.prim.check isaaclab.prim.train isaaclab.prim.eval isaaclab.prim.track \
+        isaaclab.prim.test isaaclab.prim.check isaaclab.prim.train isaaclab.prim.eval isaaclab.prim.track isaaclab.prim.limits \
         isaaclab.force.test isaaclab.force.check isaaclab.force.track \
         isaaclab.pour.test isaaclab.pour.track \
         isaaclab.wipe.test isaaclab.wipe.track \
@@ -442,6 +442,9 @@ isaaclab.prim.eval: ## Score a primitive checkpoint on val (GPU): seed block 1,0
 
 isaaclab.prim.track: ## Log one finished primitive train + val-eval pair (logs/primitive_{train,eval}_<PRIM>.log) to MLflow synergy/w1/franka-<PRIM>-ref: reward=handwritten, git commit, seed, split, prereg, env steps, GPU-hours, Wilson CI, checkpoint artifacts — PRIM=transport|tilt ARGS="[--task-id t_x] [--store TEXT] [--print]"; a handwritten-v2 teacher goes to franka-<PRIM>-ref-v2; ARGS="--off-axis" / "--hold-still" log a diagnostic run / its hold-still baseline to franka-<PRIM>-offaxis
 	@python3 scripts/primitive_track.py --primitive "$(PRIM)" $(ARGS)
+
+isaaclab.prim.limits: ## Check an off-axis summary against the v2 teachers' pass limits (DECISIONS D33; no GPU): PRIMITIVE_LIMITS_PASS / _FAIL per limit, with the reference teacher and the hold-still baseline beside each number — PRIM=transport|tilt ARGS="--summary offaxis_*.json [--baseline offaxis_holdstill_*.json] [--v1 offaxis_*.json]"; the baseline alone against half of each limit: ARGS="--baseline-only --baseline offaxis_holdstill_*.json" (PRIMITIVE_BASELINE_OK / _STOP)
+	@python3 isaaclab/primitive_limits.py --primitive "$(PRIM)" $(ARGS)
 
 # Contact force for press / wipe: a Franka over a sensored plate (isaaclab/force*.py).
 # Measures only: no force band is set here (the prereg band is Alaa's).
