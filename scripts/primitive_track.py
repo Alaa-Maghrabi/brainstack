@@ -28,6 +28,18 @@ action) statistics. Artifacts: the summary JSON and the per-episode `.npz`. Refu
 a log without the diagnostic, a dirty or unknown commit, a split other than val, a checkpoint
 whose sha256 is not the one isaaclab/README.md lists, and a per-episode file that is missing,
 has another sha256 or does not reproduce the summary.
+
+    python3 scripts/primitive_track.py --primitive transport|tilt --hold-still
+                                       [--eval-log logs/primitive_holdstill_<p>.log] [--task-id t_x]
+
+logs the hold-still baseline of that diagnostic (`scripts/primitive.sh eval ... --hold-still`:
+no policy, zero arm action, gripper closed) to the same `-offaxis` experiment, tagged
+`teacher=hold-still`, `policy=hold-still`, `reward=none`; there is no checkpoint to hash.
+
+A v2 hand-written teacher (`--reward handwritten-v2` at training and at eval, DECISIONS.md
+D19 as for the reference) goes to `synergy/w1/franka-<primitive>-ref-v2`; its off-axis run
+goes to the `-offaxis` experiment and must carry the sha256 of the README table headed
+`| handwritten-v2 | transport | tilt |`. The reference experiment holds `handwritten` only.
 """
 
 from __future__ import annotations
@@ -42,13 +54,16 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PRIMITIVES = ("transport", "tilt")
-REWARD = "handwritten"
+REWARD = "handwritten"  # the reference (v1); the other hand-written tags are v2 teachers
+HOLD_STILL = "hold-still"  # primitive_eval.HOLD_STILL
+NO_REWARD = "none"  # primitive_eval.NO_REWARD
 TRAIN_SEED_DEFAULT = 42  # LiftCubePPORunnerCfg.seed, used when the run passed no --seed
 STEPS_PER_ENV = 24  # LiftCubePPORunnerCfg.num_steps_per_env
 
 
-def experiment(primitive: str) -> str:
-    return f"synergy/w1/franka-{primitive}-ref"
+def experiment(primitive: str, reward: str = REWARD) -> str:
+    """The reference teacher's experiment, or `-ref-v2` for a v2 hand-written reward."""
+    return f"synergy/w1/franka-{primitive}-ref" + ("" if reward == REWARD else "-v2")
 
 
 def offaxis_experiment(primitive: str) -> str:
@@ -63,6 +78,24 @@ def _primitive_eval(repo: Path):
     import primitive_eval
 
     return primitive_eval
+
+
+def reward_tags(repo: Path) -> tuple[str, ...]:
+    """The hand-written reward tags a tracked teacher may carry (primitive_lab.REWARD_TAGS)."""
+    _primitive_eval(repo)
+    import primitive_lab
+
+    return tuple(primitive_lab.REWARD_TAGS)
+
+
+def reward_spec(repo: Path, primitive: str, reward: str) -> str | None:
+    """What a v2 reward adds to the reference, as one JSON string (None for the reference)."""
+    if reward == REWARD:
+        return None
+    _primitive_eval(repo)
+    import primitive_lab
+
+    return json.dumps(primitive_lab.REWARD_V2[primitive], sort_keys=True)
 
 
 class LogError(ValueError):
@@ -121,6 +154,10 @@ def read_train(text: str) -> dict:
             r"Metrics/primitive/success: ([\d.]+)", text, "train success metric", float
         ),
         "seed": int(_arg(run["args"], "--seed") or TRAIN_SEED_DEFAULT),
+        # what primitive_train.py printed it trains on (the reference when the line is absent)
+        "reward": (
+            re.findall(r"^PRIMITIVE_TRAIN: reward=(\S+)", text, flags=re.MULTILINE) or [REWARD]
+        )[-1],
         "num_envs": _arg(run["args"], "--num_envs", "--num-envs"),
     }
     if out["num_envs"] is None:
@@ -163,9 +200,14 @@ def track_argv(
         )
     if s["split"] != "val":
         raise LogError(f"the eval used split {s['split']!r}: tracked runs are scored on val only")
-    if s["reward"] != REWARD:
+    reward = s["reward"]
+    if reward not in reward_tags(repo):
         raise LogError(
-            f"reward tag {s['reward']!r}: this experiment holds the {REWARD} reference only"
+            f"reward tag {reward!r}: tracked teachers are hand-written only {reward_tags(repo)}"
+        )
+    if train["reward"] != reward:
+        raise LogError(
+            f"the training ran on reward {train['reward']!r}, the eval is tagged {reward!r}"
         )
 
     # One `seed` tag = the training seed; the val seed block keeps its own tag.
@@ -208,15 +250,20 @@ def track_argv(
     }
     if store:
         params["checkpoint_store"] = store
+    spec = reward_spec(repo, primitive, reward)
+    if spec is not None:
+        params["reward_added_to_reference"] = spec
 
     argv = [
         "bash",
         str(repo / "scripts" / "track.sh"),
         "log",
         "--experiment",
-        experiment(primitive),
+        experiment(primitive, reward),
         "--run-name",
-        f"ref-ppo-seed{train['seed']}" + (f"-{task_id}" if task_id else ""),
+        ("ref" if reward == REWARD else reward)
+        + f"-ppo-seed{train['seed']}"
+        + (f"-{task_id}" if task_id else ""),
         "--phase",
         "S1",
         "--status",
@@ -247,11 +294,13 @@ def offaxis_argv(
     store: str | None = None,
     repo: Path = REPO,
     host_store: str | Path | None = None,
+    hold_still: bool = False,
 ) -> list[str]:
     """The `scripts/track.sh log` argv of one finished off-axis diagnostic run.
 
     `host_store` is where the container's /checkpoints lives on this host (the per-episode
-    file is re-read from there and must reproduce the summary)."""
+    file is re-read from there and must reproduce the summary). `hold_still`: the run must be
+    the hold-still baseline (no policy, no checkpoint, reward none); without it, it must not."""
     pe = _primitive_eval(repo)
     s, tags = ev["summary"], dict(ev["tracking"]["tags"])
     if s["primitive"] != primitive:
@@ -260,22 +309,38 @@ def offaxis_argv(
         raise LogError("the log has no off-axis diagnostic (run the eval with --off-axis)")
     if s["split"] != "val":
         raise LogError(f"the run used split {s['split']!r}: the diagnostic is tracked on val only")
-    if s["reward"] != REWARD:
+    reward = s["reward"]
+    is_baseline = s.get("policy") == HOLD_STILL
+    if is_baseline != hold_still or ("policy" in s and not is_baseline):
         raise LogError(
-            f"reward tag {s['reward']!r}: this experiment holds the {REWARD} reference only"
+            f"policy {s.get('policy')!r}: "
+            + ("not a hold-still baseline run" if hold_still else "use --hold-still for a baseline")
+        )
+    if hold_still:
+        if reward != NO_REWARD or s.get("checkpoint") or "checkpoint_sha256" in s:
+            raise LogError(
+                f"a hold-still baseline has reward {NO_REWARD!r} and no checkpoint "
+                f"(got reward {reward!r}, checkpoint {s.get('checkpoint')!r})"
+            )
+    elif reward not in reward_tags(repo):
+        raise LogError(
+            f"reward tag {reward!r}: tracked teachers are hand-written only {reward_tags(repo)}"
         )
     commit = ev["run"]["commit"]
     if commit == "unknown" or commit.endswith("-dirty") or s.get("git_commit") != commit:
         raise LogError(f"git commit {commit!r} / {s.get('git_commit')!r}: not one clean commit")
-    try:
-        listed = pe.readme_checkpoint_sha256(primitive, repo / "isaaclab" / "README.md")
-    except (ValueError, OSError) as exc:
-        raise LogError(str(exc)) from exc
-    if s.get("checkpoint_sha256") != listed:
-        raise LogError(
-            f"checkpoint sha256 {s.get('checkpoint_sha256')!r} is not the {primitive} reference "
-            f"teacher's in isaaclab/README.md ({listed})"
-        )
+    if not hold_still:
+        try:
+            listed = pe.readme_checkpoint_sha256(
+                primitive, repo / "isaaclab" / "README.md", pe.readme_label(reward)
+            )
+        except (ValueError, OSError) as exc:
+            raise LogError(str(exc)) from exc
+        if s.get("checkpoint_sha256") != listed:
+            raise LogError(
+                f"checkpoint sha256 {s.get('checkpoint_sha256')!r} is not the {primitive} "
+                f"{reward} teacher's in isaaclab/README.md ({listed})"
+            )
     oa, run = s["off_axis"], s["off_axis_run"]
     if oa["primitive"] != primitive or oa["episodes"] != s["episodes"]:
         raise LogError("the off-axis summary is not of this run's episodes")
@@ -295,7 +360,8 @@ def offaxis_argv(
             raise
         raise LogError(f"per-episode file {host_file}: {type(exc).__name__}: {exc}") from exc
 
-    tags.update(eval_seed=str(s["seed"]), eval_git_commit=commit, teacher="reference-ppo")
+    teacher = HOLD_STILL if hold_still else ("reference" if reward == REWARD else reward) + "-ppo"
+    tags.update(eval_seed=str(s["seed"]), eval_git_commit=commit, teacher=teacher)
     if task_id:
         tags["task_id"] = task_id
     metrics = dict(ev["tracking"]["metrics"])
@@ -307,7 +373,7 @@ def offaxis_argv(
         oa_action_readback_max_abs_diff=run["arm_action_readback_max_abs_diff"],
     )
     params = {
-        "checkpoint": s["checkpoint"],
+        "checkpoint": s["checkpoint"] or "none",
         "action": "tcp-delta-pose+gripper",
         "actions": run["actions"],
         "arm_action_scale": run["arm_action_scale"],
@@ -329,7 +395,9 @@ def offaxis_argv(
         "--experiment",
         offaxis_experiment(primitive),
         "--run-name",
-        f"offaxis-val-seed{s['seed']}" + (f"-{task_id}" if task_id else ""),
+        ("holdstill" if hold_still else "offaxis" if reward == REWARD else f"offaxis-{reward}")
+        + f"-val-seed{s['seed']}"
+        + (f"-{task_id}" if task_id else ""),
         "--phase",
         "S1",
         "--status",
@@ -359,9 +427,15 @@ def main(argv=None) -> int:
         action="store_true",
         help="log an off-axis diagnostic run (logs/primitive_offaxis_<p>.log) instead",
     )
+    ap.add_argument(
+        "--hold-still",
+        action="store_true",
+        help="log the hold-still baseline of the diagnostic (logs/primitive_holdstill_<p>.log)",
+    )
     a = ap.parse_args(argv)
-    if a.off_axis:
-        log = Path(a.eval_log or REPO / "logs" / f"primitive_offaxis_{a.primitive}.log")
+    if a.off_axis or a.hold_still:
+        tag = "holdstill" if a.hold_still else "offaxis"
+        log = Path(a.eval_log or REPO / "logs" / f"primitive_{tag}_{a.primitive}.log")
         try:
             cmd = offaxis_argv(
                 a.primitive,
@@ -369,6 +443,7 @@ def main(argv=None) -> int:
                 a.task_id,
                 a.store,
                 host_store=os.environ.get("NAS_CHECKPOINTS"),
+                hold_still=a.hold_still,
             )
         except (LogError, OSError) as exc:
             print(f"primitive track: refused — {exc}", file=sys.stderr)

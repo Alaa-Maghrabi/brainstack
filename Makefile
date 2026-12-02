@@ -434,13 +434,13 @@ isaaclab.prim.test: ## Offline primitive-env checks (no GPU): vectorised transpo
 isaaclab.prim.check: ## Primitive env check (GPU): object held after the reset (>= 95 %), parameters + DR vary, scripted controller reaches them, released object fails — PRIM=transport|tilt ARGS="[--num-envs 4096] [--seed 0] [--label NAME]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/primitive.sh check --primitive "$(PRIM)" $(ARGS)
 
-isaaclab.prim.train: ## PPO on a primitive env (GPU), hand-written reference reward (reward=handwritten), log std — PRIM=transport|tilt ARGS="[--num_envs 4096] [--max_iterations 1500] [--seed 42]"
+isaaclab.prim.train: ## PPO on a primitive env (GPU), hand-written reference reward (reward=handwritten), log std — PRIM=transport|tilt ARGS="[--num_envs 4096] [--max_iterations 1500] [--seed 42] [--reward handwritten-v2]" (v2 = the reference reward plus one hold term, isaaclab/primitive_reward_v2.py)
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/primitive.sh train --primitive "$(PRIM)" $(ARGS)
 
-isaaclab.prim.eval: ## Score a primitive checkpoint on val (GPU): seed block 1,000,000, last step before the time-out, Wilson 95% CI — PRIM=transport|tilt ARGS="--checkpoint /checkpoints/isaaclab/runs/.../model_N.pt [--episodes 4096] [--seed 1000000] [--reward handwritten]"
+isaaclab.prim.eval: ## Score a primitive checkpoint on val (GPU): seed block 1,000,000, last step before the time-out, Wilson 95% CI — PRIM=transport|tilt ARGS="--checkpoint /checkpoints/isaaclab/runs/.../model_N.pt [--episodes 4096] [--seed 1000000] [--reward handwritten] [--off-axis]"; the hold-still baseline of the off-axis diagnostic (no checkpoint, zero arm action, gripper closed): ARGS="--hold-still"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/primitive.sh eval --primitive "$(PRIM)" $(ARGS)
 
-isaaclab.prim.track: ## Log one finished primitive train + val-eval pair (logs/primitive_{train,eval}_<PRIM>.log) to MLflow synergy/w1/franka-<PRIM>-ref: reward=handwritten, git commit, seed, split, prereg, env steps, GPU-hours, Wilson CI, checkpoint artifacts — PRIM=transport|tilt ARGS="[--task-id t_x] [--store TEXT] [--print]"
+isaaclab.prim.track: ## Log one finished primitive train + val-eval pair (logs/primitive_{train,eval}_<PRIM>.log) to MLflow synergy/w1/franka-<PRIM>-ref: reward=handwritten, git commit, seed, split, prereg, env steps, GPU-hours, Wilson CI, checkpoint artifacts — PRIM=transport|tilt ARGS="[--task-id t_x] [--store TEXT] [--print]"; a handwritten-v2 teacher goes to franka-<PRIM>-ref-v2; ARGS="--off-axis" / "--hold-still" log a diagnostic run / its hold-still baseline to franka-<PRIM>-offaxis
 	@python3 scripts/primitive_track.py --primitive "$(PRIM)" $(ARGS)
 
 # Contact force for press / wipe: a Franka over a sensored plate (isaaclab/force*.py).

@@ -27,6 +27,20 @@ TASKS = {"transport": TRANSPORT_TASK, "tilt": TILT_TASK}
 REWARD_TAG = "handwritten"
 PPO_STD_TYPE = "log"  # DECISIONS.md D13 (rsl-rl-lib 5 GaussianDistribution)
 
+# reward=handwritten-v2 (t_c1c4c41e; D19 still holds: reference / backup teachers, never
+# Eureka or H3 evidence). The reference reward plus ONE penalty per primitive on the motion
+# its post-condition does not ask for (isaaclab/primitive_reward_v2.py): transport holds the
+# object's orientation, tilt holds its position on a finer scale than the reference's
+# `drift` term (weight -0.5, std 0.10 m, kept). Env, observation, action, randomisation and
+# PPO are the reference's. The default stays `handwritten`; v2 is chosen per training run.
+REWARD_TAG_V2 = "handwritten-v2"
+REWARD_TAGS = (REWARD_TAG, REWARD_TAG_V2)
+REWARD_V2 = {
+    # weight per step (negative = penalty), std in the term's unit (rad / m)
+    "transport": {"term": "orientation_hold", "weight": -1.0, "std": 0.25},
+    "tilt": {"term": "drift_fine", "weight": -2.0, "std": 0.02},
+}
+
 # ---------------------------------------------------------------- the action
 # PLAN.md 4.2: [dx dy dz (m) | rx ry rz (rotation vector, rad) | gripper in [0, 1]], the delta
 # pose in the robot ROOT frame, applied by Isaac Lab as p + dpos, R(rotvec) @ R, through

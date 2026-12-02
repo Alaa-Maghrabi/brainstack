@@ -26,6 +26,8 @@ API for the tasks that follow (Eureka registration, tracked PPO runs):
 
   * `primitive_mdp.sim_state(env)` + `primitive_eval.{held,error,success,rollout,summarise}`
   * replace `env_cfg.rewards` to train on another reward; set `env_cfg.reward_tag` with it
+  * `select_reward("handwritten-v2")` before the config is built: the v2 hand-written reward
+    (`{Transport,Tilt}RewardsV2Cfg`, terms in `primitive_reward_v2.py`); the default is v1
   * `make isaaclab.prim.{check,train,eval}` (scripts/primitive.sh)
 
 Transport and tilt are never co-activated here: transport+tilt (pour) is a held-out pair.
@@ -65,6 +67,7 @@ from isaaclab_tasks.manager_based.manipulation.lift.config.franka.agents.rsl_rl_
 import primitive_lab as lab  # noqa: E402
 
 MDP = "primitive_mdp"
+MDP_V2 = "primitive_reward_v2"  # the v2 reward's own terms (no Isaac Lab import)
 COMMAND = "primitive"  # = primitive_eval.COMMAND_NAME
 NEVER_RESAMPLE = (1.0e6, 1.0e6)  # s: the parameters change at a reset only
 
@@ -265,6 +268,55 @@ class TiltRewardsCfg:
     )
 
 
+def _v2_term(primitive: str, func: str) -> RewTerm:
+    spec = lab.REWARD_V2[primitive]
+    return RewTerm(
+        func=f"{MDP_V2}:{func}",
+        weight=spec["weight"],
+        params={"std": spec["std"], "command_name": COMMAND},
+    )
+
+
+@configclass
+class TransportRewardsV2Cfg(TransportRewardsCfg):
+    """Hand-written reward v2, `reward=handwritten-v2` (DECISIONS.md D19: a reference and a
+    backup teacher, never Eureka or H3 evidence). The reference reward plus a penalty on the
+    object's rotation since the episode start: a transport is not a tilt."""
+
+    orientation_hold = _v2_term("transport", "orientation_hold")
+
+
+@configclass
+class TiltRewardsV2Cfg(TiltRewardsCfg):
+    """Hand-written reward v2, `reward=handwritten-v2` (DECISIONS.md D19: a reference and a
+    backup teacher, never Eureka or H3 evidence). The reference reward (its `off_axis` and
+    `drift` terms unchanged) plus a second, finer penalty on the object's displacement since
+    the episode start: a tilt is not a transport."""
+
+    drift_fine = _v2_term("tilt", "position_hold")
+
+
+REWARD_CFGS = {
+    "transport": {lab.REWARD_TAG: TransportRewardsCfg, lab.REWARD_TAG_V2: TransportRewardsV2Cfg},
+    "tilt": {lab.REWARD_TAG: TiltRewardsCfg, lab.REWARD_TAG_V2: TiltRewardsV2Cfg},
+}
+_reward_tag = lab.REWARD_TAG
+
+
+def select_reward(tag: str) -> None:
+    """Which hand-written reward the env configs built AFTER this call carry. The default is
+    the reference (`handwritten`); `primitive_train.py --reward handwritten-v2` calls this
+    before upstream resolves the task. Scoring does not depend on it."""
+    global _reward_tag
+    if tag not in lab.REWARD_TAGS:
+        raise KeyError(f"no hand-written reward {tag!r}; one of {lab.REWARD_TAGS}")
+    _reward_tag = tag
+
+
+def selected_reward() -> str:
+    return _reward_tag
+
+
 # --------------------------------------------------------------------- envs
 @configclass
 class HeldObjectEnvCfg(ik_rel_env_cfg.FrankaCubeLiftEnvCfg):
@@ -296,7 +348,8 @@ class TransportEnvCfg(HeldObjectEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         self.commands = TransportCommandsCfg()
-        self.rewards = TransportRewardsCfg()
+        self.reward_tag = _reward_tag
+        self.rewards = REWARD_CFGS["transport"][_reward_tag]()
 
 
 @configclass
@@ -306,7 +359,8 @@ class TiltEnvCfg(HeldObjectEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         self.commands = TiltCommandsCfg()
-        self.rewards = TiltRewardsCfg()
+        self.reward_tag = _reward_tag
+        self.rewards = REWARD_CFGS["tilt"][_reward_tag]()
 
 
 ENV_CFGS = {"transport": TransportEnvCfg, "tilt": TiltEnvCfg}

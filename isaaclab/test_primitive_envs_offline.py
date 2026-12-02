@@ -27,10 +27,16 @@ Host half (primitive_eval.py + primitive_lab.py, numpy):
   * the hold pose and the tilt range fit the Franka's joint limits
   * the GPU check's verdict logic names each failure
   * scripts/primitive.sh argv (dry run) and the train wrapper's seed / task guard
+  * the hold-still baseline (no checkpoint, zero arm action, gripper closed): one policy per
+    evaluation, no hash, its tags, its tracking; the v2 hand-written reward terms
+    (primitive_reward_v2.py) on a fake env: zero at the start pose, tanh scale, the weighted
+    size and sign; `--reward` at training; the v2 teacher's experiment and README table
 In-image half (primitive_envs.py, Isaac Lab config classes, no Kit; torch):
   * both gym ids register and resolve; action = relative DLS differential IK at the TCP +
     [0, 1] gripper; never the stock joint-position action
   * the reference rewards are tagged handwritten; PPO = stock lift config + log std only
+  * `select_reward("handwritten-v2")` = the reference reward plus ONE term, nothing else
+    differs (actions, observations, events, terminations, commands, scene)
   * every "primitive_mdp:<name>" string names something primitive_mdp.py defines
   * the scorer on torch tensors, and `rollout()` on a fake env: scored on the last step
     before the time-out, early ends fail, a mid-episode resample raises
@@ -854,7 +860,8 @@ class DefaultOutputUnchangedTest(unittest.TestCase):
 
 
 def cli_args(checkpoint, **over):
-    base = dict(task=lab.TILT_TASK, checkpoint=str(checkpoint), episodes=4, seed=pe.VAL_SEED,
+    checkpoint = None if checkpoint is None else str(checkpoint)
+    base = dict(task=lab.TILT_TASK, checkpoint=checkpoint, episodes=4, seed=pe.VAL_SEED,
                 reward="handwritten", commit="abc", out="/nonexistent/out.json",
                 checkpoint_sha256=None, off_axis=False)  # fmt: skip
     base.update(over)
@@ -2255,6 +2262,684 @@ class EnvCfgTest(unittest.TestCase):
                 walk(part)
         self.assertGreaterEqual(len(used), 12)
         self.assertEqual(used - defined, set())
+
+
+# --------------------------------------------------------------------------- #
+# t_c1c4c41e: the hold-still baseline, the v2 hand-written reward terms, their tracking.
+# --------------------------------------------------------------------------- #
+import primitive_reward_v2 as rv2  # noqa: E402
+
+Q_START = primitives.quat_from_rotvec(np.array([0.3, -0.2, 0.5]))  # not the identity
+P_START = np.array([0.52, -0.07, 0.24])  # not the origin
+
+
+class _V2Env:
+    """What a v2 reward term reads: the object's pose and the command term's start pose."""
+
+    def __init__(self, pos, quat, ref_pos, ref_quat):
+        data = types.SimpleNamespace(root_pos_w=pos, root_quat_w=quat)
+        self.scene = {"object": types.SimpleNamespace(data=data)}
+        self.term = types.SimpleNamespace(ref_obj_pos_w=ref_pos, ref_obj_quat_w=ref_quat)
+        self.asked = []
+        self.command_manager = types.SimpleNamespace(get_term=self._get_term)
+
+    def _get_term(self, name):
+        self.asked.append(name)
+        return self.term
+
+
+def v2_rows(rotvecs, offsets):
+    """One env per row: the start pose turned by a WORLD-frame rotation vector and moved."""
+    quat = np.array([primitives.quat_mul(primitives.quat_from_rotvec(np.array(r)), Q_START)
+                     for r in rotvecs])  # fmt: skip
+    pos = P_START + np.array(offsets, dtype=float)
+    n = len(rotvecs)
+    return _V2Env(pos, quat, np.tile(P_START, (n, 1)), np.tile(Q_START, (n, 1)))
+
+
+class RewardV2TermTest(unittest.TestCase):
+    """The two new terms: zero at the start pose, tanh scale, sign through the weight."""
+
+    def test_constants_are_the_written_ones(self):
+        self.assertEqual(lab.REWARD_TAG_V2, "handwritten-v2")
+        self.assertEqual(lab.REWARD_TAGS, ("handwritten", "handwritten-v2"))
+        self.assertEqual(
+            lab.REWARD_V2,
+            {
+                "transport": {"term": "orientation_hold", "weight": -1.0, "std": 0.25},
+                "tilt": {"term": "drift_fine", "weight": -2.0, "std": 0.02},
+            },
+        )
+        self.assertEqual(lab.REWARD_TAG, "handwritten")  # the default did not move
+
+    def test_orientation_hold_is_zero_at_the_start_pose_and_tanh_of_the_angle(self):
+        std = lab.REWARD_V2["transport"]["std"]
+        angles = [0.0, 0.05, std, 1.0, 2.5]
+        axes = [(0, 0, 1), (1, 0, 0), (0, 1, 0), (0.6, 0.0, 0.8), (0, 0, -1)]
+        env = v2_rows(
+            [np.array(u) * a for u, a in zip(axes, angles, strict=True)],
+            [(0.3, -0.2, 0.1)] * 5,  # a transport MOVES the object: no orientation penalty for it
+        )
+        got = rv2.orientation_hold(env, std=std)
+        np.testing.assert_allclose(got, np.tanh(np.array(angles) / std), atol=1e-9)
+        self.assertEqual(got[0], 0.0)  # exactly zero, whatever the start orientation is
+        self.assertAlmostEqual(float(got[2]), math.tanh(1.0), places=9)  # the scale
+        self.assertTrue(np.all(np.diff(got) > 0) and got[-1] < 1.0)  # grows, saturates below 1
+        self.assertEqual(env.asked, ["primitive"])
+        # measured from the START orientation: against the identity the first row is not 0
+        wrong = rv2.rotation_from_start(
+            env.scene["object"].data.root_quat_w, np.array([[0.0, 0, 0, 1]] * 5)
+        )
+        self.assertGreater(wrong[0], 0.5)
+        # q and -q are one orientation
+        env.scene["object"].data.root_quat_w = -env.scene["object"].data.root_quat_w
+        np.testing.assert_allclose(rv2.orientation_hold(env, std=std), got, atol=1e-9)
+
+    def test_position_hold_is_zero_at_the_start_pose_and_tanh_of_the_distance(self):
+        std = lab.REWARD_V2["tilt"]["std"]
+        offsets = [(0, 0, 0), (0.005, 0, 0), (0, -std, 0), (0, 0.03, 0.04), (0.2, 0.1, -0.1)]
+        dist = np.linalg.norm(np.array(offsets, dtype=float), axis=1)
+        env = v2_rows([(0.4, 0.3, 0.0)] * 5, offsets)  # a tilt TURNS the object: no penalty for it
+        got = rv2.position_hold(env, std=std)
+        np.testing.assert_allclose(got, np.tanh(dist / std), atol=1e-9)
+        self.assertEqual(got[0], 0.0)
+        self.assertAlmostEqual(float(got[2]), math.tanh(1.0), places=9)
+        self.assertTrue(np.all(np.diff(got) > 0) and got[-1] <= 1.0)
+        np.testing.assert_allclose(
+            rv2.position_hold(env, std=0.10), np.tanh(dist / 0.10), atol=1e-9
+        )
+        self.assertEqual(env.asked, ["primitive", "primitive"])
+        # measured from the START position, not from the origin
+        self.assertGreater(rv2.displacement_from_start(P_START[None], np.zeros((1, 3)))[0], 0.5)
+
+    def test_the_weighted_terms_are_penalties_of_the_written_size(self):
+        tr, ti = lab.REWARD_V2["transport"], lab.REWARD_V2["tilt"]
+        deg = math.radians
+        env = v2_rows([(0, 0, 0), (0, 0, deg(5)), (0, 0, deg(22.7))], [(0, 0, 0)] * 3)
+        pen = tr["weight"] * rv2.orientation_hold(env, std=tr["std"])
+        self.assertEqual(pen[0], 0.0)
+        self.assertTrue(np.all(pen[1:] < 0) and pen[2] < pen[1])  # a penalty that grows
+        np.testing.assert_allclose(pen[1:], [-0.33555, -0.91934], atol=1e-4)
+        env = v2_rows([(0, 0, 0)] * 3, [(0, 0, 0), (0.010, 0, 0), (0, 0.041, 0)])
+        pen = ti["weight"] * rv2.position_hold(env, std=ti["std"])
+        self.assertEqual(pen[0], 0.0)
+        self.assertTrue(np.all(pen[1:] < 0) and pen[2] < pen[1])
+        np.testing.assert_allclose(pen[1:], [-0.92423, -1.93479], atol=1e-4)
+        for spec in (tr, ti):
+            self.assertLess(spec["weight"], 0)
+            self.assertGreater(spec["std"], 0)
+
+    def test_a_non_positive_scale_is_refused(self):
+        for std in (0.0, -0.1, float("nan")):
+            with self.assertRaises(ValueError):
+                rv2.saturating(np.array([0.1]), std)
+
+    def test_the_terms_need_no_isaac_lab(self):
+        tree = ast.parse((HERE / "primitive_reward_v2.py").read_text())
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                imported.add((node.module or "").split(".")[0])
+        self.assertEqual(
+            imported - {"__future__", "sys", "pathlib", "numpy", "torch"}, {"primitive_eval"}
+        )
+
+
+class HoldStillArgsTest(unittest.TestCase):
+    """The baseline is one policy among two: a checkpoint, or hold-still with the diagnostic."""
+
+    def hold(self, **over):
+        base = dict(hold_still=True, off_axis=True, reward="none")
+        base.update(over)
+        return cli_args(base.pop("checkpoint", None), **base)
+
+    def test_one_policy_per_evaluation(self):
+        self.assertIsNone(pe.check_policy_args(cli_args("/checkpoints/m.pt")))
+        self.assertIsNone(pe.check_policy_args(cli_args("/checkpoints/m.pt", hold_still=False)))
+        self.assertIsNone(pe.check_policy_args(self.hold()))
+        self.assertIn("--checkpoint is required", pe.check_policy_args(cli_args(None)))
+        for bad, why in (
+            (self.hold(checkpoint="/checkpoints/m.pt"), "takes no --checkpoint"),
+            (self.hold(checkpoint_sha256="ab" * 32), "takes no --checkpoint"),
+            (self.hold(off_axis=False), "needs --off-axis"),
+            (self.hold(reward="handwritten"), "--reward none"),
+            (self.hold(reward="handwritten-v2"), "--reward none"),
+        ):
+            self.assertIn(why, pe.check_policy_args(bad))
+
+    def test_the_baseline_has_no_file_to_hash(self):
+        with mock.patch.object(pe, "file_sha256", side_effect=AssertionError("hashed")):
+            with mock.patch.object(
+                pe, "readme_checkpoint_sha256", side_effect=AssertionError("README read")
+            ):
+                self.assertIsNone(pe.checkpoint_gate(self.hold()))
+
+    def test_main_refuses_a_mixed_request_before_kit(self):
+        import contextlib
+        import io
+
+        for args, why in (
+            (self.hold(off_axis=False), "needs --off-axis"),
+            (self.hold(checkpoint="/checkpoints/m.pt"), "takes no --checkpoint"),
+            (self.hold(reward="handwritten"), "--reward none"),
+            (cli_args(None), "--checkpoint is required"),
+        ):
+            out = io.StringIO()
+            with (
+                mock.patch.object(pe, "_parse", return_value=args),
+                contextlib.redirect_stdout(out),
+            ):
+                self.assertEqual(pe.main(), 2, why)
+            self.assertIn("PRIMITIVE_EVAL_FAIL", out.getvalue())
+            self.assertIn(why, out.getvalue())
+        # a test-split seed is refused for the baseline too
+        out = io.StringIO()
+        args = self.hold(seed=splits.seed_for("test_id", 0))
+        with mock.patch.object(pe, "_parse", return_value=args), contextlib.redirect_stdout(out):
+            self.assertEqual(pe.main(), 2)
+
+    def test_the_flag_is_off_by_default_and_run_holds_no_flag(self):
+        tree = ast.parse((HERE / "primitive_eval.py").read_text())
+        calls = [
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "add_argument"
+            and n.args and getattr(n.args[0], "value", "") == "--hold-still"
+        ]  # fmt: skip
+        self.assertEqual(len(calls), 1)
+        kw = {k.arg: getattr(k.value, "value", None) for k in calls[0].keywords}
+        self.assertEqual(kw.get("action"), "store_true")
+        src = (HERE / "primitive_eval.py").read_text()
+        body = src[src.index("def _run(") : src.index('if __name__ == "__main__":')]
+        self.assertIn("policy = policy_for(args, uenv, load)", body)
+        self.assertNotIn("hold_still", body)
+        self.assertNotIn("HoldStill", body)
+        main = src[src.index("def main() -> int:") : src.index("def _run(")]
+        self.assertLess(main.index("check_policy_args(args)"), main.index("import primitive_envs"))
+
+    def test_tracking_payload_names_the_baseline(self):
+        oa = pe.off_axis_summary("tilt", offaxis_tilt_run())
+        payload = pe.tracking_payload(
+            plain_summary(off_axis=oa, policy=pe.HOLD_STILL, reward="none", checkpoint=None)
+        )
+        self.assertEqual(payload["tags"]["policy"], "hold-still")
+        self.assertEqual(payload["tags"]["actions"], "constant")
+        self.assertEqual(payload["tags"]["reward"], "none")
+        self.assertNotIn("checkpoint_sha256", payload["tags"])
+        self.assertNotIn("policy", pe.tracking_payload(plain_summary(off_axis=oa))["tags"])
+
+
+class ReadmeLabelTest(unittest.TestCase):
+    V1 = ("1" * 64, "2" * 64)
+    V2 = ("a" * 64, "b" * 64)
+
+    def readme(self, tmp, v2=True) -> Path:
+        text = (
+            f"| | transport | tilt |\n|---|---|---|\n| sha256 | `{self.V1[0]}` | `{self.V1[1]}` |\n"
+        )
+        if v2:
+            text += (
+                "\ntext\n\n| handwritten-v2 | transport | tilt |\n|---|---|---|\n"
+                f"| sha256 | `{self.V2[0]}` | `{self.V2[1]}` |\n"
+            )
+        path = Path(tmp) / "README.md"
+        path.write_text(text)
+        return path
+
+    def test_each_teacher_has_its_own_table(self):
+        self.assertEqual(pe.readme_label("handwritten"), "")
+        self.assertEqual(pe.readme_label("handwritten-v2"), "handwritten-v2")
+        with tempfile.TemporaryDirectory() as tmp:
+            readme = self.readme(tmp)
+            self.assertEqual(pe.readme_checkpoint_sha256("transport", readme), self.V1[0])
+            self.assertEqual(pe.readme_checkpoint_sha256("tilt", readme), self.V1[1])
+            self.assertEqual(
+                pe.readme_checkpoint_sha256("transport", readme, "handwritten-v2"), self.V2[0]
+            )
+            self.assertEqual(
+                pe.readme_checkpoint_sha256("tilt", readme, "handwritten-v2"), self.V2[1]
+            )
+            readme = self.readme(tmp, v2=False)  # no v2 table: a v2 run has no listed hash
+            with self.assertRaisesRegex(pe.CheckpointMismatch, "handwritten-v2"):
+                pe.readme_checkpoint_sha256("tilt", readme, "handwritten-v2")
+
+    def test_the_gate_reads_the_table_of_the_runs_reward(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            readme = self.readme(tmp)
+            ckpt = Path(tmp) / "model.pt"
+            ckpt.write_bytes(b"weights")
+            real = pe.readme_checkpoint_sha256
+            with mock.patch.object(
+                pe, "readme_checkpoint_sha256", lambda p, r=None, label="": real(p, readme, label)
+            ):
+                with self.assertRaisesRegex(pe.CheckpointMismatch, self.V1[1]):
+                    pe.checkpoint_gate(cli_args(ckpt, off_axis=True))
+                with self.assertRaisesRegex(pe.CheckpointMismatch, self.V2[1]):
+                    pe.checkpoint_gate(cli_args(ckpt, off_axis=True, reward="handwritten-v2"))
+
+
+class TrainRewardFlagTest(unittest.TestCase):
+    def test_reward_is_one_of_the_hand_written_tags(self):
+        ok = ["--task", lab.TILT_TASK, "--headless"]
+        self.assertIsNone(primitive_train.check_argv(ok + ["--reward", "handwritten"]))
+        self.assertIsNone(primitive_train.check_argv(ok + ["--reward=handwritten-v2"]))
+        for bad in ("handwritten-v3", "eureka:abc", "none", ""):
+            self.assertIn("--reward", primitive_train.check_argv(ok + ["--reward", bad]), bad)
+
+    def test_the_flag_is_removed_before_upstream_parses(self):
+        strip = primitive_train.strip_flag
+        argv = ["--task", "T", "--reward", "handwritten-v2", "--seed", "42", "--headless"]
+        self.assertEqual(strip(argv, "--reward"), ["--task", "T", "--seed", "42", "--headless"])
+        self.assertEqual(strip(["--reward=handwritten-v2", "--seed=1"], "--reward"), ["--seed=1"])
+        self.assertEqual(strip(["--seed", "1"], "--reward"), ["--seed", "1"])
+        src = (HERE / "primitive_train.py").read_text()
+        body = src[src.index("def main() -> int:") :]
+        self.assertLess(body.index("strip_flag("), body.index("runpy.run_path("))
+        self.assertLess(body.index("select_reward(reward)"), body.index("runpy.run_path("))
+        self.assertIn('f"PRIMITIVE_TRAIN: reward={reward} ', body)
+
+
+@unittest.skipUnless(WRAPPER.is_file(), "scripts/ is not mounted here (the host half runs these)")
+class WrapperV2Test(unittest.TestCase):
+    run_wrapper = WrapperTest.run_wrapper
+
+    def test_hold_still_takes_no_checkpoint_and_implies_the_diagnostic(self):
+        r = self.run_wrapper("eval", "--primitive", "tilt", "--hold-still")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stem = "/checkpoints/isaaclab/primitives/holdstill/offaxis_holdstill_tilt_seed1000000_n4096"
+        for needle in (
+            "primitive_eval.py --headless --task Isaac-Synergy-Tilt-Franka-v0 --hold-still",
+            "--episodes 4096 --seed 1000000 --reward none",
+            f"--out {stem}.json --off-axis",
+            f"per-episode values -> {stem}.npz",
+        ):
+            self.assertIn(needle, r.stdout)
+        self.assertNotIn("--checkpoint", r.stdout)
+        self.assertIn("log_tag=holdstill", WRAPPER.read_text())
+        r = self.run_wrapper("eval", "--primitive", "transport", "--hold-still", "--reward", "none",
+                             "--episodes", "64")  # fmt: skip
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("offaxis_holdstill_transport_seed1000000_n64.json", r.stdout)
+        for argv in (
+            ("eval", "--primitive", "tilt", "--hold-still", "--checkpoint", "/checkpoints/m.pt"),
+            ("eval", "--primitive", "tilt", "--hold-still", "--checkpoint-sha256", "ab" * 32),
+            ("eval", "--primitive", "tilt", "--hold-still", "--reward", "handwritten"),
+            ("eval", "--primitive", "tilt", "--hold-still", "--seed", "2000000"),
+            ("check", "--primitive", "tilt", "--hold-still"),
+            ("train", "--primitive", "tilt", "--hold-still"),
+            ("eval", "--primitive", "tilt"),  # neither a checkpoint nor the baseline
+        ):
+            r = self.run_wrapper(*argv)
+            self.assertEqual(r.returncode, 2, (argv, r.stdout, r.stderr))
+
+    def test_the_reward_tag_reaches_the_trainer_and_the_eval(self):
+        r = self.run_wrapper("train", "--primitive", "transport", "--reward", "handwritten-v2",
+                             "--seed", "42")  # fmt: skip
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--headless --reward handwritten-v2 --seed 42", r.stdout)
+        self.assertIn("reward=handwritten-v2", r.stdout)
+        r = self.run_wrapper("train", "--primitive", "transport")
+        self.assertNotIn("--reward", r.stdout)  # the reference run's argv is what it was
+        r = self.run_wrapper("eval", "--primitive", "tilt", "--checkpoint", "/checkpoints/x/model_9.pt",
+                             "--reward", "handwritten-v2")  # fmt: skip
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--reward handwritten-v2", r.stdout)
+
+
+def fake_v2_train_log(reward="handwritten-v2"):
+    return (
+        f"PRIMITIVE_TRAIN: reward={reward} std_type=log task={lab.TILT_TASK}\n" + fake_train_log()
+    )
+
+
+@unittest.skipUnless((REPO / "scripts/primitive_track.py").is_file(), "needs scripts/ (host half)")
+class TrackV2Test(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(REPO / "scripts"))
+        import primitive_track
+
+        cls.pt = primitive_track
+
+    def track(self, train, ev):
+        pt = self.pt
+        return pt.track_argv("tilt", pt.read_train(train), pt.read_eval(ev), "t_x", "/local")
+
+    def test_a_v2_teacher_goes_to_its_own_experiment(self):
+        argv = self.track(fake_v2_train_log(), fake_eval_log(reward="handwritten-v2"))
+        joined = " ".join(argv)
+        self.assertEqual(argv[argv.index("--experiment") + 1], "synergy/w1/franka-tilt-ref-v2")
+        self.assertEqual(argv[argv.index("--run-name") + 1], "handwritten-v2-ppo-seed42-t_x")
+        self.assertIn("--tag reward=handwritten-v2", joined)
+        self.assertIn("--metric env_steps=147456000", joined)
+        spec = [a for a in argv if a.startswith("reward_added_to_reference=")]
+        self.assertEqual(len(spec), 1)
+        self.assertEqual(json.loads(spec[0].split("=", 1)[1]), lab.REWARD_V2["tilt"])
+        # the reference run is where and what it was
+        argv = self.track(fake_train_log(), fake_eval_log())
+        self.assertEqual(argv[argv.index("--experiment") + 1], "synergy/w1/franka-tilt-ref")
+        self.assertEqual(argv[argv.index("--run-name") + 1], "ref-ppo-seed42-t_x")
+        self.assertNotIn("reward_added_to_reference", " ".join(argv))
+        self.assertEqual(self.pt.read_train(fake_train_log())["reward"], "handwritten")
+        self.assertEqual(self.pt.read_train(fake_v2_train_log())["reward"], "handwritten-v2")
+
+    def test_training_and_eval_must_name_the_same_hand_written_reward(self):
+        pt = self.pt
+        for train, ev in (
+            (fake_v2_train_log(), fake_eval_log()),  # a v2 teacher logged as the reference
+            (fake_train_log(), fake_eval_log(reward="handwritten-v2")),  # and the reverse
+            (fake_v2_train_log("eureka:0123456789ab"), fake_eval_log(reward="eureka:0123456789ab")),
+            (fake_v2_train_log("none"), fake_eval_log(reward="none")),
+        ):
+            with self.assertRaises(pt.LogError):
+                self.track(train, ev)
+
+    # ---- off-axis runs: the v2 teacher's own README table, and the hold-still baseline
+    def repo(self, tmp) -> Path:
+        repo = Path(tmp) / "repo"
+        (repo / "isaaclab").mkdir(parents=True)
+        v1 = f"| sha256 | `{CheckpointHashTest.TRANSPORT}` | `{CheckpointHashTest.TILT}` |"
+        v2 = f"| sha256 | `{'a' * 64}` | `{'b' * 64}` |"
+        (repo / "isaaclab" / "README.md").write_text(
+            f"| | transport | tilt |\n|---|---|---|\n{v1}\n\n"
+            f"| handwritten-v2 | transport | tilt |\n|---|---|---|\n{v2}\n"
+        )
+        return repo
+
+    def log(self, store, **over):
+        return TrackTest.offaxis_log(None, store, **over)
+
+    def test_a_v2_off_axis_run_needs_the_v2_hash(self):
+        pt = self.pt
+        with tempfile.TemporaryDirectory() as tmp:
+            store, repo = Path(tmp), self.repo(tmp)
+            ev = pt.read_eval(self.log(store, reward="handwritten-v2", checkpoint_sha256="b" * 64))
+            argv = pt.offaxis_argv("tilt", ev, "t_x", repo=repo, host_store=store)
+            joined = " ".join(argv)
+            self.assertEqual(argv[argv.index("--experiment") + 1], "synergy/w1/franka-tilt-offaxis")
+            self.assertEqual(
+                argv[argv.index("--run-name") + 1], "offaxis-handwritten-v2-val-seed1000000-t_x"
+            )
+            self.assertIn("--tag teacher=handwritten-v2-ppo", joined)
+            self.assertIn("--tag reward=handwritten-v2", joined)
+            self.assertIn(f"--tag checkpoint_sha256={'b' * 64}", joined)
+            # the reference run keeps its name and label
+            argv = pt.offaxis_argv(
+                "tilt", pt.read_eval(self.log(store)), "t_x", repo=repo, host_store=store
+            )
+            self.assertEqual(argv[argv.index("--run-name") + 1], "offaxis-val-seed1000000-t_x")
+            self.assertIn("--tag teacher=reference-ppo", " ".join(argv))
+            for bad in (
+                {"reward": "handwritten-v2"},  # a v2 run carrying the reference's hash
+                {"checkpoint_sha256": "b" * 64},  # the reference run carrying the v2 hash
+                {"reward": "handwritten-v2", "checkpoint_sha256": "a" * 64},  # transport's
+                {"reward": "none"},
+            ):
+                with self.assertRaises(pt.LogError, msg=str(bad)):
+                    pt.offaxis_argv(
+                        "tilt", pt.read_eval(self.log(store, **bad)), repo=repo, host_store=store
+                    )
+
+    BASELINE = {"policy": "hold-still", "reward": "none", "checkpoint": None,
+                "drop": ("checkpoint_sha256",)}  # fmt: skip
+
+    def test_the_hold_still_baseline_is_logged_as_such(self):
+        pt = self.pt
+        with tempfile.TemporaryDirectory() as tmp:
+            store, repo = Path(tmp), self.repo(tmp)
+            (repo / "isaaclab" / "README.md").write_text("no table: the baseline needs none\n")
+            ev = pt.read_eval(self.log(store, **dict(self.BASELINE)))
+            argv = pt.offaxis_argv("tilt", ev, "t_x", repo=repo, host_store=store, hold_still=True)
+        joined = " ".join(argv)
+        self.assertEqual(argv[argv.index("--experiment") + 1], "synergy/w1/franka-tilt-offaxis")
+        self.assertEqual(argv[argv.index("--run-name") + 1], "holdstill-val-seed1000000-t_x")
+        for tag in ("teacher=hold-still", "policy=hold-still", "reward=none", "actions=constant",
+                    "diagnostic=off-axis", "split=val", "git_commit=abc123def456"):  # fmt: skip
+            self.assertIn(f"--tag {tag}", joined)
+        self.assertNotIn("checkpoint_sha256", joined)
+        self.assertIn("--param checkpoint=none", joined)
+        self.assertIn("--metric oa_object_disp_norm_final_median=", joined)
+        self.assertNotIn("env_steps", joined)
+
+    def test_baseline_refusals(self):
+        pt = self.pt
+        with tempfile.TemporaryDirectory() as tmp:
+            store, repo = Path(tmp), self.repo(tmp)
+            good = dict(self.BASELINE)
+            for over, flag in (
+                (good, False),  # a baseline logged as a teacher's run
+                ({}, True),  # a teacher's run logged as the baseline
+                ({**good, "reward": "handwritten"}, True),
+                ({**good, "checkpoint": CKPT}, True),
+                ({**good, "drop": ()}, True),  # it carries a checkpoint hash
+                ({**good, "policy": "something-else"}, True),
+                ({**good, "policy": "something-else"}, False),
+                (
+                    {**good, "commit": "abc123def456-dirty", "git_commit": "abc123def456-dirty"},
+                    True,
+                ),
+                ({**good, "split": "train"}, True),
+            ):
+                with self.assertRaises(pt.LogError, msg=str((over, flag))):
+                    pt.offaxis_argv(
+                        "tilt", pt.read_eval(self.log(store, **dict(over))), repo=repo,
+                        host_store=store, hold_still=flag,
+                    )  # fmt: skip
+
+    def test_cli_reads_the_baseline_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            log = store / "holdstill.log"
+            log.write_text(self.log(store, **dict(self.BASELINE)))
+            cmd = [sys.executable, str(REPO / "scripts/primitive_track.py"), "--primitive", "tilt",
+                   "--eval-log", str(log), "--print"]  # fmt: skip
+            env = {"PATH": "/usr/bin:/bin", "NAS_CHECKPOINTS": str(store)}
+            r = subprocess.run(cmd + ["--hold-still"], capture_output=True, text=True, timeout=60,
+                               env=env)  # fmt: skip
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("teacher=hold-still", json.loads(r.stdout))
+            # the same log is not a teacher's off-axis run
+            r = subprocess.run(cmd + ["--off-axis"], capture_output=True, text=True, timeout=60,
+                               env=env)  # fmt: skip
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertIn("refused", r.stderr)
+        src = (REPO / "scripts/primitive_track.py").read_text()
+        self.assertIn('tag = "holdstill" if a.hold_still else "offaxis"', src)
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the in-image half runs these)")
+class HoldStillRunTest(unittest.TestCase):
+    """The baseline through `run_eval` on the fake env: no checkpoint is read, the arm action
+    recorded is zero, the summary says what it is."""
+
+    def args(self, out, **over):
+        base = dict(hold_still=True, off_axis=True, reward="none", out=str(out))
+        base.update(over)
+        return cli_args(None, **base)
+
+    def test_policy_for_builds_the_baseline_and_never_loads(self):
+        env = _FakeRunEnv("tilt")
+
+        def load():
+            raise AssertionError("a checkpoint was loaded for the hold-still baseline")
+
+        policy = pe.policy_for(self.args("/x.json"), env, load)
+        self.assertIsInstance(policy, pe.HoldStill)
+        action = policy(env.get_observations())
+        self.assertEqual(tuple(action.shape), (4, lab.ACTION_DIM))
+        self.assertTrue(torch.equal(action[:, :6], torch.zeros(4, 6)))  # zero TCP delta pose
+        self.assertTrue(torch.equal(action[:, 6], torch.ones(4)))  # gripper commanded closed
+        self.assertGreater(float(action[0, 6]), lab.GRIPPER_CLOSED_ABOVE)
+        action += 5.0  # a caller writing into it does not change the next step's action
+        self.assertTrue(torch.equal(policy(None)[:, :6], torch.zeros(4, 6)))
+        policy.reset(torch.zeros(4, dtype=torch.bool))
+        # with a checkpoint the loader's policy is the one used
+        marker = object()
+        self.assertIs(pe.policy_for(cli_args("/checkpoints/m.pt"), env, lambda: marker), marker)
+        self.assertIs(
+            pe.policy_for(cli_args("/checkpoints/m.pt", hold_still=False), env, lambda: marker),
+            marker,
+        )
+
+    def test_the_baseline_summary_and_its_zero_arm_action(self):
+        import contextlib
+        import io
+
+        for primitive in pe.PRIMITIVES:
+            env = _FakeRunEnv(primitive)
+            task = lab.TRANSPORT_TASK if primitive == "transport" else lab.TILT_TASK
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "holdstill.json"
+                args = self.args(out, task=task)
+                policy = pe.policy_for(args, env, None)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(
+                        pe.run_eval(env, env, policy, args, "val", primitive, env.state), 0
+                    )
+                summary = json.loads(out.read_text())
+                cols = pe.load_per_episode(out.with_suffix(".npz"))
+            self.assertEqual(
+                set(summary) - DEFAULT_RUN_KEYS, {"off_axis", "off_axis_run", "policy"}, primitive
+            )
+            self.assertEqual(summary["policy"], "hold-still")
+            self.assertIsNone(summary["checkpoint"])
+            self.assertEqual(summary["reward"], "none")
+            self.assertIn("constant", summary["off_axis_run"]["actions"])
+            self.assertEqual(summary["off_axis_run"]["arm_action_readback_max_abs_diff"], 0.0)
+            np.testing.assert_array_equal(cols["action_peak"], np.zeros((4, 6)))
+            np.testing.assert_array_equal(cols["action_bound_steps"], np.zeros(4))
+            tracking = json.loads(buf.getvalue().splitlines()[1].split(": ", 1)[1])
+            self.assertEqual(tracking["tags"]["policy"], "hold-still")
+            self.assertEqual(tracking["tags"]["actions"], "constant")
+        # a teacher's run says nothing of the kind
+        env = _FakeRunEnv("tilt")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "r.json"
+            args = cli_args("/checkpoints/m.pt", off_axis=True, out=str(out))
+            with contextlib.redirect_stdout(io.StringIO()):
+                pe.run_eval(env, env, _FakePolicy(), args, "val", "tilt", env.state)
+            summary = json.loads(out.read_text())
+        self.assertNotIn("policy", summary)
+        self.assertIn("deterministic", summary["off_axis_run"]["actions"])
+
+    def test_the_v2_terms_on_float32_tensors_match_numpy(self):
+        env = v2_rows(
+            [(0, 0, 0), (0.05, 0.0, 0.1), (0.4, -0.3, 0.2)],
+            [(0, 0, 0), (0.01, 0.0, 0.0), (0.03, 0.04, 0.1)],
+        )
+        want_rot = rv2.orientation_hold(env, std=0.25)
+        want_pos = rv2.position_hold(env, std=0.02)
+        data, term = env.scene["object"].data, env.term
+        for holder, names in ((data, ("root_pos_w", "root_quat_w")),
+                              (term, ("ref_obj_pos_w", "ref_obj_quat_w"))):  # fmt: skip
+            for name in names:
+                setattr(holder, name, torch.tensor(getattr(holder, name), dtype=torch.float32))
+        got_rot, got_pos = rv2.orientation_hold(env, std=0.25), rv2.position_hold(env, std=0.02)
+        self.assertTrue(torch.is_tensor(got_rot) and got_rot.dtype == torch.float32)
+        np.testing.assert_allclose(got_rot.numpy(), want_rot, atol=2e-4)
+        np.testing.assert_allclose(got_pos.numpy(), want_pos, atol=2e-5)
+        self.assertLess(float(got_rot[0]), 2e-3)  # float32 noise of q * conj(q) only
+        self.assertEqual(float(got_pos[0]), 0.0)
+
+
+@unittest.skipUnless(HAVE_ISAACLAB, "needs Isaac Lab (brainstack-isaaclab)")
+class RewardV2CfgTest(unittest.TestCase):
+    """`select_reward("handwritten-v2")`: the reference reward plus ONE term, nothing else."""
+
+    @classmethod
+    def setUpClass(cls):
+        import primitive_envs
+
+        cls.envs = primitive_envs
+        cls.ref = {p: primitive_envs.ENV_CFGS[p]() for p in pe.PRIMITIVES}
+        primitive_envs.select_reward(lab.REWARD_TAG_V2)
+        try:
+            cls.v2 = {p: primitive_envs.ENV_CFGS[p]() for p in pe.PRIMITIVES}
+        finally:
+            primitive_envs.select_reward(lab.REWARD_TAG)
+
+    @staticmethod
+    def terms(rewards) -> dict:
+        return {k: v for k, v in vars(rewards).items() if hasattr(v, "weight")}
+
+    def test_the_default_is_the_reference_and_unknown_tags_are_refused(self):
+        self.assertEqual(self.envs.selected_reward(), "handwritten")
+        for primitive in pe.PRIMITIVES:
+            cfg = self.envs.ENV_CFGS[primitive]()
+            self.assertEqual(cfg.reward_tag, "handwritten")
+            self.assertIs(type(cfg.rewards), self.envs.REWARD_CFGS[primitive]["handwritten"])
+            self.assertNotIn("orientation_hold", vars(cfg.rewards))
+            self.assertNotIn("drift_fine", vars(cfg.rewards))
+        for bad in ("handwritten-v3", "eureka:abc", ""):
+            with self.assertRaises(KeyError):
+                self.envs.select_reward(bad)
+        self.assertEqual(self.envs.selected_reward(), "handwritten")  # a refusal changes nothing
+
+    def test_v2_is_the_reference_reward_plus_one_term(self):
+        added = {"transport": ("orientation_hold", "orientation_hold"),
+                 "tilt": ("drift_fine", "position_hold")}  # fmt: skip
+        for primitive in pe.PRIMITIVES:
+            ref, v2 = (
+                self.terms(self.ref[primitive].rewards),
+                self.terms(self.v2[primitive].rewards),
+            )
+            name, func = added[primitive]
+            self.assertEqual(set(v2) - set(ref), {name}, primitive)
+            self.assertEqual(set(ref) - set(v2), set())
+            for key, term in ref.items():  # every reference term: same function, weight, params
+                self.assertEqual(
+                    (v2[key].func, v2[key].weight, v2[key].params),
+                    (term.func, term.weight, term.params),
+                    (primitive, key),
+                )
+            spec = lab.REWARD_V2[primitive]
+            self.assertEqual(spec["term"], name)
+            self.assertEqual(v2[name].func, f"primitive_reward_v2:{func}")
+            self.assertEqual(v2[name].weight, spec["weight"])
+            self.assertLess(v2[name].weight, 0)
+            self.assertEqual(v2[name].params, {"std": spec["std"], "command_name": "primitive"})
+            self.assertEqual(self.v2[primitive].reward_tag, "handwritten-v2")
+            doc = type(self.v2[primitive].rewards).__doc__
+            self.assertIn("reward=handwritten-v2", doc)
+            self.assertIn("never Eureka or H3 evidence", doc)
+        # tilt keeps its two reference penalties as they were
+        tilt = self.terms(self.v2["tilt"].rewards)
+        self.assertEqual((tilt["off_axis"].weight, tilt["off_axis"].params["std"]), (-0.5, 0.5))
+        self.assertEqual((tilt["drift"].weight, tilt["drift"].params["std"]), (-0.5, 0.10))
+
+    def test_nothing_but_the_reward_differs(self):
+        for primitive in pe.PRIMITIVES:
+            ref, v2 = self.ref[primitive], self.v2[primitive]
+            for part in ("actions", "observations", "events", "terminations", "commands", "scene"):
+                self.assertEqual(
+                    getattr(v2, part).to_dict(), getattr(ref, part).to_dict(), (primitive, part)
+                )
+            self.assertEqual(v2.episode_length_s, ref.episode_length_s)
+            self.assertEqual(v2.decimation, ref.decimation)
+            self.assertEqual(v2.primitive, primitive)
+        self.assertEqual(sorted(self.envs.AGENT_CFGS), sorted(pe.PRIMITIVES))  # one PPO config each
+
+    @unittest.skipUnless(HAVE_TORCH, "needs torch")
+    def test_the_configured_term_is_zero_at_the_start_and_negative_off_it(self):
+        import importlib
+
+        env = v2_rows([(0, 0, 0), (0.0, 0.0, math.radians(10.0))], [(0, 0, 0), (0.0, 0.015, 0.0)])
+        data, term = env.scene["object"].data, env.term
+        for holder, names in ((data, ("root_pos_w", "root_quat_w")),
+                              (term, ("ref_obj_pos_w", "ref_obj_quat_w"))):  # fmt: skip
+            for name in names:
+                setattr(holder, name, torch.tensor(getattr(holder, name), dtype=torch.float64))
+        want = {"transport": -1.0 * math.tanh(math.radians(10.0) / 0.25),
+                "tilt": -2.0 * math.tanh(0.015 / 0.02)}  # fmt: skip
+        for primitive, name in (("transport", "orientation_hold"), ("tilt", "drift_fine")):
+            cfg = getattr(self.v2[primitive].rewards, name)
+            module, func = cfg.func.split(":")
+            value = cfg.weight * getattr(importlib.import_module(module), func)(env, **cfg.params)
+            self.assertAlmostEqual(float(value[0]), 0.0, places=9)
+            self.assertAlmostEqual(float(value[1]), want[primitive], places=6)
+            self.assertLess(float(value[1]), -0.5)
 
 
 if __name__ == "__main__":

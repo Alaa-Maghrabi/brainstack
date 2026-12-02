@@ -2,6 +2,7 @@
 
     isaaclab.sh -p primitive_train.py --task Isaac-Synergy-Transport-Franka-v0 --headless
                 [--num_envs 4096] [--max_iterations 1500] [--seed 42] [train.py args...]
+                [--reward handwritten|handwritten-v2]
 
 Isaac Lab's own `scripts/reinforcement_learning/rsl_rl/train.py`, unchanged, run in this
 process after `primitive_envs` registered the two gym ids (upstream only imports
@@ -9,6 +10,9 @@ process after `primitive_envs` registered the two gym ids (upstream only imports
 (`primitive_envs.*PPORunnerCfg`: stock lift PPO + log std, DECISIONS.md D13/D20) and the
 reward is the env's hand-written reference (`reward=handwritten`, D19); both are saved by
 upstream in `<run>/params/{agent,env}.yaml`.
+
+`--reward` (this script's own flag, removed before upstream parses the rest) picks the
+hand-written reward: the reference (default) or `handwritten-v2` (`primitive_lab.REWARD_V2`).
 
 The training seed must belong to the `train` block of synergy/splits.py (default 42).
 """
@@ -56,7 +60,23 @@ def check_argv(argv: list[str]) -> str | None:
             return str(exc)
         if split != "train":
             return f"--seed {seed} belongs to {split!r}: training uses the train block [0, {splits.SEED_BLOCK})"
+    reward = cli_value(argv, "--reward")
+    if reward is not None and reward not in lab.REWARD_TAGS:
+        return f"--reward must be one of {list(lab.REWARD_TAGS)}, got {reward!r}"
     return None
+
+
+def strip_flag(argv: list[str], flag: str) -> list[str]:
+    """argv without `--flag V` / `--flag=V` (upstream's parser does not know the flag)."""
+    out, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a == flag:
+            skip = True
+        elif not a.startswith(flag + "="):
+            out.append(a)
+    return out
 
 
 def main() -> int:
@@ -64,10 +84,13 @@ def main() -> int:
     if problem:
         print(f"PRIMITIVE_TRAIN_FAIL: {problem}", flush=True)
         return 2
-    import primitive_envs  # noqa: F401  (registers the gym ids before upstream resolves --task)
+    reward = cli_value(sys.argv[1:], "--reward") or lab.REWARD_TAG
+    sys.argv[1:] = strip_flag(sys.argv[1:], "--reward")
+    import primitive_envs  # registers the gym ids before upstream resolves --task
 
+    primitive_envs.select_reward(reward)
     print(
-        f"PRIMITIVE_TRAIN: reward={lab.REWARD_TAG} std_type={lab.PPO_STD_TYPE} "
+        f"PRIMITIVE_TRAIN: reward={reward} std_type={lab.PPO_STD_TYPE} "
         f"task={cli_value(sys.argv[1:], '--task')}",
         flush=True,
     )

@@ -4,6 +4,8 @@
                 --checkpoint /checkpoints/.../model_1499.pt [--episodes 4096] [--seed 1000000]
                 [--reward handwritten] [--commit SHA] [--out /checkpoints/....json]
                 [--checkpoint-sha256 HEX] [--off-axis]
+    isaaclab.sh -p primitive_eval.py --headless --task ... --hold-still --off-axis --reward none
+                --out /checkpoints/....json          (no checkpoint: the hold-still baseline)
 
 THE SCORER (importable without Kit, numpy OR torch arrays, one env per row). It is
 ``synergy/primitives.py``'s ``held`` / ``Transport`` / ``Tilt`` written for a batch, with
@@ -36,6 +38,12 @@ checkpoint's full sha256 to match (``--checkpoint-sha256``, default: the one isa
 lists for the reference teacher) BEFORE the file is loaded, writes the per-episode values next
 to the summary (``<out>.npz``), and adds ``off_axis`` to the summary. Without the flag the
 summary, the scoring and the printed lines are what they were.
+
+OPT-IN, ``--hold-still`` (with ``--off-axis``, no checkpoint): the same rollout with NO policy,
+zero arm action and the gripper commanded closed on every step (``HoldStill``). Its off-axis
+numbers are what the grasp settling and the differential IK do to the object on their own, the
+baseline a teacher's numbers are read against. The summary carries ``policy = hold-still``, a
+null checkpoint and ``reward = none``; the score itself is expected to be 0.
 """
 
 from __future__ import annotations
@@ -353,6 +361,9 @@ def tracking_payload(summary: dict) -> dict:
         out["tags"]["diagnostic"] = "off-axis"
         out["tags"]["actions"] = "deterministic"
         out["metrics"].update(off_axis_metrics(summary["off_axis"]))
+    if "policy" in summary:  # the hold-still baseline only
+        out["tags"]["policy"] = summary["policy"]
+        out["tags"]["actions"] = "constant"
     return out
 
 
@@ -685,9 +696,16 @@ def file_sha256(path) -> str:
     return digest.hexdigest()
 
 
-def readme_checkpoint_sha256(primitive: str, readme=None) -> str:
-    """The reference teacher's sha256 from isaaclab/README.md: the ``| sha256 |`` row of the
-    table whose header is ``| | transport | tilt |``. Raises unless exactly one such row."""
+def readme_label(reward: str) -> str:
+    """First header cell of the README table that lists a teacher's sha256: empty for the
+    reference (``handwritten``), the reward tag itself for any other (``handwritten-v2``)."""
+    return "" if reward == "handwritten" else reward
+
+
+def readme_checkpoint_sha256(primitive: str, readme=None, label: str = "") -> str:
+    """A teacher's sha256 from isaaclab/README.md: the ``| sha256 |`` row of the table whose
+    header is ``| <label> | transport | tilt |`` (``label`` empty = the reference teacher,
+    ``handwritten-v2`` = the v2 one). Raises unless exactly one such row."""
     if primitive not in PRIMITIVES:
         raise KeyError(f"no reference checkpoint for {primitive!r}; one of {PRIMITIVES}")
     lines = Path(readme or HERE / "README.md").read_text().splitlines()
@@ -702,13 +720,13 @@ def readme_checkpoint_sha256(primitive: str, readme=None) -> str:
         while top > 0 and lines[top - 1].startswith("|"):
             top -= 1
         header = [c.strip() for c in lines[top].strip().strip("|").split("|")]
-        if header != ["", *PRIMITIVES] or len(cells) != len(header):
+        if header != [label, *PRIMITIVES] or len(cells) != len(header):
             continue
         found.append(cells[1 + PRIMITIVES.index(primitive)].strip("`"))
     if len(found) != 1 or not re.fullmatch(r"[0-9a-f]{64}", found[0]):
         raise CheckpointMismatch(
             f"isaaclab/README.md does not list exactly one full sha256 for the {primitive} "
-            f"reference checkpoint (found {found})"
+            f"{label or 'reference'} checkpoint (found {found})"
         )
     return found[0]
 
@@ -736,17 +754,66 @@ RUN_META_KEYS = (
 READBACK_TOL = 1e-6  # m or rad: processed action vs raw x scale, bounded (float32 arithmetic)
 
 
+HOLD_STILL = "hold-still"  # the summary's ``policy`` field of the baseline (no checkpoint)
+NO_REWARD = "none"  # its ``reward`` field: no policy, so no reward trained it
+
+
+class HoldStill:
+    """The hold-still baseline's "policy": zero arm action (a zero TCP delta pose) and the
+    gripper commanded closed (1), every env, every step. No network, no checkpoint."""
+
+    def __init__(self, num_envs: int, device):
+        import torch
+
+        import primitive_lab
+
+        self.action = torch.zeros(num_envs, primitive_lab.ACTION_DIM, device=device)
+        self.action[:, primitive_lab.ACTION_DIM - 1] = 1.0
+
+    def __call__(self, obs):
+        return self.action.clone()
+
+    def reset(self, dones=None) -> None:
+        pass
+
+
+def is_hold_still(args) -> bool:
+    return bool(getattr(args, "hold_still", False))
+
+
+def check_policy_args(args) -> str | None:
+    """None when the arguments name ONE policy (a checkpoint, or the hold-still baseline with
+    the diagnostic), else why not."""
+    if not is_hold_still(args):
+        return None if args.checkpoint else "--checkpoint is required (or --hold-still)"
+    if args.checkpoint or args.checkpoint_sha256:
+        return "--hold-still takes no --checkpoint / --checkpoint-sha256: it loads no policy"
+    if not args.off_axis:
+        return "--hold-still needs --off-axis: the diagnostic is its only result"
+    if args.reward != NO_REWARD:
+        return f"--hold-still needs --reward {NO_REWARD}: no reward trained a policy here"
+    return None
+
+
+def policy_for(args, uenv, load):
+    """The policy of this evaluation: ``HoldStill`` for the baseline (``load`` is then never
+    called, so no checkpoint is read), else ``load()`` (the checkpoint's inference policy)."""
+    if is_hold_still(args):
+        return HoldStill(uenv.num_envs, uenv.device)
+    return load()
+
+
 def checkpoint_gate(args):
     """The checkpoint's sha256 once it is verified, or ``None`` when no check was asked for.
 
     A plain evaluation (no ``--off-axis``, no ``--checkpoint-sha256``) is NOT hash-checked:
     it scores any checkpoint, as before. With ``--off-axis`` the expected hash defaults to
     the reference teacher's in isaaclab/README.md. Raises ``CheckpointMismatch`` / ``OSError``
-    before anything is loaded."""
-    if not (args.off_axis or args.checkpoint_sha256):
+    before anything is loaded. The hold-still baseline has no file to check."""
+    if is_hold_still(args) or not (args.off_axis or args.checkpoint_sha256):
         return None
     expected = args.checkpoint_sha256 or readme_checkpoint_sha256(
-        next(p for p, t in TASKS.items() if t == args.task)
+        next(p for p, t in TASKS.items() if t == args.task), label=readme_label(args.reward)
     )
     return verify_checkpoint(args.checkpoint, expected)
 
@@ -835,6 +902,8 @@ def run_eval(
     summary.update(run_meta(args, split, uenv.step_dt, uenv.device, round(time.time() - t0, 1)))
     if verified:
         summary["checkpoint_sha256"] = verified
+    if is_hold_still(args):
+        summary["policy"] = HOLD_STILL
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     if observer is not None:
@@ -847,7 +916,11 @@ def run_eval(
         summary["off_axis_run"] = {
             "per_episode_file": per_episode,
             "per_episode_sha256": digest,
-            "actions": "deterministic (the actor's mean, runner.get_inference_policy)",
+            "actions": (
+                "constant (zero arm action, gripper closed; no policy)"
+                if is_hold_still(args)
+                else "deterministic (the actor's mean, runner.get_inference_policy)"
+            ),
             "arm_action_readback_max_abs_diff": readback,
             "arm_action_scale": list(primitive_lab.ARM_ACTION_SCALE),
             "arm_action_max_delta": list(primitive_lab.ARM_MAX_DELTA),
@@ -885,7 +958,13 @@ def _parse():
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--task", required=True, choices=sorted(TASKS.values()))
-    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--checkpoint", default=None)
+    parser.add_argument(
+        "--hold-still",
+        action="store_true",
+        help="no policy: zero arm action, gripper closed (the off-axis baseline; needs "
+        "--off-axis and --reward none, takes no --checkpoint)",
+    )
     parser.add_argument("--episodes", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=VAL_SEED)
     parser.add_argument(
@@ -921,7 +1000,11 @@ def main() -> int:
     except ValueError as exc:
         print(f"PRIMITIVE_EVAL_FAIL: {exc}", flush=True)
         return 2
-    if not os.path.isfile(args.checkpoint):
+    problem = check_policy_args(args)
+    if problem:
+        print(f"PRIMITIVE_EVAL_FAIL: {problem}", flush=True)
+        return 2
+    if not is_hold_still(args) and not os.path.isfile(args.checkpoint):
         print(f"PRIMITIVE_EVAL_FAIL: checkpoint {args.checkpoint} not found", flush=True)
         return 1
     if args.off_axis and not args.out:
@@ -975,19 +1058,22 @@ def _run(env_cfg, agent_cfg, args, split: str) -> int:
         env_cfg.sim.device = args.device
     agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, md.version("rsl-rl-lib"))
     agent_cfg.seed = args.seed
-    std_type = lift_eval.checkpoint_std_type(
-        torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    )
-    if std_type is not None:
-        agent_cfg.actor.distribution_cfg.std_type = std_type
-
     env = RslRlVecEnvWrapper(
         gym.make(args.task, cfg=env_cfg), clip_actions=agent_cfg.clip_actions
     )  # resets once
     uenv = env.unwrapped
-    runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-    runner.load(args.checkpoint)
-    policy = runner.get_inference_policy(device=uenv.device)
+
+    def load():
+        std_type = lift_eval.checkpoint_std_type(
+            torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        )
+        if std_type is not None:
+            agent_cfg.actor.distribution_cfg.std_type = std_type
+        runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
+        runner.load(args.checkpoint)
+        return runner.get_inference_policy(device=uenv.device)
+
+    policy = policy_for(args, uenv, load)
     rc = run_eval(
         env,
         uenv,
