@@ -29,6 +29,9 @@
 #   primitive   isaaclab/test_primitive_envs_offline.py on the host (transport / tilt scorer vs
 #               synergy.primitives, tolerance pins, DR partition, wrapper) + in
 #               brainstack-isaaclab on the TREE (Isaac Lab configs, torch scorer, rollout)
+#   executor teacher   isaaclab/test_executor_teacher_offline.py on the host (the executor's
+#               shared observation priv-v1, pour mapping, split refusal, restore tolerances) +
+#               in brainstack-isaaclab on the TREE (teacher adapter on a fake port, torch, CPU)
 #   force       isaaclab/test_force_offline.py on the host (normal_force on mocked sensor
 #               tensors, trace analysis, wrapper, tracking) + in brainstack-isaaclab on the
 #               TREE (torch, the sensored scene config)
@@ -410,6 +413,36 @@ elif pri_out="$(timeout 600 docker run --rm --platform linux/amd64 \
 else
     fail "primitive: test_primitive_envs_offline.py in-image failed in $ISAACLAB_IMAGE"
     printf '%s\n' "$pri_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3f2. executor teacher — the executor's shared privileged observation
+#     (synergy/executor/observation.py, priv-v1) and the teacher adapter of Pilot B
+#     (isaaclab/executor_teacher.py): every observation field with a moved and turned root,
+#     the pour mapping on a start state, split refusal, the committed restore tolerances,
+#     the wrapper argv (host, numpy); then raw action <-> command, the teachers' 48 values,
+#     16-step chunks from a restored state on a fake port, the restore-fidelity check and
+#     DAgger through the adapter (torch on CPU, on the TREE). The in-image half SKIPs
+#     without the image.
+# --------------------------------------------------------------------------- #
+if xt_out="$(timeout 300 python3 isaaclab/test_executor_teacher_offline.py 2>&1)"; then
+    pass "executor teacher: test_executor_teacher_offline.py (host) ok — $(suite_summary "$xt_out")"
+else
+    fail "executor teacher: test_executor_teacher_offline.py (host) failed"
+    printf '%s\n' "$xt_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "executor teacher: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — torch half (adapter, restore check)"
+elif xti_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro" \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/isaaclab/test_executor_teacher_offline.py --require-torch 2>&1)" \
+     && printf '%s\n' "$xti_out" | grep -qE '^executor teacher offline: 0 failed, [0-9]+ passed'; then
+    # the only in-image skip is the wrapper case (scripts/ is not mounted; the host half runs it)
+    pass "executor teacher: test_executor_teacher_offline.py in-image (torch, CPU) ok — $(suite_summary "$xti_out")"
+else
+    fail "executor teacher: test_executor_teacher_offline.py in-image failed in $ISAACLAB_IMAGE"
+    printf '%s\n' "$xti_out" | grep -v 'DeprecationWarning\|WARNING\|INFO' | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #

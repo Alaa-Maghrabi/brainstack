@@ -82,6 +82,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.z1.test isaaclab.z1.reach \
         isaaclab.ik.test isaaclab.ik.check isaaclab.ik.track \
         isaaclab.prim.test isaaclab.prim.check isaaclab.prim.train isaaclab.prim.eval isaaclab.prim.track isaaclab.prim.limits \
+        isaaclab.exec.test isaaclab.exec.check \
         isaaclab.force.test isaaclab.force.check isaaclab.force.track \
         isaaclab.pour.test isaaclab.pour.track \
         isaaclab.wipe.test isaaclab.wipe.track \
@@ -430,6 +431,16 @@ isaaclab.prim.test: ## Offline primitive-env checks (no GPU): vectorised transpo
 		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
 		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_primitive_envs_offline.py --require-isaaclab
+
+isaaclab.exec.test: ## Offline checks of the executor's shared observation (synergy/executor/observation.py, priv-v1, 56 values) and teacher adapter (isaaclab/executor_teacher.py), no GPU: every field, frames and units, the pour mapping on a start state, raw action <-> command, 16-step chunks from a restored state, refusal of calib and test splits, the committed restore tolerances — host, then torch on CPU in the image on the TREE
+	python3 isaaclab/test_executor_teacher_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_executor_teacher_offline.py --require-torch
+
+isaaclab.exec.check: ## State-restore fidelity of the teacher adapter (GPU): snapshot, 16 steps, restore, read back, replay, at the reset and after 32 hold steps, plus the rebuilt teacher input against the env's own observation; tolerances committed in isaaclab/executor_teacher.py — PRIM=transport|tilt ARGS="[--num-envs 4096] [--seed 0] [--label NAME]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/executor_check.sh --primitive "$(PRIM)" $(ARGS)
 
 isaaclab.prim.check: ## Primitive env check (GPU): object held after the reset (>= 95 %), parameters + DR vary, scripted controller reaches them, released object fails — PRIM=transport|tilt ARGS="[--num-envs 4096] [--seed 0] [--label NAME]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/primitive.sh check --primitive "$(PRIM)" $(ARGS)
