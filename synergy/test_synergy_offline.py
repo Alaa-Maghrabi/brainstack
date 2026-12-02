@@ -1277,6 +1277,24 @@ def test_wrapper_dry_run_mounts_the_tree_and_the_nas_and_validates_args():
     for bad in (["--split", "test"], ["--split", "train", "--name", "a/b"], ["--split", "train", "--bogus"]):
         r = subprocess.run(["bash", str(script), "gen", *bad, "--dry-run"], capture_output=True, text=True, env=env)
         assert r.returncode == 2, (bad, r.stdout, r.stderr)
+    # sharded datasets: the manifest options reach generate.py, and --overwrite is refused
+    r = subprocess.run(["bash", str(script), "gen", "--split", "calib", "--manifest", "--episodes", "28",
+                        "--first", "4", "--shard-size", "7", "--families", "lift,push", "--name", "pc",
+                        "--dry-run"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    for frag in ("--manifest", "--episodes 28", "--first 4", "--shard-size 7", "--families lift\\,push",
+                 "synergy_franka_pc_calib", "until SYNERGY_MANIFEST_REMAINING: 0"):
+        assert frag in r.stdout, (frag, r.stdout)
+    for one in (["--max-shards", "1"], ["--instance-index", "1"]):   # a single container, no loop
+        r = subprocess.run(["bash", str(script), "gen", "--split", "train", "--manifest", *one, "--dry-run"],
+                           capture_output=True, text=True, env=env)
+        assert r.returncode == 0 and " ".join(one) in r.stdout and "ONE container" in r.stdout, (r.stdout, r.stderr)
+    r = subprocess.run(["bash", str(script), "gen", "--split", "train", "--manifest", "--overwrite", "--dry-run"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 2 and "never overwritten" in r.stderr, (r.stdout, r.stderr)
+    r = subprocess.run(["bash", str(script), "gen", "--split", "test_id", "--manifest", "--dry-run"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 2, (r.stdout, r.stderr)   # the D11 guard comes before any plan
 
 
 def test_gen_tracker_logs_recovery_counts_and_refuses_what_must_not_be_logged():

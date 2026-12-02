@@ -55,6 +55,7 @@ ISAAC_IMAGE    ?= brainstack-isaac:latest
 # Isaac Lab v3.0.0-beta2.patch1, a sibling image built FROM $(ISAAC_IMAGE)
 # (DECISIONS.md D1/D8). See isaaclab/README.md.
 ISAACLAB_IMAGE ?= brainstack-isaaclab:latest
+SYNERGY_DATASET_DIR = $(NAS_DATASETS)/lerobot/brainstack/synergy_franka_$(NAME)_$(SPLIT)
 # JupyterLab + nbclient/papermill/nbstripout as a thin layer FROM $(ISAACLAB_IMAGE)
 # (docker/notebooks.Dockerfile). Served on 127.0.0.1:8605 only. See notebooks/README.md.
 NOTEBOOKS_IMAGE ?= brainstack-notebooks:latest
@@ -84,7 +85,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.force.test isaaclab.force.check isaaclab.force.track \
         isaaclab.pour.test isaaclab.pour.track \
         isaaclab.wipe.test isaaclab.wipe.track \
-        synergy.test synergy.gen synergy.track \
+        synergy.test synergy.gen synergy.track synergy.plan synergy.status synergy.validate \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
         notebooks.run notebooks.strip notebooks.strip.check notebooks.gitfilter notebooks.shell \
@@ -504,11 +505,24 @@ synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/le
 		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/selector/test_selector_offline.py --require-torch
 
-synergy.gen: ## Synergy Phase 0 sample dataset for ONE split on the Franka (GPU) — ARGS="--split train [--episodes 8] [--name p0sample] [--overwrite]"
+synergy.gen: ## Synergy Phase 0 sample dataset for ONE split on the Franka (GPU) — ARGS="--split train [--episodes 8] [--name p0sample] [--overwrite]"; sharded, both object sizes, resumable: ARGS="--split train --manifest --episodes 200 --name pilotc [--first K] [--shard-size 50] [--families a,b] [--max-shards N]" (same command again = resume)
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy.sh gen $(ARGS)
 
 synergy.track: ## Log one finished synergy.gen run (its meta/synergy_run.json) to MLflow synergy/w1/franka-generator: git commit, seeds, split, task_done, failures scheduled / injected, recovery lifts started / completed, cap hits — train and val only — ARGS="--split train [--name p0sample] [--wall-s SEC] [--task-id t_x] [--print]"
 	@python3 scripts/synergy_gen_track.py $(ARGS)
+
+synergy.plan: ## Print the manifest a sharded synergy.gen would write (host, no GPU, writes nothing): seeds, families, failures, object sizes, shards, hashes — ARGS="--split train --episodes 200 --name pilotc [--first K] [--shard-size 50] [--families a,b] [--full]"
+	@python3 synergy/dataset_manifest.py plan $(ARGS)
+
+synergy.status: ## Which shards of a sharded synergy dataset are sealed / partial / missing (host, no GPU) — NAME=pilotc SPLIT=train
+	@python3 synergy/dataset_manifest.py status $(SYNERGY_DATASET_DIR)
+
+synergy.validate: ## Validate a sharded synergy dataset as a whole, from disk (no GPU; Isaac Lab image for pyarrow, tree bind-mounted, dataset read-only): file hashes, seeds, split, object size per seed, held-out pairs; prints counts per family and object size incl. skips — NAME=pilotc SPLIT=train
+	@docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		-v $(NAS_DATASETS):/data:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/dataset_manifest.py validate \
+		/data/lerobot/brainstack/synergy_franka_$(NAME)_$(SPLIT)
 
 # Notebooks (objective t_507b2ec6, W8; notebooks/README.md). JupyterLab binds 127.0.0.1:8605
 # ONLY (token auth, token in ~/.config/brainstack/notebooks.token, never in git); from the
