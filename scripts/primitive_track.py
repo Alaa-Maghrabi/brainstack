@@ -95,7 +95,7 @@ def reward_spec(repo: Path, primitive: str, reward: str) -> str | None:
     _primitive_eval(repo)
     import primitive_lab
 
-    return json.dumps(primitive_lab.REWARD_V2[primitive], sort_keys=True)
+    return json.dumps(primitive_lab.REWARD_V2_SPECS[reward][primitive], sort_keys=True)
 
 
 class LogError(ValueError):

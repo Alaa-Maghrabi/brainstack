@@ -34,12 +34,23 @@ PPO_STD_TYPE = "log"  # DECISIONS.md D13 (rsl-rl-lib 5 GaussianDistribution)
 # `drift` term (weight -0.5, std 0.10 m, kept). Env, observation, action, randomisation and
 # PPO are the reference's. The default stays `handwritten`; v2 is chosen per training run.
 REWARD_TAG_V2 = "handwritten-v2"
-REWARD_TAGS = (REWARD_TAG, REWARD_TAG_V2)
 REWARD_V2 = {
     # weight per step (negative = penalty), std in the term's unit (rad / m)
     "transport": {"term": "orientation_hold", "weight": -1.0, "std": 0.25},
     "tilt": {"term": "drift_fine", "weight": -2.0, "std": 0.02},
 }
+# Variant 2 of the v2 reward (the task's budget: at most 2 variants per primitive), written
+# after variant 1's runs and before its own (DECISIONS.md D35): the same term, other weight
+# and std. Rule: the term's largest penalty stays below what a held policy earns per step at
+# the episode start (variant 1's tilt term, -2.0, exceeded it and PPO learned to drop the
+# object at once).
+REWARD_TAG_V2B = "handwritten-v2b"
+REWARD_V2B = {
+    "transport": {"term": "orientation_hold", "weight": -2.0, "std": 0.15},
+    "tilt": {"term": "drift_fine", "weight": -0.5, "std": 0.02},
+}
+REWARD_TAGS = (REWARD_TAG, REWARD_TAG_V2, REWARD_TAG_V2B)
+REWARD_V2_SPECS = {REWARD_TAG_V2: REWARD_V2, REWARD_TAG_V2B: REWARD_V2B}
 
 # ---------------------------------------------------------------- the action
 # PLAN.md 4.2: [dx dy dz (m) | rx ry rz (rotation vector, rad) | gripper in [0, 1]], the delta

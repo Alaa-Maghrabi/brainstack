@@ -2520,7 +2520,8 @@ class RewardV2TermTest(unittest.TestCase):
 
     def test_constants_are_the_written_ones(self):
         self.assertEqual(lab.REWARD_TAG_V2, "handwritten-v2")
-        self.assertEqual(lab.REWARD_TAGS, ("handwritten", "handwritten-v2"))
+        self.assertEqual(lab.REWARD_TAG_V2B, "handwritten-v2b")
+        self.assertEqual(lab.REWARD_TAGS, ("handwritten", "handwritten-v2", "handwritten-v2b"))
         self.assertEqual(
             lab.REWARD_V2,
             {
@@ -2528,7 +2529,41 @@ class RewardV2TermTest(unittest.TestCase):
                 "tilt": {"term": "drift_fine", "weight": -2.0, "std": 0.02},
             },
         )
+        self.assertEqual(  # variant 2 (D35): same terms, other weight / std
+            lab.REWARD_V2B,
+            {
+                "transport": {"term": "orientation_hold", "weight": -2.0, "std": 0.15},
+                "tilt": {"term": "drift_fine", "weight": -0.5, "std": 0.02},
+            },
+        )
+        self.assertEqual(
+            lab.REWARD_V2_SPECS,
+            {"handwritten-v2": lab.REWARD_V2, "handwritten-v2b": lab.REWARD_V2B},
+        )
         self.assertEqual(lab.REWARD_TAG, "handwritten")  # the default did not move
+
+    def test_variant_2_penalties_have_the_written_size_and_stay_below_holding(self):
+        tr, ti = lab.REWARD_V2B["transport"], lab.REWARD_V2B["tilt"]
+        deg = math.radians
+        env = v2_rows([(0, 0, 0), (0, 0, deg(5)), (0, 0, deg(11.1))], [(0, 0, 0)] * 3)
+        pen = tr["weight"] * rv2.orientation_hold(env, std=tr["std"])
+        self.assertEqual(pen[0], 0.0)
+        np.testing.assert_allclose(pen[1:], [-1.04791, -1.71906], atol=1e-4)
+        # stronger than variant 1 where variant 1 stopped (11.1 deg) and at the 5 deg limit
+        v1 = lab.REWARD_V2["transport"]
+        pen1 = v1["weight"] * rv2.orientation_hold(env, std=v1["std"])
+        self.assertTrue(np.all(pen[1:] < pen1[1:]))
+        env = v2_rows([(0, 0, 0)] * 3, [(0, 0, 0), (0.010, 0, 0), (0, 0.041, 0)])
+        pen = ti["weight"] * rv2.position_hold(env, std=ti["std"])
+        self.assertEqual(pen[0], 0.0)
+        np.testing.assert_allclose(pen[1:], [-0.23106, -0.48370], atol=1e-4)
+        # D35: the tilt hold penalties together (off_axis 0.5, drift 0.5, fine) at most 1.5 per
+        # step (the reference's 1.0 trained; variant 1's 3.0 taught PPO to drop the object)
+        self.assertLessEqual(0.5 + 0.5 + abs(ti["weight"]), 1.5)
+        self.assertGreater(0.5 + 0.5 + abs(lab.REWARD_V2["tilt"]["weight"]), 1.5)
+        for spec in (tr, ti):
+            self.assertLess(spec["weight"], 0)
+            self.assertGreater(spec["std"], 0)
 
     def test_orientation_hold_is_zero_at_the_start_pose_and_tanh_of_the_angle(self):
         std = lab.REWARD_V2["transport"]["std"]
@@ -2842,6 +2877,16 @@ class TrackV2Test(unittest.TestCase):
         self.assertEqual(self.pt.read_train(fake_train_log())["reward"], "handwritten")
         self.assertEqual(self.pt.read_train(fake_v2_train_log())["reward"], "handwritten-v2")
 
+    def test_variant_2_logs_its_own_weights_to_the_v2_experiment(self):
+        tag = "handwritten-v2b"
+        argv = self.track(fake_v2_train_log(tag), fake_eval_log(reward=tag))
+        self.assertEqual(argv[argv.index("--experiment") + 1], "synergy/w1/franka-tilt-ref-v2")
+        self.assertEqual(argv[argv.index("--run-name") + 1], f"{tag}-ppo-seed42-t_x")
+        self.assertIn(f"--tag reward={tag}", " ".join(argv))
+        spec = [a for a in argv if a.startswith("reward_added_to_reference=")]
+        self.assertEqual(json.loads(spec[0].split("=", 1)[1]), lab.REWARD_V2B["tilt"])
+        self.assertNotEqual(lab.REWARD_V2B["tilt"], lab.REWARD_V2["tilt"])
+
     def test_training_and_eval_must_name_the_same_hand_written_reward(self):
         pt = self.pt
         for train, ev in (
@@ -3072,11 +3117,14 @@ class RewardV2CfgTest(unittest.TestCase):
 
         cls.envs = primitive_envs
         cls.ref = {p: primitive_envs.ENV_CFGS[p]() for p in pe.PRIMITIVES}
-        primitive_envs.select_reward(lab.REWARD_TAG_V2)
+        cls.variants = {}
         try:
-            cls.v2 = {p: primitive_envs.ENV_CFGS[p]() for p in pe.PRIMITIVES}
+            for tag in (lab.REWARD_TAG_V2, lab.REWARD_TAG_V2B):
+                primitive_envs.select_reward(tag)
+                cls.variants[tag] = {p: primitive_envs.ENV_CFGS[p]() for p in pe.PRIMITIVES}
         finally:
             primitive_envs.select_reward(lab.REWARD_TAG)
+        cls.v2 = cls.variants[lab.REWARD_TAG_V2]
 
     @staticmethod
     def terms(rewards) -> dict:
@@ -3098,10 +3146,10 @@ class RewardV2CfgTest(unittest.TestCase):
     def test_v2_is_the_reference_reward_plus_one_term(self):
         added = {"transport": ("orientation_hold", "orientation_hold"),
                  "tilt": ("drift_fine", "position_hold")}  # fmt: skip
-        for primitive in pe.PRIMITIVES:
+        for tag, primitive in [(t, p) for t in self.variants for p in pe.PRIMITIVES]:
             ref, v2 = (
                 self.terms(self.ref[primitive].rewards),
-                self.terms(self.v2[primitive].rewards),
+                self.terms(self.variants[tag][primitive].rewards),
             )
             name, func = added[primitive]
             self.assertEqual(set(v2) - set(ref), {name}, primitive)
@@ -3112,24 +3160,30 @@ class RewardV2CfgTest(unittest.TestCase):
                     (term.func, term.weight, term.params),
                     (primitive, key),
                 )
-            spec = lab.REWARD_V2[primitive]
+            spec = lab.REWARD_V2_SPECS[tag][primitive]
             self.assertEqual(spec["term"], name)
             self.assertEqual(v2[name].func, f"primitive_reward_v2:{func}")
             self.assertEqual(v2[name].weight, spec["weight"])
             self.assertLess(v2[name].weight, 0)
             self.assertEqual(v2[name].params, {"std": spec["std"], "command_name": "primitive"})
-            self.assertEqual(self.v2[primitive].reward_tag, "handwritten-v2")
-            doc = type(self.v2[primitive].rewards).__doc__
-            self.assertIn("reward=handwritten-v2", doc)
+            self.assertEqual(self.variants[tag][primitive].reward_tag, tag)
+            doc = type(self.variants[tag][primitive].rewards).__doc__
+            self.assertIn(f"reward={tag}`", doc)
             self.assertIn("never Eureka or H3 evidence", doc)
-        # tilt keeps its two reference penalties as they were
-        tilt = self.terms(self.v2["tilt"].rewards)
-        self.assertEqual((tilt["off_axis"].weight, tilt["off_axis"].params["std"]), (-0.5, 0.5))
-        self.assertEqual((tilt["drift"].weight, tilt["drift"].params["std"]), (-0.5, 0.10))
+            # tilt keeps its two reference penalties as they were
+            if primitive == "tilt":
+                self.assertEqual((v2["off_axis"].weight, v2["off_axis"].params["std"]), (-0.5, 0.5))
+                self.assertEqual((v2["drift"].weight, v2["drift"].params["std"]), (-0.5, 0.10))
+        # the two variants differ in the added term's weight / std only
+        for primitive, name in (("transport", "orientation_hold"), ("tilt", "drift_fine")):
+            a = self.terms(self.variants[lab.REWARD_TAG_V2][primitive].rewards)[name]
+            b = self.terms(self.variants[lab.REWARD_TAG_V2B][primitive].rewards)[name]
+            self.assertEqual(a.func, b.func)
+            self.assertNotEqual((a.weight, a.params["std"]), (b.weight, b.params["std"]))
 
     def test_nothing_but_the_reward_differs(self):
-        for primitive in pe.PRIMITIVES:
-            ref, v2 = self.ref[primitive], self.v2[primitive]
+        for tag, primitive in [(t, p) for t in self.variants for p in pe.PRIMITIVES]:
+            ref, v2 = self.ref[primitive], self.variants[tag][primitive]
             for part in ("actions", "observations", "events", "terminations", "commands", "scene"):
                 self.assertEqual(
                     getattr(v2, part).to_dict(), getattr(ref, part).to_dict(), (primitive, part)

@@ -268,8 +268,8 @@ class TiltRewardsCfg:
     )
 
 
-def _v2_term(primitive: str, func: str) -> RewTerm:
-    spec = lab.REWARD_V2[primitive]
+def _v2_term(primitive: str, func: str, tag: str = lab.REWARD_TAG_V2) -> RewTerm:
+    spec = lab.REWARD_V2_SPECS[tag][primitive]
     return RewTerm(
         func=f"{MDP_V2}:{func}",
         weight=spec["weight"],
@@ -296,9 +296,35 @@ class TiltRewardsV2Cfg(TiltRewardsCfg):
     drift_fine = _v2_term("tilt", "position_hold")
 
 
+@configclass
+class TransportRewardsV2bCfg(TransportRewardsCfg):
+    """Hand-written reward v2, variant 2, `reward=handwritten-v2b` (DECISIONS.md D19: a
+    reference and a backup teacher, never Eureka or H3 evidence): the orientation-hold term of
+    `handwritten-v2` with the weight and std of `lab.REWARD_V2B` (D35)."""
+
+    orientation_hold = _v2_term("transport", "orientation_hold", lab.REWARD_TAG_V2B)
+
+
+@configclass
+class TiltRewardsV2bCfg(TiltRewardsCfg):
+    """Hand-written reward v2, variant 2, `reward=handwritten-v2b` (DECISIONS.md D19: a
+    reference and a backup teacher, never Eureka or H3 evidence): the fine position-hold term
+    of `handwritten-v2` with the weight and std of `lab.REWARD_V2B` (D35)."""
+
+    drift_fine = _v2_term("tilt", "position_hold", lab.REWARD_TAG_V2B)
+
+
 REWARD_CFGS = {
-    "transport": {lab.REWARD_TAG: TransportRewardsCfg, lab.REWARD_TAG_V2: TransportRewardsV2Cfg},
-    "tilt": {lab.REWARD_TAG: TiltRewardsCfg, lab.REWARD_TAG_V2: TiltRewardsV2Cfg},
+    "transport": {
+        lab.REWARD_TAG: TransportRewardsCfg,
+        lab.REWARD_TAG_V2: TransportRewardsV2Cfg,
+        lab.REWARD_TAG_V2B: TransportRewardsV2bCfg,
+    },
+    "tilt": {
+        lab.REWARD_TAG: TiltRewardsCfg,
+        lab.REWARD_TAG_V2: TiltRewardsV2Cfg,
+        lab.REWARD_TAG_V2B: TiltRewardsV2bCfg,
+    },
 }
 _reward_tag = lab.REWARD_TAG
 
