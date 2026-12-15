@@ -102,6 +102,24 @@ class LogError(ValueError):
     pass
 
 
+def tag_param_metric_argv(tags: dict, params: dict, metrics: dict) -> list[str]:
+    """track.sh flags. A metric with no value (None: e.g. the median error of a run in which
+    no episode is held at the scored step) is not logged as a number; its name goes to the
+    param `metrics_undefined`, so the gap is visible and not a crash or a fake 0."""
+    undefined = sorted(k for k, v in metrics.items() if v is None)
+    if undefined:
+        params = params | {"metrics_undefined": ",".join(undefined)}
+    argv = []
+    for k in sorted(tags):
+        argv += ["--tag", f"{k}={tags[k]}"]
+    for k in sorted(params):
+        argv += ["--param", f"{k}={params[k]}"]
+    for k in sorted(metrics):
+        if metrics[k] is not None:
+            argv += ["--metric", f"{k}={metrics[k]}"]
+    return argv
+
+
 def _last(pattern: str, text: str, what: str, cast=str):
     found = re.findall(pattern, text, flags=re.MULTILINE)
     if not found:
@@ -269,12 +287,7 @@ def track_argv(
         "--status",
         "finished",
     ]
-    for k in sorted(tags):
-        argv += ["--tag", f"{k}={tags[k]}"]
-    for k in sorted(params):
-        argv += ["--param", f"{k}={params[k]}"]
-    for k in sorted(metrics):
-        argv += ["--metric", f"{k}={metrics[k]}"]
+    argv += tag_param_metric_argv(tags, params, metrics)
     ckpt = Path(train["checkpoint"])
     stem = f"eval_{ckpt.stem}_seed{s['seed']}_n{s['episodes']}.json"
     for artifact in (
@@ -403,12 +416,7 @@ def offaxis_argv(
         "--status",
         "finished",
     ]
-    for k in sorted(tags):
-        argv += ["--tag", f"{k}={tags[k]}"]
-    for k in sorted(params):
-        argv += ["--param", f"{k}={params[k]}"]
-    for k in sorted(metrics):
-        argv += ["--metric", f"{k}={metrics[k]}"]
+    argv += tag_param_metric_argv(tags, params, metrics)
     for artifact in (per_episode[: -len(".npz")] + ".json", per_episode):
         argv += ["--artifact", artifact]
     return argv

@@ -2877,6 +2877,24 @@ class TrackV2Test(unittest.TestCase):
         self.assertEqual(self.pt.read_train(fake_train_log())["reward"], "handwritten")
         self.assertEqual(self.pt.read_train(fake_v2_train_log())["reward"], "handwritten-v2")
 
+    def test_an_undefined_metric_is_named_not_logged_as_a_number(self):
+        # a run with no held episode at the scored step has error_median None
+        argv = self.pt.tag_param_metric_argv(
+            {"t": "1"}, {"p": "2"}, {"successes": 0, "error_median": None, "z": None}
+        )
+        self.assertEqual(
+            argv,
+            ["--tag", "t=1", "--param", "metrics_undefined=error_median,z", "--param", "p=2",
+             "--metric", "successes=0"],
+        )  # fmt: skip
+        argv = self.pt.tag_param_metric_argv({}, {"p": "2"}, {"a": 0.5})
+        self.assertEqual(argv, ["--param", "p=2", "--metric", "a=0.5"])
+        ev = fake_eval_log(reward="handwritten-v2")
+        argv = self.track(
+            fake_v2_train_log(), ev.replace('"error_median": 0.', '"error_median": null, "x": 0.')
+        )
+        self.assertNotIn("error_median=None", " ".join(argv))
+
     def test_variant_2_logs_its_own_weights_to_the_v2_experiment(self):
         tag = "handwritten-v2b"
         argv = self.track(fake_v2_train_log(tag), fake_eval_log(reward=tag))
