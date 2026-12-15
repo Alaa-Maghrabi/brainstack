@@ -57,9 +57,10 @@ REWARD_V2_SPECS = {REWARD_TAG_V2: REWARD_V2, REWARD_TAG_V2B: REWARD_V2B}
 # pose in the robot ROOT frame, applied by Isaac Lab as p + dpos, R(rotvec) @ R, through
 # differential IK (DLS) at the TCP. Same layout and frame as the Z1 env (z1_lab.py).
 ACTION_DIM = 7
-# A raw action of 1 = a 5 cm / 0.2 rad OFFSET from the current pose. The Franka's high-PD
-# drive realises about 10 % of an offset per 50 Hz step (synergy memory, t_e37df680), so a
-# unit action moves the TCP at about 0.25 m/s / 1 rad/s.
+# A raw action of 1 = a 5 cm / 0.2 rad step of the HELD commanded target (DECISIONS D34: the
+# target is anchored at the reset and only the action moves it; a zero action holds it). Up
+# to D33 the step was taken from the measured pose, of which the Franka's high-PD drive
+# realised about 10 % per 50 Hz step (synergy memory, t_e37df680).
 ARM_ACTION_SCALE = (0.05, 0.05, 0.05, 0.2, 0.2, 0.2)
 # Per-step bound on the offset after scaling: |raw| <= 3 is all a policy can use.
 ARM_MAX_DELTA = (0.15, 0.15, 0.15, 0.6, 0.6, 0.6)
