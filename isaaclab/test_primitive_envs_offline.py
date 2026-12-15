@@ -2440,6 +2440,29 @@ class HeldTargetTest(unittest.TestCase):
         self.assertTrue(bool(self.term.hold_state()["anchor"].all()))
         self.assertTrue(torch.equal(self.term._raw_actions, torch.zeros(self.N, 6)))
 
+    def test_the_scripted_delta_is_taken_from_the_measured_pose(self):
+        # primitive_check's proportional controller: after it, the held target must be the
+        # MEASURED pose (+) the intended delta (the pre-D34 meaning), not target (+) delta.
+        for _ in range(40):
+            self._step(np.zeros(6))  # the measured pose sagged away from the held target
+        d = np.array([0.01, -0.02, 0.005, 0.03, -0.05, 0.1])
+        st = self.term.hold_state()
+        meas_pos, meas_quat = self._measured()
+        anchor = torch.tensor([False, True, False])
+        delta = torch.tensor(d, dtype=torch.float32).expand(self.N, 6)
+        comp = self.mdp.lead_compensated_delta(
+            delta, st["pos"], st["quat"], meas_pos, meas_quat, anchor
+        )
+        self.assertTrue(torch.equal(comp[1], delta[1]))  # re-anchoring env: unchanged
+        self.term._anchor[:] = False
+        self.term.process_actions(comp / torch.tensor(lab.ARM_ACTION_SCALE))
+        pos, quat = self._target()
+        turn = primitives.quat_from_rotvec(d[3:])
+        for i in (0, 2):
+            np.testing.assert_allclose(pos[i], self.pos[i] + d[:3], atol=1e-5)
+            _same_rotation(self, quat[i], primitives.quat_mul(turn, self.quat[i]), atol=1e-4)
+        self.assertGreater(float(np.abs(comp[0, :3].numpy() - d[:3]).max()), 5e-3)
+
     def test_hold_state_is_a_copy_and_restores_exactly(self):
         for _ in range(5):
             self._step(np.array([0.1, 0.0, 0.0, 0.0, 0.2, 0.0]))

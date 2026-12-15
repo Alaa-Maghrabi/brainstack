@@ -34,8 +34,12 @@ import torch  # noqa: E402
 from isaaclab.envs.mdp.actions.joint_actions import JointPositionAction  # noqa: E402
 from isaaclab.managers import CommandTerm, SceneEntityCfg  # noqa: E402
 from isaaclab.utils.math import (  # noqa: E402
+    axis_angle_from_quat,
     combine_frame_transforms,
     quat_apply,
+    quat_conjugate,
+    quat_from_angle_axis,
+    quat_mul,
     sample_uniform,
     subtract_frame_transforms,
 )
@@ -472,10 +476,33 @@ def _clip_norm(v: torch.Tensor, limit: float) -> torch.Tensor:
     return v * torch.clamp(limit / torch.clamp(n, min=1e-9), max=1.0)
 
 
+def _rotvec_to_quat(rv: torch.Tensor) -> torch.Tensor:
+    angle = torch.linalg.norm(rv, dim=-1)
+    axis = rv / torch.clamp(angle, min=1e-12)[:, None]
+    axis[angle < 1e-12] = torch.tensor([1.0, 0.0, 0.0], device=rv.device, dtype=rv.dtype)
+    return quat_from_angle_axis(angle, axis)
+
+
+def lead_compensated_delta(delta, target_pos, target_quat, meas_pos, meas_quat, anchor=None):
+    """(N, 6) delta that moves the HELD target (D34) to measured (+) `delta`: what the same
+    delta meant before D34. The target leads the measured TCP by (target - measured,
+    target * conj(measured)); this delta first takes that lead back. Envs flagged `anchor`
+    re-anchor on the measured pose at this step, so their delta is returned unchanged."""
+    out = delta.clone()
+    goal_quat = quat_mul(_rotvec_to_quat(delta[:, 3:]), meas_quat)
+    out[:, :3] = meas_pos + delta[:, :3] - target_pos
+    out[:, 3:] = axis_angle_from_quat(quat_mul(goal_quat, quat_conjugate(target_quat)))
+    if anchor is not None:
+        out[anchor] = delta[anchor]
+    return out
+
+
 def scripted_action(env, command_name: str = COMMAND) -> torch.Tensor:
     """(N, 7) RAW actions of a proportional controller that solves the primitive with the
     gripper closed. Not a teacher: `primitive_check.py` uses it to show the sampled
-    parameters are reachable through the differential IK and that the scorer says yes."""
+    parameters are reachable through the differential IK and that the scorer says yes.
+    The proportional step is taken from the MEASURED pose (`lead_compensated_delta`): on the
+    held target of D34 the same step would integrate and overshoot."""
     term = _term(env, command_name)
     state = sim_state(env)
     if term.primitive == "transport":
@@ -488,9 +515,19 @@ def scripted_action(env, command_name: str = COMMAND) -> torch.Tensor:
         )
         drot = axis * torch.clamp(left, -lab.SCRIPT_MAX_DROT, lab.SCRIPT_MAX_DROT)[:, None]
         dpos = _clip_norm(term.ref_obj_pos_w - state["obj_pos"], lab.SCRIPT_MAX_DPOS)
+    arm = env.action_manager.get_term("arm_action")
+    meas_pos, meas_quat = arm._compute_frame_pose()
+    delta = lead_compensated_delta(
+        torch.cat([dpos, drot], dim=-1),
+        arm._target_pos,
+        arm._target_quat,
+        meas_pos,
+        meas_quat,
+        arm._anchor,
+    )
     scale = torch.tensor(lab.ARM_ACTION_SCALE, device=env.device, dtype=torch.float32)
     grip = torch.ones(env.num_envs, 1, device=env.device)
-    return torch.cat([torch.cat([dpos, drot], dim=-1) / scale, grip], dim=-1)
+    return torch.cat([delta / scale, grip], dim=-1)
 
 
 def hold_action(env, gripper: float = 1.0) -> torch.Tensor:
