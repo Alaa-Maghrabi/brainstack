@@ -56,21 +56,89 @@ class TcpDeltaPoseAction(TcpDifferentialIKAction):
     """TCP delta pose [dx dy dz | rx ry rz] in the robot root frame: raw action x scale,
     then bounded to `cfg.max_delta` (m, rad) per control step. The bound is part of the
     action contract (it holds for any trainer): an unbounded policy sample would send the
-    damped-least-squares IK metres away and slam the joints into their limits."""
+    damped-least-squares IK metres away and slam the joints into their limits.
+
+    The delta moves a HELD commanded target, not the measured pose (DECISIONS.md D34): the
+    target is anchored on the measured TCP pose at the first step after a reset (or after
+    `reanchor`), then every step sets target = target (+) delta, so a zero action keeps
+    the target fixed for the whole episode. Isaac Lab's relative mode adds the delta to the
+    pose MEASURED at each step instead, and the joint drives' give under a held object's
+    weight then becomes the next target (the hold-still baseline of D33 sagged 38 mm)."""
 
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
         self._max_delta = torch.tensor(
             cfg.max_delta, device=self.device, dtype=torch.float32
         ).expand(self.num_envs, self.action_dim)
+        self._init_hold(self.num_envs, self.device)
+
+    def _init_hold(self, num_envs: int, device) -> None:
+        """The held target (root frame, quaternion x, y, z, w) and the per-env flag that
+        re-anchors it on the measured pose at the next `process_actions`."""
+        self._target_pos = torch.zeros(num_envs, 3, device=device)
+        self._target_quat = torch.zeros(num_envs, 4, device=device)
+        self._target_quat[:, 3] = 1.0
+        self._anchor = torch.ones(num_envs, dtype=torch.bool, device=device)
 
     def process_actions(self, actions: torch.Tensor):
         self._raw_actions[:] = actions
         self._processed_actions[:] = torch.clamp(
             self.raw_actions * self._scale, -self._max_delta, self._max_delta
         )
-        ee_pos_curr, ee_quat_curr = self._compute_frame_pose()
-        self._ik_controller.set_command(self._processed_actions, ee_pos_curr, ee_quat_curr)
+        if bool(self._anchor.any()):
+            ids = self._anchor.nonzero(as_tuple=False).squeeze(-1)
+            pos, quat = self._fresh_frame_pose()
+            self._target_pos[ids] = pos[ids]
+            self._target_quat[ids] = quat[ids]
+            self._anchor[ids] = False
+        self._ik_controller.set_command(
+            self._processed_actions, self._target_pos, self._target_quat
+        )
+        self._target_pos[:] = self._ik_controller.ee_pos_des
+        self._target_quat[:] = self._ik_controller.ee_quat_des
+
+    def reset(self, env_ids=None) -> None:
+        super().reset(env_ids)
+        self.reanchor(env_ids)
+
+    def reanchor(self, env_ids=None) -> None:
+        """Take the measured TCP pose as the target again at the next step, for `env_ids`
+        (default every env). Called by `reset`; anything that writes the robot's joints
+        outside a reset (a start-state restore) must call it too."""
+        if env_ids is None:
+            self._anchor[:] = True
+        else:
+            self._anchor[env_ids] = True
+
+    def hold_state(self) -> dict:
+        """A copy of the held target and the anchor flags (for a state snapshot)."""
+        return {
+            "pos": self._target_pos.clone(),
+            "quat": self._target_quat.clone(),
+            "anchor": self._anchor.clone(),
+        }
+
+    def set_hold_state(self, state: dict) -> None:
+        self._target_pos[:] = state["pos"]
+        self._target_quat[:] = state["quat"]
+        self._anchor[:] = state["anchor"]
+
+    def _fresh_frame_pose(self):
+        """The TCP pose in the root frame from forward kinematics of the joints as they are
+        NOW: after a reset no physics step has run, and `body_pos_w` would still hold the
+        previous episode's pose (`fresh_link_poses`)."""
+        hand = fresh_link_poses(self._asset)[:, self._body_idx]
+        pos_b, quat_b = subtract_frame_transforms(
+            _t(self._asset.data.root_pos_w),
+            _t(self._asset.data.root_quat_w),
+            hand[:, :3],
+            hand[:, 3:7],
+        )
+        if self.cfg.body_offset is not None:
+            pos_b, quat_b = combine_frame_transforms(
+                pos_b, quat_b, self._offset_pos, self._offset_rot
+            )
+        return pos_b, quat_b
 
 
 class GripperCommandAction(JointPositionAction):

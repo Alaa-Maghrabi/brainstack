@@ -2300,6 +2300,198 @@ def v2_rows(rotvecs, offsets):
     return _V2Env(pos, quat, np.tile(P_START, (n, 1)), np.tile(Q_START, (n, 1)))
 
 
+def _same_rotation(test, q, q_ref, atol=1e-5):
+    """q and -q are one rotation."""
+    q, q_ref = np.asarray(q, dtype=float), np.asarray(q_ref, dtype=float)
+    test.assertLess(min(np.abs(q - q_ref).max(), np.abs(q + q_ref).max()), atol, (q, q_ref))
+
+
+@unittest.skipUnless(HAVE_ISAACLAB and HAVE_TORCH, "needs Isaac Lab + torch (brainstack-isaaclab)")
+class HeldTargetTest(unittest.TestCase):
+    """`primitive_mdp.TcpDeltaPoseAction` holds the commanded target (DECISIONS D34): a zero
+    action keeps it where it was anchored for a whole episode while the measured TCP sags
+    under it; a delta moves it by exactly the (bounded) delta; a reset re-anchors only the
+    reset envs, on the pose from fresh forward kinematics. The real term class and Isaac Lab's
+    own DifferentialIKController, on a stand-in for the simulator's pose readings."""
+
+    N = 3
+    SAG = np.array([0.4e-3, -0.2e-3, -1.3e-4])  # m per step, measured creep (D33 baseline)
+    TILT = np.array([0.0, 1.0e-3, 0.0])  # rad per step about y
+
+    def setUp(self):
+        import primitive_mdp
+        from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
+
+        self.mdp = primitive_mdp
+        cls = primitive_mdp.TcpDeltaPoseAction
+        term = cls.__new__(cls)  # no env: the attributes __init__ would build, by hand
+        n = self.N
+        term._raw_actions = torch.zeros(n, 6)
+        term._processed_actions = torch.zeros(n, 6)
+        term._scale = torch.tensor(lab.ARM_ACTION_SCALE)
+        term._max_delta = torch.tensor(lab.ARM_MAX_DELTA).expand(n, 6)
+        term._ik_controller = DifferentialIKController(
+            DifferentialIKControllerCfg(
+                command_type="pose", use_relative_mode=True, ik_method="dls"
+            ),
+            n,
+            "cpu",
+        )
+        term._init_hold(n, "cpu")
+        self.pos = np.array([[0.45, 0.0, 0.40], [0.50, 0.10, 0.35], [0.40, -0.15, 0.45]])
+        self.quat = np.array(
+            [
+                primitives.quat_from_rotvec(np.array(r))
+                for r in ([3.1, 0.0, 0.0], [3.0, 0.3, 0.0], [2.9, 0.0, 0.4])
+            ]
+        )
+        self.fresh_calls = 0
+
+        def fresh():
+            self.fresh_calls += 1
+            return self._measured()
+
+        # the measured pose: what forward kinematics gives NOW (fresh) ...
+        term._fresh_frame_pose = fresh
+        # ... and what the cached buffers give (stale after a reset): never the anchor
+        term._compute_frame_pose = lambda: (
+            torch.tensor(self.pos + 0.05, dtype=torch.float32),
+            torch.tensor(self.quat, dtype=torch.float32),
+        )
+        self.term = term
+
+    def _measured(self):
+        return (
+            torch.tensor(self.pos, dtype=torch.float32),
+            torch.tensor(self.quat, dtype=torch.float32),
+        )
+
+    def _sag(self):
+        """One control step of the arm giving way under the object: pose and tilt creep."""
+        self.pos = self.pos + self.SAG
+        d = primitives.quat_from_rotvec(self.TILT)
+        self.quat = np.array([primitives.quat_mul(d, q) for q in self.quat])
+
+    def _target(self):
+        c = self.term._ik_controller
+        return c.ee_pos_des.numpy().astype(float), c.ee_quat_des.numpy().astype(float)
+
+    def _step(self, raw):
+        self.term.process_actions(torch.as_tensor(raw, dtype=torch.float32).expand(self.N, 6))
+        self._sag()
+        return self._target()
+
+    def test_zero_action_keeps_the_target_fixed_for_a_full_episode(self):
+        anchor_pos, anchor_quat = self.pos.copy(), self.quat.copy()
+        for step in range(250):  # a full episode: 5 s at 50 Hz
+            pos, quat = self._step(np.zeros(6))
+            np.testing.assert_allclose(pos, anchor_pos, atol=1e-6, err_msg=f"step {step}")
+            for i in range(self.N):
+                _same_rotation(self, quat[i], anchor_quat[i])
+        # the measured pose did move (> 30 mm, > 14 deg): holding is not "nothing moved"
+        self.assertGreater(np.linalg.norm(self.pos - anchor_pos, axis=1).min(), 0.03)
+        self.assertEqual(self.fresh_calls, 1)  # anchored once, at the first step
+        np.testing.assert_allclose(self.term.hold_state()["pos"].numpy(), anchor_pos, atol=1e-6)
+
+    def test_a_delta_moves_the_target_by_the_delta_from_the_held_target(self):
+        anchor_pos, anchor_quat = self.pos.copy(), self.quat.copy()
+        raw = np.array(
+            [0.2, -0.4, 0.1, 0.0, 0.0, 0.5]
+        )  # x scale = 1 cm, -2 cm, 5 mm, 0.1 rad about z
+        d = raw * np.array(lab.ARM_ACTION_SCALE)
+        k = 10
+        for _ in range(k):
+            pos, quat = self._step(raw)
+        np.testing.assert_allclose(pos, anchor_pos + k * d[:3], atol=1e-5)
+        turn = primitives.quat_from_rotvec(k * d[3:])
+        for i in range(self.N):
+            _same_rotation(self, quat[i], primitives.quat_mul(turn, anchor_quat[i]))
+        # then zero again: it stays where the deltas put it
+        for _ in range(20):
+            pos2, _ = self._step(np.zeros(6))
+        np.testing.assert_allclose(pos2, anchor_pos + k * d[:3], atol=1e-5)
+
+    def test_the_bound_still_applies_to_the_delta(self):
+        anchor_pos = self.pos.copy()
+        pos, _ = self._step(np.array([100.0, -100.0, 0.0, 0.0, 0.0, 0.0]))
+        np.testing.assert_allclose(
+            pos - anchor_pos,
+            np.tile([lab.ARM_MAX_DELTA[0], -lab.ARM_MAX_DELTA[1], 0.0], (self.N, 1)),
+            atol=1e-6,
+        )
+
+    def test_a_reset_reanchors_only_the_reset_envs_on_the_fresh_pose(self):
+        anchor_pos, anchor_quat = self.pos.copy(), self.quat.copy()
+        for _ in range(30):
+            self._step(np.zeros(6))
+        self.term.reset(torch.tensor([1]))
+        self.assertEqual(self.term.hold_state()["anchor"].tolist(), [False, True, False])
+        measured_now, measured_quat = self.pos.copy(), self.quat.copy()
+        pos, quat = self._step(np.zeros(6))
+        np.testing.assert_allclose(pos[[0, 2]], anchor_pos[[0, 2]], atol=1e-6)
+        for i in (0, 2):  # 30 mrad of measured tilt since the anchor: not taken over
+            _same_rotation(self, quat[i], anchor_quat[i])
+        np.testing.assert_allclose(
+            pos[1], measured_now[1], atol=1e-6
+        )  # fresh, not the cached +5 cm
+        _same_rotation(self, quat[1], measured_quat[1])
+        self.assertFalse(bool(self.term.hold_state()["anchor"].any()))
+        self.term.reset()  # every env
+        self.assertTrue(bool(self.term.hold_state()["anchor"].all()))
+        self.assertTrue(torch.equal(self.term._raw_actions, torch.zeros(self.N, 6)))
+
+    def test_hold_state_is_a_copy_and_restores_exactly(self):
+        for _ in range(5):
+            self._step(np.array([0.1, 0.0, 0.0, 0.0, 0.2, 0.0]))
+        saved = self.term.hold_state()
+        for _ in range(5):
+            after, _ = self._step(np.array([0.0, 0.3, 0.0, 0.0, 0.0, 0.0]))
+        self.assertGreater(float(np.abs(after - saved["pos"].numpy()).max()), 0.05)
+        self.term.reanchor()  # live flags all set: the restore must clear them again
+        self.term.set_hold_state(saved)
+        state = self.term.hold_state()
+        for key in ("pos", "quat", "anchor"):
+            self.assertTrue(torch.equal(state[key], saved[key]), key)
+        self.term.reanchor(torch.tensor([2]))
+        self.assertFalse(bool(saved["anchor"].any()))  # the saved copy is not the live flag
+
+    def test_fresh_frame_pose_is_the_tcp_in_the_root_frame(self):
+        # The hand from fresh forward kinematics (world), the root rotated and moved in the
+        # world: TCP = root^-1 * hand * offset, as Isaac Lab's _compute_frame_pose does it.
+        mdp = self.mdp
+        root_pos, root_rv = np.array([1.0, -2.0, 0.1]), np.array([0.0, 0.0, 0.7])
+        hand_pos, hand_rv = np.array([1.3, -1.8, 0.6]), np.array([2.9, 0.2, -0.3])
+        root_q, hand_q = primitives.quat_from_rotvec(root_rv), primitives.quat_from_rotvec(hand_rv)
+        links = torch.zeros(1, 3, 7)
+        links[0, 2] = torch.tensor([*hand_pos, *hand_q], dtype=torch.float32)
+
+        class _W:
+            def __init__(self, a):
+                self.torch = torch.tensor(np.asarray(a), dtype=torch.float32)[None]
+
+        asset = types.SimpleNamespace(
+            data=types.SimpleNamespace(root_pos_w=_W(root_pos), root_quat_w=_W(root_q))
+        )
+        cls = mdp.TcpDeltaPoseAction
+        term = cls.__new__(cls)
+        term._asset, term._body_idx = asset, 2
+        term.cfg = types.SimpleNamespace(body_offset=object())
+        term._offset_pos = torch.tensor([lab.TCP_OFFSET])
+        term._offset_rot = torch.tensor([[0.0, 0.0, 0.0, 1.0]])
+        real = mdp.fresh_link_poses
+        mdp.fresh_link_poses = lambda robot: links
+        try:
+            pos, quat = term._fresh_frame_pose()
+        finally:
+            mdp.fresh_link_poses = real
+        rinv = primitives.quat_conj(root_q)
+        tcp_w = hand_pos + primitives.quat_apply(hand_q, np.array(lab.TCP_OFFSET))
+        want_pos = primitives.quat_apply(rinv, tcp_w - root_pos)
+        want_quat = primitives.quat_mul(rinv, hand_q)
+        np.testing.assert_allclose(pos.numpy()[0], want_pos, atol=1e-5)
+        _same_rotation(self, quat.numpy()[0], want_quat)
+
+
 class RewardV2TermTest(unittest.TestCase):
     """The two new terms: zero at the start pose, tanh scale, sign through the weight."""
 

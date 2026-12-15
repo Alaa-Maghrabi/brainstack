@@ -835,6 +835,13 @@ class IsaacHeldObjectPort:
             "action": am.action.clone(),
             "prev_action": am.prev_action.clone(),
             "term_raw": {name: am.get_term(name).raw_actions.clone() for name in am.active_terms},
+            # the arm term's held commanded target (D34): restored with the joints, or the
+            # replay would move towards the target commanded at the END of the last rollout
+            "term_hold": {
+                name: am.get_term(name).hold_state()
+                for name in am.active_terms
+                if hasattr(am.get_term(name), "hold_state")
+            },
             "episode_length": env.episode_length_buf.clone(),
         }
 
@@ -852,6 +859,8 @@ class IsaacHeldObjectPort:
         am._prev_action[:] = snap["prev_action"]
         for name, raw in snap["term_raw"].items():
             am.get_term(name)._raw_actions[:] = raw
+        for name, hold in snap["term_hold"].items():
+            am.get_term(name).set_hold_state(hold)
         env.episode_length_buf[:] = snap["episode_length"]
         self._refresh()
 

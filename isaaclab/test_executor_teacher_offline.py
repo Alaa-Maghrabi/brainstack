@@ -1270,6 +1270,25 @@ class _Term:
         return self._raw_actions
 
 
+class _HoldTerm(_Term):
+    """The arm term's held commanded target (primitive_mdp.TcpDeltaPoseAction, D34)."""
+
+    def __init__(self, n, dim):
+        super().__init__(n, dim)
+        self.hold = {
+            "pos": torch.zeros(n, 3),
+            "quat": torch.zeros(n, 4),
+            "anchor": torch.ones(n, dtype=torch.bool),
+        }
+
+    def hold_state(self):
+        return {k: v.clone() for k, v in self.hold.items()}
+
+    def set_hold_state(self, state):
+        for k, v in state.items():
+            self.hold[k][:] = v
+
+
 class _ActionManager:
     def __init__(self, n, terms):
         self._action, self._prev_action = torch.zeros(n, 7), torch.zeros(n, 7)
@@ -1298,7 +1317,7 @@ class _FakeEnv:
 
         self.scene = Scene(robot=self.robot, object=self.object)
         self.sim = types.SimpleNamespace(forward=lambda: outer.refresh.append("forward"))
-        terms = {"arm_action": _Term(n, 6), "gripper_action": _Term(n, 1)}
+        terms = {"arm_action": _HoldTerm(n, 6), "gripper_action": _Term(n, 1)}
         self.action_manager = _ActionManager(n, terms)
         self.episode_length_buf = torch.zeros(n, dtype=torch.long)
         self.seeds = []
@@ -1322,6 +1341,10 @@ class _FakeEnv:
         am._action[:] = raw
         am.get_term("arm_action")._raw_actions[:] = raw[:, :6]
         am.get_term("gripper_action")._raw_actions[:] = raw[:, 6:]
+        hold = am.get_term("arm_action").hold
+        hold["pos"] += raw[:, :3]
+        hold["quat"] += raw[:, 3:7]
+        hold["anchor"][:] = False
         self.episode_length_buf += 1
         done = torch.zeros(n, dtype=torch.bool)
         return None, None, done, done.clone(), {}
@@ -1383,6 +1406,7 @@ class IsaacPort(unittest.TestCase):
             "prev": am._prev_action.clone(),
             "arm": am.get_term("arm_action")._raw_actions.clone(),
             "grip": am.get_term("gripper_action")._raw_actions.clone(),
+            "hold": am.get_term("arm_action").hold_state(),
             "steps": env.episode_length_buf.clone(),
         }
         snap = port.snapshot()
@@ -1397,6 +1421,10 @@ class IsaacPort(unittest.TestCase):
         self.assertTrue(torch.equal(am._prev_action, kept["prev"]))
         self.assertTrue(torch.equal(am.get_term("arm_action")._raw_actions, kept["arm"]))
         self.assertTrue(torch.equal(am.get_term("gripper_action")._raw_actions, kept["grip"]))
+        hold = am.get_term("arm_action").hold
+        for key in ("pos", "quat", "anchor"):
+            self.assertTrue(torch.equal(hold[key], kept["hold"][key]), key)
+        self.assertFalse(bool(hold["anchor"].any()))  # a restore does not re-anchor
         self.assertTrue(torch.equal(env.episode_length_buf, kept["steps"]))
         self.assertEqual(env.refresh, ["write", "forward", ("update", 0.0)])
         # the snapshot is a copy: stepping after it did not change what it holds
