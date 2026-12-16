@@ -936,6 +936,52 @@ class Adapter(unittest.TestCase):
         self.assertGreater(adapter.stats["restore_static_max"]["obj_pos"], 1e-3)
         self.assertEqual(adapter.stats["teacher_calls"], 0)
 
+    def test_the_state_to_restore_is_read_after_a_refresh(self):
+        # After a physics step the TCP read carries 2 ulp of float32 world rounding (the
+        # solver's link poses); after a refresh or a restore it is forward kinematics. With a
+        # `refresh` the adapter reads the same function on both sides: the static check holds,
+        # the tolerance unchanged. Without one the same port fails it.
+        class UlpPort(FakePort):
+            ULP = 1.5258789e-05  # float32 spacing at 128-256 m
+
+            def __init__(self, **kw):
+                self.fresh = True
+                super().__init__(**kw)
+
+            def apply(self, raw):
+                self.fresh = False
+                return super().apply(raw)
+
+            def restore(self, snap):
+                super().restore(snap)
+                self.fresh = True
+
+            def state(self):
+                s = super().state()
+                if not self.fresh:
+                    s["ee_pos"] = s["ee_pos"] + torch.tensor([self.ULP, 0.0, 0.0])
+                return s
+
+        class RefreshPort(UlpPort):
+            def refresh(self):
+                self.log.append(("refresh",))
+                self.fresh = True
+
+        for cls, ok in ((RefreshPort, True), (UlpPort, False)):
+            with self.subTest(cls.__name__):
+                port = cls(n=8)
+                adapter = et.TeacherAdapter(port, dict(POLICIES), split="train")
+                k, theta, obs = _start(adapter)
+                obs = adapter.step(torch.zeros(8, 7))
+                port.log.clear()
+                if ok:
+                    adapter.teacher(obs, k, theta)
+                    self.assertEqual(port.log[:2], [("refresh",), ("snapshot",)])
+                    self.assertEqual(adapter.stats["restore_static_max"]["tcp_pos"], 0.0)
+                else:
+                    with self.assertRaisesRegex(et.RestoreError, "tcp_pos"):
+                        adapter.teacher(obs, k, theta)
+
     def test_teacher_labels_the_current_state_and_the_episode_s_task_only(self):
         adapter, port = _adapter()
         k, theta, obs = _start(adapter)
@@ -1426,6 +1472,9 @@ class IsaacPort(unittest.TestCase):
             self.assertTrue(torch.equal(hold[key], kept["hold"][key]), key)
         self.assertFalse(bool(hold["anchor"].any()))  # a restore does not re-anchor
         self.assertTrue(torch.equal(env.episode_length_buf, kept["steps"]))
+        self.assertEqual(env.refresh, ["write", "forward", ("update", 0.0)])
+        env.refresh.clear()
+        port.refresh()  # the public refresh = the same three calls, no physics step
         self.assertEqual(env.refresh, ["write", "forward", ("update", 0.0)])
         # the snapshot is a copy: stepping after it did not change what it holds
         port.apply(torch.zeros(4, 7))
