@@ -19,7 +19,6 @@ THE PORT. The adapter talks to the simulator through a small object (`PORT_ATTRS
     apply(raw) -> done   ONE control step with the env's RAW action (N, 7); (N,) bool
     state() -> dict      `PORT_STATE_KEYS`, world frame, one row per env
     snapshot() / restore(snapshot)
-    refresh()            OPTIONAL: recompute kinematics from the joints, no physics step
 
 `IsaacHeldObjectPort` is that object for the Isaac Lab held-object scene (the transport
 env's scene = the tilt env's: same robot, object, reset and randomisation). It has NOT
@@ -564,18 +563,19 @@ class TeacherAdapter:
         ):
             raise ValueError("k / theta are not the ones sample_task() gave for this episode")
         with torch.no_grad():
-            # Read the state the restore will reproduce: after a physics step the TCP comes from
-            # the solver's link poses, after a restore from forward kinematics of the same joints,
-            # and in float32 WORLD coordinates (envs up to ~80 m from the origin) the two differ
-            # by 1-2 ulp (7.6e-6 / 1.5e-5 m) with every joint bit-identical. `refresh` (when the
-            # port has one) recomputes the kinematics first, so both reads are the same function
-            # of the same state; the teacher then rolls from exactly the state the student
-            # continues from. The tolerances are unchanged.
-            refresh = getattr(self.port, "refresh", None)
-            if refresh is not None:
-                refresh()
-            before = self.port.state()
+            # Read the state AS A RESTORE LEAVES IT: snapshot, restore that same snapshot, read.
+            # After a physics step the TCP comes from the solver's link poses, after a restore
+            # from forward kinematics of the written joints; in float32 WORLD coordinates (envs
+            # up to ~80 m from the origin) the two differ by 1-2 ulp (7.6e-6 / 1.5e-5 m) with
+            # every joint and the object bit-identical (t_010036a7: the first full DAgger run
+            # stopped on it; a kinematics refresh without a joint write did not recompute the
+            # poses). The static check then compares a restore with a restore, so it still
+            # catches anything a rollout leaves that the restore does not write back; the
+            # teacher rolls from exactly the state the student continues from. Tolerances
+            # unchanged.
             snapshot = self.port.snapshot()
+            self.port.restore(snapshot)
+            before = self.port.state()
             held = primitive_eval.held(held_state(before))
             last_raw = self._last_raw.clone()
             chunk = torch.zeros(self.n, self.horizon, lab.ACTION_DIM, device=last_raw.device)
@@ -873,11 +873,6 @@ class IsaacHeldObjectPort:
         for name, hold in snap["term_hold"].items():
             am.get_term(name).set_hold_state(hold)
         env.episode_length_buf[:] = snap["episode_length"]
-        self._refresh()
-
-    def refresh(self) -> None:
-        """Recompute kinematics and sensor reads from the current joint state, no physics
-        step (`TeacherAdapter.teacher` calls it before reading the state it will restore)."""
         self._refresh()
 
     def _refresh(self) -> None:

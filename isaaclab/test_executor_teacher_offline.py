@@ -915,7 +915,10 @@ class Adapter(unittest.TestCase):
         before = {name: x.clone() for name, x in port.v.items()}
         port.log.clear()
         chunk = adapter.teacher(obs, k, theta)
-        self.assertEqual(port.log, [("snapshot",)] + [("apply",)] * 16 + [("restore",)])
+        # snapshot, restore it (the reference is read as a restore leaves it), 16 steps, restore
+        self.assertEqual(
+            port.log, [("snapshot",), ("restore",)] + [("apply",)] * 16 + [("restore",)]
+        )
         for name, x in before.items():
             self.assertTrue(torch.equal(port.v[name], x), name)
         self.assertEqual(int(port.v["steps"].max()), 1)  # the teacher's 16 steps were undone
@@ -936,11 +939,12 @@ class Adapter(unittest.TestCase):
         self.assertGreater(adapter.stats["restore_static_max"]["obj_pos"], 1e-3)
         self.assertEqual(adapter.stats["teacher_calls"], 0)
 
-    def test_the_state_to_restore_is_read_after_a_refresh(self):
+    def test_the_state_to_restore_is_read_as_a_restore_leaves_it(self):
         # After a physics step the TCP read carries 2 ulp of float32 world rounding (the
-        # solver's link poses); after a refresh or a restore it is forward kinematics. With a
-        # `refresh` the adapter reads the same function on both sides: the static check holds,
-        # the tolerance unchanged. Without one the same port fails it.
+        # solver's link poses); after a restore it is forward kinematics. The adapter reads its
+        # reference after restoring the snapshot it just took, so both sides of the static
+        # check are restores: it holds with the tolerance unchanged. The old order (read, then
+        # snapshot) fails on the same port.
         class UlpPort(FakePort):
             ULP = 1.5258789e-05  # float32 spacing at 128-256 m
 
@@ -962,25 +966,20 @@ class Adapter(unittest.TestCase):
                     s["ee_pos"] = s["ee_pos"] + torch.tensor([self.ULP, 0.0, 0.0])
                 return s
 
-        class RefreshPort(UlpPort):
-            def refresh(self):
-                self.log.append(("refresh",))
-                self.fresh = True
-
-        for cls, ok in ((RefreshPort, True), (UlpPort, False)):
-            with self.subTest(cls.__name__):
-                port = cls(n=8)
-                adapter = et.TeacherAdapter(port, dict(POLICIES), split="train")
-                k, theta, obs = _start(adapter)
-                obs = adapter.step(torch.zeros(8, 7))
-                port.log.clear()
-                if ok:
-                    adapter.teacher(obs, k, theta)
-                    self.assertEqual(port.log[:2], [("refresh",), ("snapshot",)])
-                    self.assertEqual(adapter.stats["restore_static_max"]["tcp_pos"], 0.0)
-                else:
-                    with self.assertRaisesRegex(et.RestoreError, "tcp_pos"):
-                        adapter.teacher(obs, k, theta)
+        port = UlpPort(n=8)
+        adapter = et.TeacherAdapter(port, dict(POLICIES), split="train")
+        k, theta, obs = _start(adapter)
+        obs = adapter.step(torch.zeros(8, 7))
+        old_before = port.state()  # what the adapter used to compare against
+        port.log.clear()
+        adapter.teacher(obs, k, theta)
+        self.assertEqual(port.log[:2], [("snapshot",), ("restore",)])
+        self.assertEqual(port.log[-1], ("restore",))
+        self.assertEqual(adapter.stats["restore_static_max"]["tcp_pos"], 0.0)
+        self.assertEqual(
+            et.static_problems(et.static_errors(port.state(), old_before)),
+            ["tcp_pos 1.53e-05 > 1e-05"],
+        )
 
     def test_teacher_labels_the_current_state_and_the_episode_s_task_only(self):
         adapter, port = _adapter()
@@ -1472,9 +1471,6 @@ class IsaacPort(unittest.TestCase):
             self.assertTrue(torch.equal(hold[key], kept["hold"][key]), key)
         self.assertFalse(bool(hold["anchor"].any()))  # a restore does not re-anchor
         self.assertTrue(torch.equal(env.episode_length_buf, kept["steps"]))
-        self.assertEqual(env.refresh, ["write", "forward", ("update", 0.0)])
-        env.refresh.clear()
-        port.refresh()  # the public refresh = the same three calls, no physics step
         self.assertEqual(env.refresh, ["write", "forward", ("update", 0.0)])
         # the snapshot is a copy: stepping after it did not change what it holds
         port.apply(torch.zeros(4, 7))
