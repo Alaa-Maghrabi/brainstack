@@ -2521,7 +2521,10 @@ class RewardV2TermTest(unittest.TestCase):
     def test_constants_are_the_written_ones(self):
         self.assertEqual(lab.REWARD_TAG_V2, "handwritten-v2")
         self.assertEqual(lab.REWARD_TAG_V2B, "handwritten-v2b")
-        self.assertEqual(lab.REWARD_TAGS, ("handwritten", "handwritten-v2", "handwritten-v2b"))
+        self.assertEqual(
+            lab.REWARD_TAGS,
+            ("handwritten", "handwritten-v2", "handwritten-v2b", "handwritten-v2c"),
+        )
         self.assertEqual(
             lab.REWARD_V2,
             {
@@ -2538,7 +2541,11 @@ class RewardV2TermTest(unittest.TestCase):
         )
         self.assertEqual(
             lab.REWARD_V2_SPECS,
-            {"handwritten-v2": lab.REWARD_V2, "handwritten-v2b": lab.REWARD_V2B},
+            {
+                "handwritten-v2": lab.REWARD_V2,
+                "handwritten-v2b": lab.REWARD_V2B,
+                "handwritten-v2c": lab.REWARD_V2C,
+            },
         )
         self.assertEqual(lab.REWARD_TAG, "handwritten")  # the default did not move
 
@@ -2772,7 +2779,103 @@ class ReadmeLabelTest(unittest.TestCase):
                     pe.checkpoint_gate(cli_args(ckpt, off_axis=True, reward="handwritten-v2"))
 
 
+def v2c_rows(offsets, counter):
+    """`v2_rows` (object turned, as a tilt does) at training env step `counter`."""
+    env = v2_rows([(0.4, 0.3, 0.0)] * len(offsets), offsets)
+    env.common_step_counter = counter
+    return env
+
+
+class RewardV2cTermTest(unittest.TestCase):
+    """Variant 3, tilt only (D37): the displacement penalties ramp in from 0 by the env step
+    counter, and a linear displacement term keeps a gradient where tanh is saturated."""
+
+    SPEC = lab.REWARD_V2C["tilt"]
+
+    def test_constants_are_the_written_ones(self):
+        self.assertEqual(lab.REWARD_TAG_V2C, "handwritten-v2c")
+        self.assertEqual(
+            lab.REWARD_V2C,
+            {
+                "tilt": {
+                    "ramp_steps": 12_000,
+                    "drift": {"weight": -0.5, "std": 0.10},
+                    "drift_fine": {"weight": -0.5, "std": 0.02},
+                    "drift_linear": {"weight": -10.0},
+                }
+            },
+        )
+        self.assertNotIn("transport", lab.REWARD_V2C)  # transport keeps variant 1 (D36)
+        # the ramp ends at PPO iteration 500 of 1500 (24 env steps each): full weight for 2/3
+        self.assertEqual(self.SPEC["ramp_steps"], 500 * 24)
+        self.assertLess(self.SPEC["ramp_steps"], 1500 * 24 / 2)  # the D35 runs' 1500 iterations
+        # the two tanh terms are the reference's drift and variant 2's drift_fine
+        self.assertEqual(
+            self.SPEC["drift_fine"], {k: lab.REWARD_V2B["tilt"][k] for k in ("weight", "std")}
+        )
+
+    def test_ramp_is_zero_at_the_start_linear_then_one(self):
+        n = self.SPEC["ramp_steps"]
+        got = [rv2.ramp(s, n) for s in (-5, 0, 1, n // 4, n // 2, n - 1, n, n + 1, 3 * n)]
+        want = [0.0, 0.0, 1 / n, 0.25, 0.5, (n - 1) / n, 1.0, 1.0, 1.0]
+        np.testing.assert_allclose(got, want, atol=1e-12)
+        for bad in (0, -1):
+            with self.assertRaises(ValueError):
+                rv2.ramp(10, bad)
+
+    def test_ramped_tanh_terms_are_position_hold_times_the_ramp(self):
+        n = self.SPEC["ramp_steps"]
+        offsets = [(0, 0, 0), (0.01, 0, 0), (0, 0.32, 0.0), (0.1, -0.2, 0.25)]
+        for name in ("drift", "drift_fine"):
+            std = self.SPEC[name]["std"]
+            full = rv2.position_hold(v2c_rows(offsets, 0), std=std)
+            for counter, factor in ((0, 0.0), (n // 4, 0.25), (n, 1.0), (5 * n, 1.0)):
+                env = v2c_rows(offsets, counter)
+                got = rv2.position_hold_ramped(env, std=std, ramp_steps=n)
+                np.testing.assert_allclose(
+                    got, factor * full, atol=1e-12, err_msg=f"{name} {counter}"
+                )
+                self.assertEqual(env.asked, ["primitive"])
+
+    def test_linear_term_is_the_distance_does_not_saturate_and_ramps(self):
+        n = self.SPEC["ramp_steps"]
+        offsets = [(0, 0, 0), (0.03, 0, 0), (0, 0.3, 0), (0.12, -0.16, 0.0), (0.6, 0, 0.8)]
+        dist = np.array([0.0, 0.03, 0.3, 0.2, 1.0])
+        np.testing.assert_allclose(
+            rv2.displacement_ramped(v2c_rows(offsets, n), ramp_steps=n), dist, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            rv2.displacement_ramped(v2c_rows(offsets, n // 2), ramp_steps=n), dist / 2, atol=1e-12
+        )
+        self.assertTrue(np.all(rv2.displacement_ramped(v2c_rows(offsets, 0), ramp_steps=n) == 0))
+        # a tanh term barely changes between 0.3 m and 1 m; the linear one still triples
+        fine = rv2.position_hold(v2c_rows(offsets, n), std=self.SPEC["drift"]["std"])
+        self.assertLess(fine[4] - fine[2], 0.01)
+
+    def test_penalty_sizes_at_full_weight(self):
+        """At the stuck pose of variant 2's worst episodes (0.32 m) the linear term costs more
+        than both saturated tanh terms together; at the 25 mm p95 limit it costs a quarter of
+        `holding` (1.0 per step)."""
+        w = self.SPEC["drift_linear"]["weight"]
+        saturated = abs(self.SPEC["drift"]["weight"]) + abs(self.SPEC["drift_fine"]["weight"])
+        self.assertGreater(abs(w) * 0.32, 3 * saturated)
+        self.assertAlmostEqual(abs(w) * 0.025, 0.25)
+        self.assertLess(w, 0)
+        for name in ("drift", "drift_fine"):
+            self.assertLess(self.SPEC[name]["weight"], 0)
+
+
 class TrainRewardFlagTest(unittest.TestCase):
+    def test_variant_3_is_tilt_only(self):
+        tilt = ["--task", lab.TILT_TASK, "--reward", "handwritten-v2c"]
+        self.assertIsNone(primitive_train.check_argv(tilt))
+        why = primitive_train.check_argv(["--task", lab.TRANSPORT_TASK, "--reward=handwritten-v2c"])
+        self.assertIn("no transport variant", why)
+        for tag in ("handwritten", "handwritten-v2", "handwritten-v2b"):
+            self.assertIsNone(
+                primitive_train.check_argv(["--task", lab.TRANSPORT_TASK, "--reward", tag])
+            )
+
     def test_reward_is_one_of_the_hand_written_tags(self):
         ok = ["--task", lab.TILT_TASK, "--headless"]
         self.assertIsNone(primitive_train.check_argv(ok + ["--reward", "handwritten"]))
@@ -2894,6 +2997,14 @@ class TrackV2Test(unittest.TestCase):
             fake_v2_train_log(), ev.replace('"error_median": 0.', '"error_median": null, "x": 0.')
         )
         self.assertNotIn("error_median=None", " ".join(argv))
+
+    def test_variant_3_logs_its_ramp_and_terms_to_the_v2_experiment(self):
+        tag = "handwritten-v2c"
+        argv = self.track(fake_v2_train_log(tag), fake_eval_log(reward=tag))
+        self.assertEqual(argv[argv.index("--experiment") + 1], "synergy/w1/franka-tilt-ref-v2")
+        self.assertEqual(argv[argv.index("--run-name") + 1], f"{tag}-ppo-seed42-t_x")
+        spec = [a for a in argv if a.startswith("reward_added_to_reference=")]
+        self.assertEqual(json.loads(spec[0].split("=", 1)[1]), lab.REWARD_V2C["tilt"])
 
     def test_variant_2_logs_its_own_weights_to_the_v2_experiment(self):
         tag = "handwritten-v2b"
@@ -3140,9 +3251,76 @@ class RewardV2CfgTest(unittest.TestCase):
             for tag in (lab.REWARD_TAG_V2, lab.REWARD_TAG_V2B):
                 primitive_envs.select_reward(tag)
                 cls.variants[tag] = {p: primitive_envs.ENV_CFGS[p]() for p in pe.PRIMITIVES}
+            primitive_envs.select_reward(lab.REWARD_TAG_V2C)
+            cls.v2c_tilt = primitive_envs.ENV_CFGS["tilt"]()
+            try:
+                primitive_envs.ENV_CFGS["transport"]()
+                cls.v2c_transport_error = None
+            except KeyError as exc:
+                cls.v2c_transport_error = exc
         finally:
             primitive_envs.select_reward(lab.REWARD_TAG)
         cls.v2 = cls.variants[lab.REWARD_TAG_V2]
+
+    def test_v2c_is_tilt_only_with_ramped_drift_terms_and_a_linear_one(self):
+        self.assertIsInstance(self.v2c_transport_error, KeyError)  # no transport variant 3
+        spec = lab.REWARD_V2C["tilt"]
+        ref, v2c = self.terms(self.ref["tilt"].rewards), self.terms(self.v2c_tilt.rewards)
+        self.assertEqual(set(v2c) - set(ref), {"drift_fine", "drift_linear"})
+        self.assertEqual(set(ref) - set(v2c), set())
+        for key, term in ref.items():  # every reference term but drift: unchanged
+            if key != "drift":
+                self.assertEqual(
+                    (v2c[key].func, v2c[key].weight, v2c[key].params),
+                    (term.func, term.weight, term.params),
+                    key,
+                )
+        ramp = {"ramp_steps": 12_000, "command_name": "primitive"}
+        for name, std in (("drift", 0.10), ("drift_fine", 0.02)):
+            self.assertEqual(v2c[name].func, "primitive_reward_v2:position_hold_ramped")
+            self.assertEqual(v2c[name].weight, spec[name]["weight"])
+            self.assertEqual(v2c[name].params, {"std": std, **ramp})
+        # drift keeps the reference's weight and std, only ramped
+        self.assertEqual((v2c["drift"].weight, ref["drift"].weight), (-0.5, -0.5))
+        self.assertEqual(ref["drift"].params["std"], 0.10)
+        self.assertEqual(v2c["drift_linear"].func, "primitive_reward_v2:displacement_ramped")
+        self.assertEqual((v2c["drift_linear"].weight, v2c["drift_linear"].params), (-10.0, ramp))
+        self.assertEqual(self.v2c_tilt.reward_tag, "handwritten-v2c")
+        doc = type(self.v2c_tilt.rewards).__doc__
+        self.assertIn("reward=handwritten-v2c`", doc)
+        self.assertIn("never Eureka or H3 evidence", doc)
+        for part in ("actions", "observations", "events", "terminations", "commands", "scene"):
+            self.assertEqual(
+                getattr(self.v2c_tilt, part).to_dict(),
+                getattr(self.ref["tilt"], part).to_dict(),
+                part,
+            )
+        self.assertEqual(self.v2c_tilt.episode_length_s, self.ref["tilt"].episode_length_s)
+        self.assertEqual(self.v2c_tilt.decimation, self.ref["tilt"].decimation)
+
+    @unittest.skipUnless(HAVE_TORCH, "needs torch")
+    def test_v2c_configured_terms_ramp_on_the_env_step_counter(self):
+        import importlib
+
+        env = v2_rows([(0, 0, 0), (0.0, 0.3, 0.0)], [(0, 0, 0), (0.0, 0.32, 0.0)])
+        data, term = env.scene["object"].data, env.term
+        for holder, names in ((data, ("root_pos_w", "root_quat_w")),
+                              (term, ("ref_obj_pos_w", "ref_obj_quat_w"))):  # fmt: skip
+            for name in names:
+                setattr(holder, name, torch.tensor(getattr(holder, name), dtype=torch.float64))
+        want = {"drift": -0.5 * math.tanh(3.2), "drift_fine": -0.5 * math.tanh(16.0),
+                "drift_linear": -10.0 * 0.32}  # fmt: skip
+        for name, full in want.items():
+            cfg = getattr(self.v2c_tilt.rewards, name)
+            module, func = cfg.func.split(":")
+            fn = getattr(importlib.import_module(module), func)
+            for counter, factor in ((0, 0.0), (3_000, 0.25), (12_000, 1.0), (36_000, 1.0)):
+                env.common_step_counter = counter
+                value = cfg.weight * fn(env, **cfg.params)
+                self.assertAlmostEqual(float(value[0]), 0.0, places=9)
+                self.assertAlmostEqual(
+                    float(value[1]), factor * full, places=6, msg=(name, counter)
+                )
 
     @staticmethod
     def terms(rewards) -> dict:

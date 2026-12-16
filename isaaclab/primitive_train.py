@@ -63,6 +63,9 @@ def check_argv(argv: list[str]) -> str | None:
     reward = cli_value(argv, "--reward")
     if reward is not None and reward not in lab.REWARD_TAGS:
         return f"--reward must be one of {list(lab.REWARD_TAGS)}, got {reward!r}"
+    primitive = {v: k for k, v in lab.TASKS.items()}[task]
+    if reward in lab.REWARD_V2_SPECS and primitive not in lab.REWARD_V2_SPECS[reward]:
+        return f"--reward {reward} has no {primitive} variant (DECISIONS.md D37: tilt only)"
     return None
 
 

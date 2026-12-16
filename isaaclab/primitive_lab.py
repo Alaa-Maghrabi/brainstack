@@ -49,8 +49,32 @@ REWARD_V2B = {
     "transport": {"term": "orientation_hold", "weight": -2.0, "std": 0.15},
     "tilt": {"term": "drift_fine", "weight": -0.5, "std": 0.02},
 }
-REWARD_TAGS = (REWARD_TAG, REWARD_TAG_V2, REWARD_TAG_V2B)
-REWARD_V2_SPECS = {REWARD_TAG_V2: REWARD_V2, REWARD_TAG_V2B: REWARD_V2B}
+# Variant 3, TILT ONLY (DECISIONS.md D37, Alaa's answer of 2026-12-16), written after the
+# per-step diagnostic of the kept tilt variant 2 and before its own run. Cause found: every
+# episode swings the object ~0.2 m in its first steps; for tilt axes near -y the policy stays
+# in a lifted arm configuration ~0.32 m from the start, where both tanh drift terms are
+# saturated (no gradient back), while the angle-tracking terms pay ~10x more per step.
+# Change: (a) the displacement penalties are RAMPED from 0 to full weight over the first
+# `ramp_steps` env steps (`common_step_counter`; 12,000 = PPO iterations 0-500 of 1,500 at 24
+# steps each), so PPO learns to hold and tilt before it is penalised for moving; (b) a LINEAR
+# displacement term (weight per metre, no saturation) keeps a gradient at any distance.
+# `drift` is the reference's term (-0.5, std 0.10 m), `drift_fine` is variant 2's (-0.5,
+# std 0.02 m); both are ramped here. No transport entry: transport keeps variant 1 (D36).
+REWARD_TAG_V2C = "handwritten-v2c"
+REWARD_V2C = {
+    "tilt": {
+        "ramp_steps": 12_000,
+        "drift": {"weight": -0.5, "std": 0.10},
+        "drift_fine": {"weight": -0.5, "std": 0.02},
+        "drift_linear": {"weight": -10.0},
+    },
+}
+REWARD_TAGS = (REWARD_TAG, REWARD_TAG_V2, REWARD_TAG_V2B, REWARD_TAG_V2C)
+REWARD_V2_SPECS = {
+    REWARD_TAG_V2: REWARD_V2,
+    REWARD_TAG_V2B: REWARD_V2B,
+    REWARD_TAG_V2C: REWARD_V2C,
+}
 
 # ---------------------------------------------------------------- the action
 # PLAN.md 4.2: [dx dy dz (m) | rx ry rz (rotation vector, rad) | gripper in [0, 1]], the delta

@@ -314,6 +314,31 @@ class TiltRewardsV2bCfg(TiltRewardsCfg):
     drift_fine = _v2_term("tilt", "position_hold", lab.REWARD_TAG_V2B)
 
 
+def _v2c_tilt_term(name: str) -> RewTerm:
+    spec = lab.REWARD_V2C["tilt"]
+    term = spec[name]
+    params = {"ramp_steps": spec["ramp_steps"], "command_name": COMMAND}
+    if "std" in term:
+        return RewTerm(
+            func=f"{MDP_V2}:position_hold_ramped",
+            weight=term["weight"],
+            params={"std": term["std"], **params},
+        )
+    return RewTerm(func=f"{MDP_V2}:displacement_ramped", weight=term["weight"], params=params)
+
+
+@configclass
+class TiltRewardsV2cCfg(TiltRewardsCfg):
+    """Hand-written reward v2, variant 3, tilt only, `reward=handwritten-v2c` (DECISIONS.md
+    D19: a reference and a backup teacher, never Eureka or H3 evidence; D37): the reference's
+    `drift` and variant 2's `drift_fine` ramped in from 0 over training, plus a ramped linear
+    displacement term (`lab.REWARD_V2C`)."""
+
+    drift = _v2c_tilt_term("drift")
+    drift_fine = _v2c_tilt_term("drift_fine")
+    drift_linear = _v2c_tilt_term("drift_linear")
+
+
 REWARD_CFGS = {
     "transport": {
         lab.REWARD_TAG: TransportRewardsCfg,
@@ -324,6 +349,7 @@ REWARD_CFGS = {
         lab.REWARD_TAG: TiltRewardsCfg,
         lab.REWARD_TAG_V2: TiltRewardsV2Cfg,
         lab.REWARD_TAG_V2B: TiltRewardsV2bCfg,
+        lab.REWARD_TAG_V2C: TiltRewardsV2cCfg,
     },
 }
 _reward_tag = lab.REWARD_TAG

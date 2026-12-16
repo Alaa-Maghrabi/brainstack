@@ -14,6 +14,10 @@ Both are penalties (negative weight in the config), 0 at the start pose, tanh(1)
 never above 1. The start pose is the command term's copy (`ref_obj_quat_w`, `ref_obj_pos_w`),
 the one the scorer and the off-axis diagnostic measure from, in the world frame.
 
+Variant 3 (`handwritten-v2c`, tilt only, DECISIONS.md D37) ramps the displacement penalties in
+over training (`ramp`, by the env's `common_step_counter`) and adds a linear, non-saturating
+displacement term (`displacement_ramped`).
+
 No Isaac Lab import: the config names these by string (`"primitive_reward_v2:<name>"`) and
 they read the env by attribute only, so the offline tests call them on a fake env with numpy
 or torch arrays. Weights and scales are in `primitive_lab.py` (`REWARD_V2`).
@@ -74,9 +78,32 @@ def orientation_hold(env, std: float, command_name: str = COMMAND):
     return saturating(rotation_from_start(_t(_object(env).root_quat_w), term.ref_obj_quat_w), std)
 
 
+def _displacement(env, command_name: str):
+    term = env.command_manager.get_term(command_name)
+    return displacement_from_start(_t(_object(env).root_pos_w)[:, :3], term.ref_obj_pos_w)
+
+
 def position_hold(env, std: float, command_name: str = COMMAND):
     """tanh(|object - where it started| / std): a tilt is not a transport."""
-    term = env.command_manager.get_term(command_name)
-    return saturating(
-        displacement_from_start(_t(_object(env).root_pos_w)[:, :3], term.ref_obj_pos_w), std
-    )
+    return saturating(_displacement(env, command_name), std)
+
+
+# ---------------------------------------------- variant 3 (handwritten-v2c, tilt, D37)
+def ramp(step, ramp_steps: int) -> float:
+    """Training curriculum factor: 0 at env step 0, rising linearly to 1 at `ramp_steps`,
+    1 after. `step` is the env's `common_step_counter` (one per vectorised env step)."""
+    if not ramp_steps > 0:
+        raise ValueError(f"ramp_steps must be positive, got {ramp_steps}")
+    return min(max(float(step) / ramp_steps, 0.0), 1.0)
+
+
+def position_hold_ramped(env, std: float, ramp_steps: int, command_name: str = COMMAND):
+    """`position_hold` times `ramp(common_step_counter)`: the same tanh drift penalty, brought
+    in gradually over training (std 0.10 = the reference's `drift`, 0.02 = `drift_fine`)."""
+    return ramp(env.common_step_counter, ramp_steps) * position_hold(env, std, command_name)
+
+
+def displacement_ramped(env, ramp_steps: int, command_name: str = COMMAND):
+    """|object - where it started| in metres, linear (no saturation: the gradient back is the
+    same at 0.3 m as at 3 cm), times `ramp(common_step_counter)`."""
+    return ramp(env.common_step_counter, ramp_steps) * _displacement(env, command_name)
