@@ -890,6 +890,44 @@ class Adapter(unittest.TestCase):
         axis = theta[~transport][:, off : off + 2]
         np.testing.assert_allclose(chunk[~transport][:, 0, 3:5], 0.1 * axis, atol=1e-6)
 
+    def test_reset_command_is_no_motion_with_the_gripper_closed(self):
+        # pinned as values: a gripper of 0 here would mean "open" on the first observation
+        self.assertEqual(ob.RESET_COMMAND, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0))
+        adapter, _port = _adapter(n=4)
+        _k, _theta, obs = _start(adapter)
+        np.testing.assert_array_equal(
+            ob.split(obs)["last_command"], np.tile([0, 0, 0, 0, 0, 0, 1.0], (4, 1))
+        )
+
+    def test_the_teacher_input_carries_the_last_raw_action_not_the_command(self):
+        # after step(cmd) the teachers see the env's RAW action of that step (to_raw(cmd)) in
+        # their last 7 values, as in training; right after a reset they see zeros
+        seen = []
+
+        def spy(name):
+            def policy(inp):
+                seen.append(inp.clone())
+                return POLICIES[name](inp)
+
+            return policy
+
+        port = FakePort(n=6)
+        adapter = et.TeacherAdapter(port, {n: spy(n) for n in POLICIES}, split="train")
+        k, theta, obs = _start(adapter)
+        adapter.teacher(obs, k, theta)
+        n_first = len(set(adapter._k_names))  # one call per primitive present at each step
+        for inp in seen[:n_first]:
+            self.assertEqual(float(inp[:, 41:48].abs().max()), 0.0)
+        cmd = torch.tensor([[0.02, -0.01, 0.03, 0.1, -0.05, 0.02, 1.0]]).repeat(6, 1)
+        obs = adapter.step(cmd)
+        seen.clear()
+        adapter.teacher(obs, k, theta)
+        want = et.to_raw(cmd)
+        self.assertFalse(torch.allclose(want[:, :6], cmd[:, :6]))  # raw and command differ
+        # the first policy call(s) of the chunk read the state after step(cmd)
+        for inp in seen[:n_first]:
+            torch.testing.assert_close(inp[:, 41:48], want[: inp.shape[0]])
+
     def test_chunk_steps_are_in_execution_order(self):
         adapter, port = _adapter(n=16)
         k, theta, obs = _start(adapter, seed=6)

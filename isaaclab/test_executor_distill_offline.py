@@ -168,14 +168,17 @@ class Paired(unittest.TestCase):
 COMMIT = "abcdef123456"
 
 
-def _write_run(root: Path, *, student_over=None, teacher_over=None, distill_over=None):
-    """A fake store: distill.json, student and teacher summaries with their .npz."""
+def _write_run(
+    root: Path, *, student_over=None, teacher_over=None, distill_over=None, commit=COMMIT
+):
+    """A fake store: distill.json, student and teacher summaries with their .npz, every file
+    stamped with `commit`."""
     d = root / "isaaclab/executor/distill/run1"
     d.mkdir(parents=True)
     tdir = root / "teachers"
     tdir.mkdir()
     distill = {
-        "git_commit": COMMIT, "checkpoint_sha256": "e" * 64, "split": "train",
+        "git_commit": commit, "checkpoint_sha256": "e" * 64, "split": "train",
         "seeds": [0, 9], "env_seed": 0, "task": lab.TASKS["transport"], "clip_actions": None,
         "obs_version": "priv-v1", "rows": [10, 20], "losses": [0.5, 0.2], "dagger_s": 12.0,
         "dagger": {"seed": 0}, "adapter": {"not_held_rows": 3},
@@ -193,7 +196,7 @@ def _write_run(root: Path, *, student_over=None, teacher_over=None, distill_over
             npz = folder / f"{who}_{prim}.npz"
             pe.save_per_episode(str(npz), cols)
             summ = {
-                "split": "val", "git_commit": COMMIT, "primitive": prim, "seed": 1000000,
+                "split": "val", "git_commit": commit, "primitive": prim, "seed": 1000000,
                 "episodes": 3, "scored_at_step": 249,
                 "off_axis_run": {"per_episode_file": "/checkpoints/" + str(npz.relative_to(root))},
             }  # fmt: skip
@@ -248,20 +251,32 @@ class Track(unittest.TestCase):
         self.assertEqual(pairs["transport"]["table"]["both"], 2)
 
     def test_refusals(self):
+        # each case names the reason it must be refused for, so it cannot pass on another check
         cases = {
-            "dirty": dict(distill_over={"git_commit": COMMIT + "-dirty"}),
-            "another commit": dict(student_over={"tilt": {"git_commit": "0" * 12}}),
-            "teacher hash": dict(teacher_over={"transport": {"checkpoint_sha256": "0" * 64}}),
-            "teacher reward": dict(teacher_over={"tilt": {"reward": "handwritten"}}),
-            "split": dict(student_over={"transport": {"split": "train"}}),
-            "another executor": dict(student_over={"tilt": {"checkpoint_sha256": "f" * 64}}),
-            "seed": dict(teacher_over={"tilt": {"seed": 1000001}}),
-        }
-        for name, over in cases.items():
+            "dirty, every file": (dict(commit=COMMIT + "-dirty"), "-dirty"),
+            "unknown commit": (dict(commit="unknown"), "unknown"),
+            "dirty distill only": (dict(distill_over={"git_commit": COMMIT + "-dirty"}), "-dirty"),
+            "another commit": (dict(student_over={"tilt": {"git_commit": "0" * 12}}), "commit"),
+            "teacher hash": (dict(teacher_over={"transport": {"checkpoint_sha256": "0" * 64}}), "README row"),
+            "teacher reward": (dict(teacher_over={"tilt": {"reward": "handwritten"}}), "reward"),
+            "another executor": (dict(student_over={"tilt": {"checkpoint_sha256": "f" * 64}}), "another executor"),
+            "seed": (dict(teacher_over={"tilt": {"seed": 1000001}}), "seeds"),
+        }  # fmt: skip
+        for split in ("train", "calib", "test_id", "test_compound"):
+            cases[f"student split {split}"] = (
+                dict(student_over={"transport": {"split": split}}),
+                "not val",
+            )
+            cases[f"teacher split {split}"] = (
+                dict(teacher_over={"tilt": {"split": split}}),
+                "not val",
+            )
+        for name, (over, why) in cases.items():
             with self.subTest(name):
                 rc, out, pairs = self.run_track(**over)
                 self.assertEqual(rc, 2, out)
                 self.assertIn("EXECUTOR_TRACK_REFUSED", out)
+                self.assertIn(why, out)
                 self.assertIsNone(pairs)
 
 
@@ -451,13 +466,25 @@ class Policy(unittest.TestCase):
         before = pol.chunk.clone()
         dones = torch.tensor([False, True, False, False, True, False])
         pol.reset(dones)
-        torch.testing.assert_close(pol.last_command[1], torch.tensor(et.observation.RESET_COMMAND))
+        # after a reset: no motion and the gripper CLOSED (1), as written, not read from the module
+        closed = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+        torch.testing.assert_close(pol.last_command[1], closed)
+        torch.testing.assert_close(pol.last_command[4], closed)
+        self.assertNotEqual(float(pol.last_command[0, 6]), -1.0)  # untouched rows keep theirs
         self.assertEqual(pol.stats["resets"], 2)
         pol(None)
         self.assertEqual(pol.stats["chunks"], 6 + 2)
         same = [torch.equal(pol.chunk[i], before[i]) for i in range(6)]
         self.assertEqual(same, [True, False, True, True, False, True])
         self.assertEqual(pol.pos.tolist(), [4, 1, 4, 4, 1, 4])
+
+    def test_the_first_observation_has_no_motion_and_the_gripper_closed(self):
+        net = _small_net()
+        pol = dl.ExecutorPolicy(net, self.port, self.term, "tilt")
+        closed = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+        torch.testing.assert_close(pol.last_command, closed.repeat(6, 1))
+        last = et.observation.split(pol.observe())["last_command"]
+        torch.testing.assert_close(torch.as_tensor(last), closed.repeat(6, 1))
 
     def test_execute_steps_and_clip(self):
         net = _small_net()
