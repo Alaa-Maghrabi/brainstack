@@ -46,7 +46,7 @@ baseline a teacher's numbers are read against. The summary carries ``policy = ho
 null checkpoint and ``reward = none``; the score itself is expected to be 0.
 
 OPT-IN, ``--arm-term generator`` (hold-still only, t_b178938a): the same baseline with the env's
-arm term swapped for the one the Synergy task generator drives (``synergy/franka_adapter.py``
+arm term swapped for the one the Synergy task generator drove until D39 (``synergy/franka_adapter.py``
 ``select_ik_term(..., "corrected")`` = ``ik_actions.TcpDifferentialIKAction``, Isaac Lab's
 relative mode: the delta is added to the pose MEASURED each step, no held target, D34(b)).
 The built term's class is checked exactly; the summary's ``off_axis_run.arm_term`` names it.
@@ -763,7 +763,7 @@ READBACK_TOL = 1e-6  # m or rad: processed action vs raw x scale, bounded (float
 HOLD_STILL = "hold-still"  # the summary's ``policy`` field of the baseline (no checkpoint)
 NO_REWARD = "none"  # its ``reward`` field: no policy, so no reward trained it
 ARM_TERMS = ("primitive", "generator")  # --arm-term: the env's own (D34) or the generator's
-GENERATOR_IK_TERM = "corrected"  # synergy/franka_adapter.DEFAULT_IK_TERM: what the generator runs
+GENERATOR_IK_TERM = "corrected"  # the generator's term until D39 (it now defaults to "held" = D34)
 
 
 def arm_term(args) -> str:
@@ -1008,7 +1008,7 @@ def _parse():
         "--arm-term",
         default="primitive",
         choices=ARM_TERMS,
-        help="hold-still only: 'generator' swaps in the Synergy generator's arm term "
+        help="hold-still only: 'generator' swaps in the Synergy generator's pre-D39 arm term "
         "(ik_actions.TcpDifferentialIKAction, relative to the measured pose) for the env's own",
     )
     parser.add_argument("--episodes", type=int, default=4096)

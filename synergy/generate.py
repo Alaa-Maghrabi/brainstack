@@ -3,7 +3,7 @@
     isaaclab.sh -p synergy/generate.py --headless --split train --episodes 8
         [--first 0] [--instance-index 0] [--failure-fraction 0.5] [--max-steps 600]
         [--name p0sample] [--datasets-root /data] [--prereg none] [--git-commit SHA]
-        [--ik-term corrected|stock] [--hold-loss-steps N] [--overwrite]
+        [--ik-term held|corrected|stock] [--hold-loss-steps N] [--overwrite]
         [--manifest [--shard-size 50] [--families a,b] [--max-shards 0]]
 
 Writes (container paths; /data = $NAS_DATASETS = /mnt/nas/datasets/brainstack):
@@ -65,9 +65,10 @@ def _parse():
     p.add_argument("--datasets-root", default="/data")
     p.add_argument("--prereg", default="none")
     p.add_argument("--git-commit", default="unknown")
-    p.add_argument("--ik-term", default="corrected", choices=("corrected", "stock"),
-                   help="arm action term: the corrected differential IK (default, D29) or Isaac Lab's "
-                        "stock one (paired comparisons only)")
+    p.add_argument("--ik-term", default="held", choices=("held", "corrected", "stock"),
+                   help="arm action term: the corrected differential IK holding its commanded target "
+                        "(default, D34/D39), the same without the held target (pre-D39, D29) or Isaac "
+                        "Lab's stock one (paired comparisons only)")
     p.add_argument("--hold-loss-steps", type=int, default=generator.HOLD_LOSS_STEPS,
                    help="consecutive not-held steps that start a recovery lift (default: the D30 constant; "
                         "another value is for measuring it, recorded in every episode's metadata)")

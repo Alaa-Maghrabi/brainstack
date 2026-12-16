@@ -3327,7 +3327,7 @@ class GeneratorArmTermCfgTest(unittest.TestCase):
         for p in pe.PRIMITIVES:
             ref, cfg = primitive_envs.ENV_CFGS[p](), primitive_envs.ENV_CFGS[p]()
             want = pe.use_generator_arm_term(cfg)
-            self.assertEqual(want, franka_adapter.IK_TERMS[franka_adapter.DEFAULT_IK_TERM][1])
+            self.assertEqual(want, franka_adapter.IK_TERMS["corrected"][1])  # pre-D39 default
             self.assertEqual(want, "ik_actions.TcpDifferentialIKAction")
             self.assertEqual(str(cfg.actions.arm_action.class_type),
                              "ik_actions:TcpDifferentialIKAction")  # fmt: skip

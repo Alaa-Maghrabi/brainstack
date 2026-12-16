@@ -889,10 +889,30 @@ class AdapterTermTest(unittest.TestCase):
         franka_adapter.configure(cfg, 0.8, 10.0, **kw)
         return franka_adapter, cfg, before
 
-    def test_default_is_the_shared_corrected_term_and_nothing_else_moves(self):
-        import ik_actions
+    def test_default_is_the_held_target_term_and_nothing_else_moves(self):
+        # D39 (t_b178938a): the D34 term, with the stock scene's offset, scale, DLS and
+        # controller, plus the D20 bound its config carries
+        import primitive_lab
+        import primitive_mdp
 
         fa, cfg, before = self.cfg()
+        arm = cfg.actions.arm_action
+        self.assertTrue(callable(arm.class_type))
+        self.assertIs(_resolve(arm.class_type), primitive_mdp.TcpDeltaPoseAction)
+        cls = primitive_mdp.TcpDeltaPoseAction
+        self.assertEqual(f"{cls.__module__}.{cls.__qualname__}", fa.IK_TERMS["held"][1])
+        self.assertEqual(fa.DEFAULT_IK_TERM, "held")
+        after = arm.to_dict()
+        self.assertEqual(tuple(after.pop("max_delta")), tuple(primitive_lab.ARM_MAX_DELTA))
+        before.pop("class_type"), after.pop("class_type")
+        self.assertEqual(after, before)
+        self.assertEqual((tuple(arm.body_offset.pos), arm.scale), ((0.0, 0.0, 0.107), fa.IK_SCALE))
+        self.assertTrue(arm.controller.use_relative_mode)
+
+    def test_corrected_is_the_shared_corrected_term_and_nothing_else_moves(self):
+        import ik_actions
+
+        fa, cfg, before = self.cfg(ik_term="corrected")
         arm = cfg.actions.arm_action
         self.assertTrue(callable(arm.class_type))
         self.assertIs(_resolve(arm.class_type), ik_actions.TcpDifferentialIKAction)
@@ -947,7 +967,13 @@ class AdapterTermTest(unittest.TestCase):
             u.action_manager = type("A", (), {"get_term": lambda self, name: term})()
             return type("E", (), {"unwrapped": u})()
 
-        a = fa.FrankaLiftAdapter(fake_env(ik_actions.TcpDifferentialIKAction), 0.8)
+        import primitive_mdp
+
+        a = fa.FrankaLiftAdapter(fake_env(primitive_mdp.TcpDeltaPoseAction), 0.8)
+        self.assertEqual((a.ik_term, a.ik_term_class), ("held", "primitive_mdp.TcpDeltaPoseAction"))
+        a = fa.FrankaLiftAdapter(
+            fake_env(ik_actions.TcpDifferentialIKAction), 0.8, ik_term="corrected"
+        )
         self.assertEqual(
             (a.ik_term, a.ik_term_class), ("corrected", "ik_actions.TcpDifferentialIKAction")
         )
@@ -955,15 +981,128 @@ class AdapterTermTest(unittest.TestCase):
             fa.FrankaLiftAdapter(fake_env(Stock), 0.8, ik_term="stock").ik_term_class,
             fa.IK_TERMS["stock"][1],
         )
-        import primitive_mdp
-
         for cls, term in (
             (Stock, "corrected"),
             (ik_actions.TcpDifferentialIKAction, "stock"),
             (primitive_mdp.TcpDeltaPoseAction, "corrected"),
+            (ik_actions.TcpDifferentialIKAction, "held"),
+            (Stock, "held"),
         ):
             with self.assertRaises(RuntimeError):
                 fa.FrankaLiftAdapter(fake_env(cls), 0.8, ik_term=term)
+
+
+@unittest.skipUnless(HAVE_ISAACLAB, "isaaclab not importable (host) — runs in brainstack-isaaclab")
+class AdapterContractActionTest(unittest.TestCase):
+    """D39 (t_b178938a): `FrankaLiftAdapter.contract_action` on the REAL held-target term
+    (`primitive_mdp.TcpDeltaPoseAction` with Isaac Lab's own DifferentialIKController, the
+    generator's scale 0.5) over a stand-in for the pose readings that sags each step: the
+    expert's offset from the MEASURED pose reaches the same goal as before D39, the row is
+    what the term applies (bounded), a re-anchoring term gets the offset unchanged, and the
+    pre-D39 terms are not touched."""
+
+    SAG = np.array([0.4e-3, -0.2e-3, -1.3e-4])  # m per step (D33 creep)
+    TILT = np.array([0.0, 1.0e-3, 0.0])  # rad per step
+
+    def setUp(self):
+        import torch
+        from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
+
+        import primitive_lab
+        import primitive_mdp
+
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        from synergy import franka_adapter as fa
+        from synergy import primitives
+
+        self.torch, self.fa, self.pr, self.lab = torch, fa, primitives, primitive_lab
+        cls = primitive_mdp.TcpDeltaPoseAction
+        term = cls.__new__(cls)  # no env: what __init__ builds, by hand (as HeldTargetTest)
+        term._raw_actions = torch.zeros(1, 6)
+        term._processed_actions = torch.zeros(1, 6)
+        term._scale = torch.tensor(fa.IK_SCALE)
+        term._max_delta = torch.tensor(primitive_lab.ARM_MAX_DELTA).expand(1, 6)
+        term._ik_controller = DifferentialIKController(
+            DifferentialIKControllerCfg(
+                command_type="pose", use_relative_mode=True, ik_method="dls"
+            ),
+            1,
+            "cpu",
+        )
+        term._init_hold(1, "cpu")
+        self.pos = np.array([0.45, 0.02, 0.40])
+        self.quat = primitives.quat_from_rotvec(np.array([3.0, 0.2, 0.0]))
+        measured = lambda: (  # noqa: E731
+            torch.tensor(self.pos[None], dtype=torch.float32),
+            torch.tensor(self.quat[None], dtype=torch.float32),
+        )
+        term._fresh_frame_pose = measured
+        term._compute_frame_pose = measured  # after a physics step the cache is current
+        self.term = term
+        ad = object.__new__(fa.FrankaLiftAdapter)
+        ad.torch, ad.dev, ad.ik_term = torch, "cpu", "held"
+        ad.u = type("U", (), {})()
+        ad.u.action_manager = type("A", (), {"get_term": lambda s, name: term})()
+        self.ad = ad
+
+    def send(self, action):
+        """What `_step_env` does with the arm part: / 0.5 into the term (x 0.5, bounded)."""
+        a = np.asarray(action, dtype=np.float32)
+        self.term.process_actions(self.torch.tensor(a[None, :6] / self.fa.IK_SCALE))
+        self.pos = self.pos + self.SAG
+        self.quat = self.pr.quat_mul(self.pr.quat_from_rotvec(self.TILT), self.quat)
+
+    def target(self):
+        c = self.term._ik_controller
+        return c.ee_pos_des.numpy()[0].astype(float), c.ee_quat_des.numpy()[0].astype(float)
+
+    def same_rotation(self, q1, q2, atol=1e-4):
+        self.assertGreater(abs(float(np.dot(q1, q2))), 1.0 - atol)
+
+    def test_an_expert_offset_reaches_the_measured_pose_plus_the_offset(self):
+        for _ in range(40):
+            self.send(np.zeros(7))  # the term's own zero: anchors, then holds
+        lead = np.linalg.norm(self.target()[0] - self.pos)
+        self.assertGreater(lead, 5e-3)  # the arm sagged > 5 mm under the held target
+        offset = np.array([0.02, -0.01, 0.005, 0.03, -0.05, 0.1, 1.0], dtype=np.float32)
+        meas_pos, meas_quat = self.pos.copy(), self.quat.copy()
+        row = self.ad.contract_action(offset)
+        self.assertEqual(row[6], 1.0)  # the gripper is not touched
+        self.assertGreater(float(np.abs(row[:3] - offset[:3]).max()), 5e-3)  # not the raw offset
+        self.send(row)
+        pos, quat = self.target()
+        np.testing.assert_allclose(pos, meas_pos + offset[:3], atol=1e-5)
+        goal = self.pr.quat_mul(self.pr.quat_from_rotvec(offset[3:6].astype(float)), meas_quat)
+        self.same_rotation(quat, goal)
+
+    def test_a_zero_contract_action_holds_and_a_zero_offset_retargets_the_measured_pose(self):
+        self.send(self.ad.contract_action(np.zeros(7)))
+        anchor = self.target()[0]
+        for _ in range(30):
+            self.send(np.zeros(7))  # the term's own zero: held
+        np.testing.assert_allclose(self.target()[0], anchor, atol=1e-6)
+        meas = self.pos.copy()
+        self.send(self.ad.contract_action(np.zeros(7)))  # an expert's "stay where you are"
+        np.testing.assert_allclose(self.target()[0], meas, atol=1e-5)
+
+    def test_a_reanchoring_term_gets_the_offset_unchanged_and_the_bound_holds(self):
+        offset = np.array([0.01, 0.0, -0.02, 0.0, 0.1, 0.0, 0.0], dtype=np.float32)
+        self.assertTrue(bool(self.term._anchor.all()))
+        np.testing.assert_array_equal(self.ad.contract_action(offset), offset)
+        self.send(offset)
+        big = np.array([1.0, -1.0, 0.0, 0.0, 0.0, 2.0, 0.0], dtype=np.float32)
+        row = self.ad.contract_action(big)
+        bound = np.asarray(self.lab.ARM_MAX_DELTA, dtype=np.float32)
+        self.assertTrue(np.all(np.abs(row[:6]) <= bound + 1e-7))
+        self.assertEqual((row[0], row[1], row[5]), (bound[0], -bound[1], bound[5]))
+
+    def test_the_pre_d39_terms_are_not_touched(self):
+        offset = np.array([0.01, 0.0, -0.02, 0.0, 0.1, 0.0, 1.0], dtype=np.float32)
+        for term in ("corrected", "stock"):
+            self.ad.ik_term = term
+            self.ad.u.action_manager = None  # never read
+            np.testing.assert_array_equal(self.ad.contract_action(offset), offset)
 
 
 if __name__ == "__main__":

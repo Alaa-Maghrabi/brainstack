@@ -7,13 +7,15 @@
 #
 #   scripts/synergy.sh gen --split S [--episodes N] [--first K] [--instance-index I]
 #                          [--failure-fraction F] [--max-steps N] [--name TAG] [--prereg V]
-#                          [--ik-term corrected|stock] [--hold-loss-steps N] [--overwrite]
+#                          [--ik-term held|corrected|stock] [--hold-loss-steps N] [--overwrite]
 #                          [--manifest [--shard-size N] [--families a,b] [--max-shards N]]
 #                          [--timeout SEC] [--dry-run]
 #       synergy/generate.py --headless, from the TREE (synergy/, isaac/ and isaaclab/
 #       bind-mounted read-only, no image rebuild needed). --ik-term: the arm's differential-IK
-#       term, default the corrected one (isaaclab/ik_actions.py, DECISIONS.md D29); stock =
-#       Isaac Lab's own, for paired comparisons. --hold-loss-steps: the not-held steps that start
+#       term, default held = the corrected one holding its commanded target
+#       (isaaclab/primitive_mdp.py TcpDeltaPoseAction, DECISIONS.md D34/D39); corrected = the
+#       pre-D39 term without the held target (isaaclab/ik_actions.py, D29); stock = Isaac Lab's
+#       own, for paired comparisons. --hold-loss-steps: the not-held steps that start
 #       a recovery lift (default = generator.HOLD_LOSS_STEPS, DECISIONS.md D30).
 #       Writes $NAS_DATASETS/lerobot/brainstack/synergy_franka_<TAG>_<S>/ and the start states to $NAS_DATASETS/synergy/start_states/franka/.
 #       Success = SYNERGY_GEN_OK in the output (dataset written and re-validated from disk).
@@ -73,8 +75,8 @@ while [[ $# -gt 0 ]]; do
             pass+=("$1" "${2:-}"); shift 2 ;;
         --ik-term)
             case "${2:-}" in
-                corrected|stock) pass+=("$1" "$2"); shift 2 ;;
-                *) echo "--ik-term must be corrected or stock (got '${2:-}')" >&2; exit 2 ;;
+                held|corrected|stock) pass+=("$1" "$2"); shift 2 ;;
+                *) echo "--ik-term must be held, corrected or stock (got '${2:-}')" >&2; exit 2 ;;
             esac ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac

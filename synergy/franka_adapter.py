@@ -17,6 +17,15 @@ generator needs and says so:
   pure rotation also moved the TCP about 19 cm per radian. Offset (0.107 m), scale, DLS and
   relative mode are the stock scene's, so what an action MEANS is unchanged.
   ``ik_term="stock"`` keeps the stock term, for paired comparisons only.
+* DEFAULT since D39 (t_b178938a): ``ik_term="held"`` = ``primitive_mdp.TcpDeltaPoseAction``,
+  the same corrected term holding its commanded target (D34): a zero action keeps the last
+  commanded TCP pose. The stock scene's offset, scale, DLS and controller are kept; the D20
+  per-step bound (``primitive_lab.ARM_MAX_DELTA``) comes with the term. The experts still
+  compute an offset from the MEASURED pose (closed loop); ``contract_action`` turns it into
+  the delta from the held target that reaches the same goal (``lead_compensated_delta``, as
+  D34 did for the env check's scripted controller), and that is the action the generator
+  sends AND records. ``ik_term="corrected"`` = the pre-D39 term (relative to the measured
+  pose: a zero action re-targets wherever the arm has sagged, D33 / t_b178938a).
 
 Conventions (match ``synergy.primitives``): env-local positions (env origin
 subtracted), quaternions ``(x, y, z, w)`` (Isaac Lab 3.0's order), the schema
@@ -40,13 +49,15 @@ IK_SCALE = 0.5
 DEXCUBE_EDGE = 2 * start_states.DEXCUBE_HALF
 SETTLE_STEPS = 15          # zero-action steps after a restore, before step 0 (not logged)
 # The arm action term per `ik_term`: (class_type to set or None = leave the stock scene's, the
-# class the built env must then hold). "corrected" is the default (D29).
+# class the built env must then hold). "held" is the default (D39); "corrected" was (D29).
 IK_TERMS = {
+    "held": ("primitive_mdp:TcpDeltaPoseAction", "primitive_mdp.TcpDeltaPoseAction"),
     "corrected": ("ik_actions:TcpDifferentialIKAction", "ik_actions.TcpDifferentialIKAction"),
     "stock": (None, "isaaclab.envs.mdp.actions.task_space_actions.DifferentialInverseKinematicsAction"),
 }
-DEFAULT_IK_TERM = "corrected"
-IK_ACTIONS_DIR = Path(__file__).resolve().parents[1] / "isaaclab"   # holds ik_actions.py
+HELD_TERMS = ("held",)     # terms that hold a commanded target (D34): actions go through contract_action
+DEFAULT_IK_TERM = "held"   # D39 (t_b178938a); "corrected" before
+IK_ACTIONS_DIR = Path(__file__).resolve().parents[1] / "isaaclab"   # holds ik_actions.py, primitive_mdp.py
 
 
 def _t(x):
@@ -60,13 +71,24 @@ def select_ik_term(env_cfg, ik_term: str = DEFAULT_IK_TERM) -> None:
     class_type, _ = IK_TERMS[ik_term]
     if class_type is None:
         return
-    if not (IK_ACTIONS_DIR / "ik_actions.py").is_file():
-        raise RuntimeError(f"{IK_ACTIONS_DIR}/ik_actions.py is missing (mount isaaclab/ beside synergy/)")
+    module = class_type.split(":")[0] + ".py"
+    if not (IK_ACTIONS_DIR / module).is_file():
+        raise RuntimeError(f"{IK_ACTIONS_DIR}/{module} is missing (mount isaaclab/ beside synergy/)")
     if str(IK_ACTIONS_DIR) not in sys.path:
         sys.path.insert(0, str(IK_ACTIONS_DIR))   # the managers resolve "ik_actions:..." by import
     # a plain str set on a built config is not callable; beta2 wraps its defaults the same way
     from isaaclab.utils.string import ResolvableString
 
+    if ik_term in HELD_TERMS:
+        # the held term's config carries the D20 bound; every other field is the stock scene's
+        import primitive_envs
+        import primitive_lab
+
+        old = env_cfg.actions.arm_action
+        env_cfg.actions.arm_action = primitive_envs.TcpDeltaPoseActionCfg(
+            asset_name=old.asset_name, joint_names=old.joint_names, body_name=old.body_name,
+            controller=old.controller, scale=old.scale, body_offset=old.body_offset,
+            max_delta=primitive_lab.ARM_MAX_DELTA)
     env_cfg.actions.arm_action.class_type = ResolvableString(class_type)
 
 
@@ -206,6 +228,31 @@ class FrankaLiftAdapter:
             _, _, term, trunc, _ = self.env.step(torch.tensor(env_a[None], device=self.dev, dtype=torch.float32))
         if bool(_t(term).any()) or bool(_t(trunc).any()):
             raise EpisodeAborted("the env terminated / timed out mid-episode (auto-reset would splice episodes)")
+
+    def contract_action(self, action) -> np.ndarray:
+        """The action in the arm term's own contract, for an expert action whose arm part is
+        an offset from the MEASURED TCP pose (``generator``'s experts, failure overrides).
+
+        Held term (D39): the delta from the held target that puts the target at measured (+)
+        offset (``primitive_mdp.lead_compensated_delta``, position added, rotation
+        pre-multiplied, root frame), bounded like the term bounds it, so the returned row is
+        what the term applies. On the first step after a restore the term re-anchors on the
+        measured pose and the offset is returned unchanged. Other terms: unchanged."""
+        a = np.asarray(action, dtype=np.float32).copy()
+        if self.ik_term not in HELD_TERMS:
+            return a
+        import primitive_lab
+        import primitive_mdp
+
+        torch = self.torch
+        arm = self.u.action_manager.get_term("arm_action")
+        meas_pos, meas_quat = arm._compute_frame_pose()
+        delta = torch.tensor(a[None, :6], device=self.dev, dtype=torch.float32)
+        out = primitive_mdp.lead_compensated_delta(
+            delta, arm._target_pos, arm._target_quat, meas_pos, meas_quat, arm._anchor)
+        bound = np.asarray(primitive_lab.ARM_MAX_DELTA, dtype=np.float32)
+        a[:6] = np.clip(out[0].detach().cpu().numpy().astype(np.float32), -bound, bound)
+        return a
 
     def step(self, action) -> SimState:
         self._step_env(action)

@@ -199,6 +199,9 @@ def make_plan(family: str, seed: int, start: start_states.StartState) -> Plan:
 # damping 80, tau ~ 0.2 s) covers only ~10 % of it per 20 ms step (measured in the
 # t_e37df680 smoke: 0.7 mm/step for an 8 mm command), so the expert is a P-controller
 # on the offset with a cap well above the realised speed, never a velocity command.
+# D39 (t_b178938a): the Franka's arm term now HOLDS its commanded target (D34); the expert
+# keeps computing this offset from the measured pose and an adapter with ``contract_action``
+# turns it into the term's delta from the held target (same goal); the row records that one.
 MAX_STEP_POS = 0.05      # m, cap on the commanded offset (~0.25 m/s realised)
 MAX_STEP_ROT = 0.30      # rad, cap on the commanded rotation offset
 PRESS_KI = 0.0002        # m of commanded penetration per N of force error per step
@@ -533,6 +536,9 @@ def run_episode(adapter, start: start_states.StartState, start_state_id: str, fa
                     active = cur.active
         override = injector.override()
         action = np.asarray(override, dtype=np.float32) if override is not None else expert.act(s)
+        to_contract = getattr(adapter, "contract_action", None)   # D39: the arm term's own contract
+        if to_contract is not None:
+            action = np.asarray(to_contract(action), dtype=np.float32)
         rows["observation.state"].append(schema.state_vector(s))
         rows["action"].append(action)
         rows["active_primitives"].append(primitives.multi_hot(active))

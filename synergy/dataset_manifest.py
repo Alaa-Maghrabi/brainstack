@@ -216,7 +216,7 @@ def build_manifest(
     git_commit: str = "unknown",
     prereg: str = "none",
     max_steps: int = 600,
-    ik_term: str = "corrected",
+    ik_term: str = "held",
     hold_loss_steps: int = generator.HOLD_LOSS_STEPS,
     max_recoveries: int = generator.MAX_RECOVERIES,
 ) -> dict:

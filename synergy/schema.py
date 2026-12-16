@@ -9,7 +9,10 @@ py3.12 Isaac image) — this module only adds features and metadata.
 PER-STEP COLUMNS (``data/chunk-000/file-000.parquet``)::
 
     observation.state   (39,) float32  privileged state, names in STATE_NAMES (env-local)
-    action              (7,)  float32  EE delta pos (m) + rotation vector (rad) + gripper [0 open, 1 closed]
+    action              (7,)  float32  EE delta pos (m) + rotation vector (rad) + gripper [0 open, 1 closed];
+                                       the delta is in the run's arm-term contract (manifest / synergy_run.json
+                                       ``ik_term``): "held" (D39) = from the HELD commanded target (D34),
+                                       "corrected" / "stock" = from the measured pose
     active_primitives   (11,) float32  multi-hot over primitives.VOCAB (all 0 = null)
     weights             (11,) float32  fusion weight per primitive, 0 where inactive
     params              (P,)  float32  primitives.PARAM_NAMES slots, 0 where inactive

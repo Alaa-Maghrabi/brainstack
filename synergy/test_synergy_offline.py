@@ -1433,16 +1433,21 @@ def test_generate_entry_point_checks_the_guard_before_kit_boots():
     assert main_src.index("check_generation_allowed") < main_src.index("launch_simulation(")
 
 
-def test_franka_adapter_selects_the_corrected_ik_term_by_default():
-    """D29: the generator's Franka adapter uses the corrected IK term unless told otherwise.
-    Host half: constants, the refusal, and generate.py's wiring (the Isaac Lab half, the real
-    scene config, is isaaclab/test_ik_offline.py::AdapterTermTest)."""
+def test_franka_adapter_selects_the_held_ik_term_by_default():
+    """D39 (was D29's corrected term): the generator's Franka adapter uses the corrected IK term
+    holding its commanded target (D34) unless told otherwise. Host half: constants, the
+    refusal, and generate.py's wiring (the Isaac Lab half, the real scene config and the
+    contract action, is isaaclab/test_ik_offline.py::AdapterTermTest)."""
     from synergy import franka_adapter as fa
 
-    assert fa.DEFAULT_IK_TERM == "corrected" and sorted(fa.IK_TERMS) == ["corrected", "stock"]
+    assert fa.DEFAULT_IK_TERM == "held" and sorted(fa.IK_TERMS) == ["corrected", "held", "stock"]
+    assert fa.HELD_TERMS == ("held",)
+    assert fa.IK_TERMS["held"] == ("primitive_mdp:TcpDeltaPoseAction", "primitive_mdp.TcpDeltaPoseAction")
     assert fa.IK_TERMS["corrected"] == ("ik_actions:TcpDifferentialIKAction",
                                         "ik_actions.TcpDifferentialIKAction")
     assert fa.IK_TERMS["stock"][0] is None      # the stock scene's own term is left in place
+    import inspect
+    assert inspect.signature(dm.build_manifest).parameters["ik_term"].default == "held"
 
     class _Cfg:
         pass
@@ -1452,10 +1457,46 @@ def test_franka_adapter_selects_the_corrected_ik_term_by_default():
     fa.select_ik_term(cfg, "stock")
     assert not hasattr(cfg, "actions")          # stock = nothing touched
     src = (HERE / "generate.py").read_text()
-    assert 'p.add_argument("--ik-term", default="corrected", choices=("corrected", "stock")' in src
+    assert 'p.add_argument("--ik-term", default="held", choices=("held", "corrected", "stock")' in src
     assert "ik_term=args.ik_term)" in src[src.index("franka_adapter.configure("):][:200]
     assert "FrankaLiftAdapter(env, scale, ik_term=args.ik_term)" in src
     assert '"ik_term": adapter.ik_term, "ik_term_class": adapter.ik_term_class' in src
+
+
+def test_the_generator_sends_and_records_the_adapters_contract_action():
+    """D39: with an adapter that has ``contract_action`` (the held-target Franka term), every
+    expert / override action goes through it; the row records what was SENT. Without one
+    (the fake scene, the pre-D39 terms) nothing changes, row for row."""
+
+    class _Contract(fake_sim.FakeFrankaScene):
+        SHIFT = np.array([1e-4, -2e-4, 3e-4, 0.0, 0.0, 1e-3, 0.0], dtype=np.float32)
+
+        def __init__(self):
+            super().__init__()
+            self.asked, self.sent = [], []
+
+        def contract_action(self, action):
+            self.asked.append(np.asarray(action, dtype=np.float32).copy())
+            return np.asarray(action, dtype=np.float32) + self.SHIFT
+
+        def step(self, action):
+            self.sent.append(np.asarray(action, dtype=np.float32).copy())
+            return super().step(action)
+
+    seed = splits.seed_for("train", 3)
+    for failure in (None, "displace_transport"):
+        plain_sc, sc = fake_sim.FakeFrankaScene(), _Contract()
+        st = start_states.sample_start_state("train", seed, sc.default_joint_pos)
+        plain = generator.run_episode(plain_sc, st, st.id, "lift_then_transport", failure)
+        got = generator.run_episode(sc, st, st.id, "lift_then_transport", failure)
+        acts = got.data["action"]
+        assert len(sc.asked) == len(sc.sent) == len(acts) > 0
+        np.testing.assert_array_equal(acts, np.asarray(sc.sent))           # recorded = sent
+        np.testing.assert_array_equal(acts, np.asarray(sc.asked) + _Contract.SHIFT)
+        # row 0: the same expert action reached the hook as without one; the row holds the
+        # hook's output, not the expert's
+        np.testing.assert_array_equal(sc.asked[0], plain.data["action"][0])
+        assert not np.array_equal(acts[0], plain.data["action"][0])
 
 
 # =========================================================================== longer sequences (t_9fc01d85)
