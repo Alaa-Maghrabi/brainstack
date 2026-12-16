@@ -44,6 +44,12 @@ zero arm action and the gripper commanded closed on every step (``HoldStill``). 
 numbers are what the grasp settling and the differential IK do to the object on their own, the
 baseline a teacher's numbers are read against. The summary carries ``policy = hold-still``, a
 null checkpoint and ``reward = none``; the score itself is expected to be 0.
+
+OPT-IN, ``--arm-term generator`` (hold-still only, t_b178938a): the same baseline with the env's
+arm term swapped for the one the Synergy task generator drives (``synergy/franka_adapter.py``
+``select_ik_term(..., "corrected")`` = ``ik_actions.TcpDifferentialIKAction``, Isaac Lab's
+relative mode: the delta is added to the pose MEASURED each step, no held target, D34(b)).
+The built term's class is checked exactly; the summary's ``off_axis_run.arm_term`` names it.
 """
 
 from __future__ import annotations
@@ -756,6 +762,30 @@ READBACK_TOL = 1e-6  # m or rad: processed action vs raw x scale, bounded (float
 
 HOLD_STILL = "hold-still"  # the summary's ``policy`` field of the baseline (no checkpoint)
 NO_REWARD = "none"  # its ``reward`` field: no policy, so no reward trained it
+ARM_TERMS = ("primitive", "generator")  # --arm-term: the env's own (D34) or the generator's
+GENERATOR_IK_TERM = "corrected"  # synergy/franka_adapter.DEFAULT_IK_TERM: what the generator runs
+
+
+def arm_term(args) -> str:
+    return getattr(args, "arm_term", None) or "primitive"
+
+
+def use_generator_arm_term(env_cfg) -> str:
+    """Point the env's arm action at the generator's term through the generator's own
+    ``select_ik_term`` (no copy of its class path); return the class the built env must hold."""
+    from synergy import franka_adapter
+
+    franka_adapter.select_ik_term(env_cfg, GENERATOR_IK_TERM)
+    return franka_adapter.IK_TERMS[GENERATOR_IK_TERM][1]
+
+
+def check_arm_term_class(term, want: str) -> str:
+    """The built term's exact class name; raise when it is not ``want`` (a subclass such as
+    ``TcpDeltaPoseAction`` is another term)."""
+    got = f"{type(term).__module__}.{type(term).__qualname__}"
+    if got != want:
+        raise RuntimeError(f"--arm-term generator but the env's arm term is {got}, not {want}")
+    return got
 
 
 class HoldStill:
@@ -784,7 +814,11 @@ def is_hold_still(args) -> bool:
 def check_policy_args(args) -> str | None:
     """None when the arguments name ONE policy (a checkpoint, or the hold-still baseline with
     the diagnostic), else why not."""
+    if arm_term(args) not in ARM_TERMS:
+        return f"--arm-term must be one of {ARM_TERMS}, got {arm_term(args)!r}"
     if not is_hold_still(args):
+        if arm_term(args) != "primitive":
+            return "--arm-term generator is for the hold-still baseline only (no policy was trained on it)"
         return None if args.checkpoint else "--checkpoint is required (or --hold-still)"
     if args.checkpoint or args.checkpoint_sha256:
         return "--hold-still takes no --checkpoint / --checkpoint-sha256: it loads no policy"
@@ -925,6 +959,11 @@ def run_eval(
             "arm_action_scale": list(primitive_lab.ARM_ACTION_SCALE),
             "arm_action_max_delta": list(primitive_lab.ARM_MAX_DELTA),
         }
+        if arm_term(args) != "primitive":
+            summary["off_axis_run"]["arm_term"] = {
+                "name": arm_term(args),
+                "class": getattr(args, "arm_term_class", None),
+            }
     if args.out:
         with open(args.out, "w") as f:
             f.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
@@ -964,6 +1003,13 @@ def _parse():
         action="store_true",
         help="no policy: zero arm action, gripper closed (the off-axis baseline; needs "
         "--off-axis and --reward none, takes no --checkpoint)",
+    )
+    parser.add_argument(
+        "--arm-term",
+        default="primitive",
+        choices=ARM_TERMS,
+        help="hold-still only: 'generator' swaps in the Synergy generator's arm term "
+        "(ik_actions.TcpDifferentialIKAction, relative to the measured pose) for the env's own",
     )
     parser.add_argument("--episodes", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=VAL_SEED)
@@ -1022,6 +1068,7 @@ def main() -> int:
     from isaaclab_tasks.utils import launch_simulation, resolve_task_config
 
     env_cfg, agent_cfg = resolve_task_config(args.task, "rsl_rl_cfg_entry_point")
+    args.arm_term_want = use_generator_arm_term(env_cfg) if arm_term(args) == "generator" else None
     rc = 1
     with launch_simulation(
         env_cfg, args
@@ -1062,6 +1109,11 @@ def _run(env_cfg, agent_cfg, args, split: str) -> int:
         gym.make(args.task, cfg=env_cfg), clip_actions=agent_cfg.clip_actions
     )  # resets once
     uenv = env.unwrapped
+    if getattr(args, "arm_term_want", None):
+        args.arm_term_class = check_arm_term_class(
+            uenv.action_manager.get_term(ARM_ACTION_TERM), args.arm_term_want
+        )
+        print(f"PRIMITIVE_EVAL_ARM_TERM: generator = {args.arm_term_class}", flush=True)
 
     def load():
         std_type = lift_eval.checkpoint_std_type(

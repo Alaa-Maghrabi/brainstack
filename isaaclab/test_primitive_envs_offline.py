@@ -2669,6 +2669,32 @@ class HoldStillArgsTest(unittest.TestCase):
         ):
             self.assertIn(why, pe.check_policy_args(bad))
 
+    def test_the_generator_arm_term_is_for_the_baseline_only(self):
+        # t_b178938a
+        self.assertIsNone(pe.check_policy_args(self.hold(arm_term="generator")))
+        self.assertIsNone(pe.check_policy_args(self.hold(arm_term="primitive")))
+        self.assertIn(
+            "hold-still baseline only",
+            pe.check_policy_args(cli_args("/checkpoints/m.pt", arm_term="generator")),
+        )
+        self.assertIn("--arm-term must be", pe.check_policy_args(self.hold(arm_term="stock")))
+        self.assertEqual(pe.arm_term(cli_args(None)), "primitive")  # absent = the env's own
+
+    def test_the_built_term_class_is_checked_exactly(self):
+        class TcpDifferentialIKAction:
+            pass
+
+        class TcpDeltaPoseAction(TcpDifferentialIKAction):  # a subclass is another term
+            pass
+
+        for cls in (TcpDifferentialIKAction, TcpDeltaPoseAction):
+            cls.__module__ = "ik_actions" if cls is TcpDifferentialIKAction else "primitive_mdp"
+            cls.__qualname__ = cls.__name__
+        want = "ik_actions.TcpDifferentialIKAction"
+        self.assertEqual(pe.check_arm_term_class(TcpDifferentialIKAction(), want), want)
+        with self.assertRaisesRegex(RuntimeError, "primitive_mdp.TcpDeltaPoseAction"):
+            pe.check_arm_term_class(TcpDeltaPoseAction(), want)
+
     def test_the_baseline_has_no_file_to_hash(self):
         with mock.patch.object(pe, "file_sha256", side_effect=AssertionError("hashed")):
             with mock.patch.object(
@@ -2926,6 +2952,31 @@ class WrapperV2Test(unittest.TestCase):
             ("train", "--primitive", "tilt", "--hold-still"),
             ("eval", "--primitive", "tilt"),  # neither a checkpoint nor the baseline
         ):
+            r = self.run_wrapper(*argv)
+            self.assertEqual(r.returncode, 2, (argv, r.stdout, r.stderr))
+
+    def test_the_generator_arm_term_baseline_has_its_own_files(self):
+        # t_b178938a: the hold-still baseline on the Synergy generator's arm term
+        r = self.run_wrapper("eval", "--primitive", "transport", "--hold-still", "--arm-term",
+                             "generator")  # fmt: skip
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stem = ("/checkpoints/isaaclab/primitives/holdstill/"
+                "offaxis_holdstill_generator-ik_transport_seed1000000_n4096")  # fmt: skip
+        self.assertIn("--hold-still --arm-term generator --episodes 4096", r.stdout)
+        self.assertIn(f"--out {stem}.json --off-axis", r.stdout)
+        self.assertIn("log_tag=holdstill_generator-ik", WRAPPER.read_text())
+        # the env's own term keeps the D34 baseline's argv and files
+        r = self.run_wrapper("eval", "--primitive", "transport", "--hold-still", "--arm-term",
+                             "primitive")  # fmt: skip
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("--arm-term", r.stdout)
+        self.assertIn("offaxis_holdstill_transport_seed1000000_n4096.json", r.stdout)
+        for argv in (
+            ("eval", "--primitive", "tilt", "--arm-term", "generator", "--checkpoint",
+             "/checkpoints/m.pt"),  # a teacher's run never swaps its term
+            ("eval", "--primitive", "tilt", "--hold-still", "--arm-term", "stock"),
+            ("check", "--primitive", "tilt", "--arm-term", "generator"),
+        ):  # fmt: skip
             r = self.run_wrapper(*argv)
             self.assertEqual(r.returncode, 2, (argv, r.stdout, r.stderr))
 
@@ -3215,6 +3266,33 @@ class HoldStillRunTest(unittest.TestCase):
             summary = json.loads(out.read_text())
         self.assertNotIn("policy", summary)
         self.assertIn("deterministic", summary["off_axis_run"]["actions"])
+        self.assertNotIn("arm_term", summary["off_axis_run"])
+
+    def test_the_generator_arm_term_is_named_in_the_baseline_summary(self):
+        # t_b178938a: the baseline on the generator's term says so; the env's own does not
+        import contextlib
+        import io
+
+        env = _FakeRunEnv("transport")
+        cls = "ik_actions.TcpDifferentialIKAction"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "holdstill.json"
+            args = self.args(out, task=lab.TRANSPORT_TASK, arm_term="generator", arm_term_class=cls)
+            self.assertIsNone(pe.check_policy_args(args))
+            with contextlib.redirect_stdout(io.StringIO()):
+                pe.run_eval(env, env, pe.policy_for(args, env, None), args, "val", "transport",
+                            env.state)  # fmt: skip
+            summary = json.loads(out.read_text())
+        self.assertEqual(summary["off_axis_run"]["arm_term"], {"name": "generator", "class": cls})
+        self.assertEqual(summary["policy"], "hold-still")
+        env = _FakeRunEnv("transport")  # one rollout per reset
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "holdstill.json"
+            args = self.args(out, task=lab.TRANSPORT_TASK)
+            with contextlib.redirect_stdout(io.StringIO()):
+                pe.run_eval(env, env, pe.policy_for(args, env, None), args, "val", "transport",
+                            env.state)  # fmt: skip
+            self.assertNotIn("arm_term", json.loads(out.read_text())["off_axis_run"])
 
     def test_the_v2_terms_on_float32_tensors_match_numpy(self):
         env = v2_rows(
@@ -3234,6 +3312,32 @@ class HoldStillRunTest(unittest.TestCase):
         np.testing.assert_allclose(got_pos.numpy(), want_pos, atol=2e-5)
         self.assertLess(float(got_rot[0]), 2e-3)  # float32 noise of q * conj(q) only
         self.assertEqual(float(got_pos[0]), 0.0)
+
+
+@unittest.skipUnless(HAVE_ISAACLAB, "needs Isaac Lab (brainstack-isaaclab)")
+class GeneratorArmTermCfgTest(unittest.TestCase):
+    """t_b178938a: `--arm-term generator` swaps the arm term's class through the generator's
+    own `franka_adapter.select_ik_term` and changes nothing else of the env config."""
+
+    def test_only_the_arm_class_changes(self):
+        import primitive_envs
+
+        from synergy import franka_adapter
+
+        for p in pe.PRIMITIVES:
+            ref, cfg = primitive_envs.ENV_CFGS[p](), primitive_envs.ENV_CFGS[p]()
+            want = pe.use_generator_arm_term(cfg)
+            self.assertEqual(want, franka_adapter.IK_TERMS[franka_adapter.DEFAULT_IK_TERM][1])
+            self.assertEqual(want, "ik_actions.TcpDifferentialIKAction")
+            self.assertEqual(str(cfg.actions.arm_action.class_type),
+                             "ik_actions:TcpDifferentialIKAction")  # fmt: skip
+            self.assertIn("TcpDeltaPoseAction", str(ref.actions.arm_action.class_type))
+            a, b = ref.actions.arm_action.to_dict(), cfg.actions.arm_action.to_dict()
+            a.pop("class_type"), b.pop("class_type")
+            self.assertEqual(a, b, p)  # same scale, offset, controller (relative mode), joints
+            self.assertTrue(cfg.actions.arm_action.controller.use_relative_mode)
+            grip = ref.actions.gripper_action.to_dict()
+            self.assertEqual(grip, cfg.actions.gripper_action.to_dict())
 
 
 @unittest.skipUnless(HAVE_ISAACLAB, "needs Isaac Lab (brainstack-isaaclab)")

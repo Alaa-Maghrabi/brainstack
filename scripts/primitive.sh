@@ -37,6 +37,10 @@
 #       reward=none. Summary -> $NAS_CHECKPOINTS/isaaclab/primitives/holdstill/
 #       offaxis_holdstill_<primitive>_seed<S>_n<N>.json + .npz, log ->
 #       logs/primitive_holdstill_<primitive>.log.
+#       --arm-term generator (hold-still only): the same baseline on the Synergy generator's
+#       arm term (ik_actions.TcpDifferentialIKAction, relative to the measured pose, no held
+#       target; D34(b)). Summary -> offaxis_holdstill_generator-ik_<primitive>_seed<S>_n<N>.json,
+#       log -> logs/primitive_holdstill_generator-ik_<primitive>.log.
 #   scripts/primitive.sh train ... --reward handwritten-v2
 #       trains on the v2 hand-written reward (isaaclab/primitive_reward_v2.py) instead of the
 #       reference; score its checkpoint with eval ... --reward handwritten-v2.
@@ -76,6 +80,7 @@ OUT=""
 CKPT_SHA=""
 OFF_AXIS=0
 HOLD_STILL=0
+ARM_TERM=primitive
 TRAIN_REWARD="handwritten"
 DRY_RUN=0
 case "$mode" in
@@ -108,6 +113,9 @@ while [[ $# -gt 0 ]]; do
         --hold-still)
             [[ $mode == eval ]] || { echo "unknown argument for $mode: $1" >&2; exit 2; }
             HOLD_STILL=1; shift ;;
+        --arm-term)
+            [[ $mode == eval ]] || { echo "unknown argument for $mode: $1" >&2; exit 2; }
+            ARM_TERM="${2:-}"; shift 2 ;;
         --checkpoint-sha256)
             [[ $mode == eval ]] || { echo "unknown argument for $mode: $1" >&2; exit 2; }
             CKPT_SHA="${2:-}"; shift 2 ;;
@@ -158,6 +166,10 @@ if [[ $HOLD_STILL -eq 1 ]]; then
     REWARD=none
     OFF_AXIS=1
 fi
+case "$ARM_TERM" in primitive|generator) ;; *) echo "--arm-term must be primitive or generator (got '$ARM_TERM')" >&2; exit 2 ;; esac
+if [[ $ARM_TERM != primitive && $HOLD_STILL -eq 0 ]]; then
+    echo "--arm-term generator is for the hold-still baseline only (add --hold-still)" >&2; exit 2
+fi
 [[ "$REWARD" =~ ^[A-Za-z0-9_:.-]+$ ]] || { echo "--reward must be [A-Za-z0-9_:.-]+ (got '$REWARD')" >&2; exit 2; }
 [[ "$TRAIN_REWARD" =~ ^[A-Za-z0-9_:.-]+$ ]] || { echo "--reward must be [A-Za-z0-9_:.-]+ (got '$TRAIN_REWARD')" >&2; exit 2; }
 if [[ $mode == eval && $HOLD_STILL -eq 0 && $CHECKPOINT != /checkpoints/* ]]; then
@@ -171,7 +183,9 @@ log_tag="$mode"
 if [[ $OFF_AXIS -eq 1 ]]; then out_stem=offaxis; log_tag=offaxis; fi
 if [[ $HOLD_STILL -eq 1 ]]; then
     log_tag=holdstill
-    [[ -n $OUT ]] || OUT="/checkpoints/isaaclab/primitives/holdstill/offaxis_holdstill_${PRIMITIVE}_seed${SEED}_n${EPISODES}.json"
+    hs_tag=""
+    [[ $ARM_TERM == generator ]] && { log_tag=holdstill_generator-ik; hs_tag="generator-ik_"; }
+    [[ -n $OUT ]] || OUT="/checkpoints/isaaclab/primitives/holdstill/offaxis_holdstill_${hs_tag}${PRIMITIVE}_seed${SEED}_n${EPISODES}.json"
 fi
 if [[ $mode == eval && -z $OUT ]]; then
     OUT="$(dirname "$CHECKPOINT")/${out_stem}_$(basename "$CHECKPOINT" .pt)_seed${SEED}_n${EPISODES}.json"
@@ -216,6 +230,7 @@ if [[ $mode == check ]]; then
 elif [[ $mode == eval ]]; then
     args+=("$IMAGE" "$TREE/isaaclab/primitive_eval.py" --headless --task "$TASK")
     if [[ $HOLD_STILL -eq 1 ]]; then args+=(--hold-still); extra+=(--hold-still)
+        [[ $ARM_TERM == primitive ]] || { args+=(--arm-term "$ARM_TERM"); extra+=(--arm-term "$ARM_TERM"); }
     else args+=(--checkpoint "$CHECKPOINT"); fi
     args+=(--episodes "$EPISODES" --seed "$SEED" --reward "$REWARD"
            --commit "$commit" --out "$OUT")
