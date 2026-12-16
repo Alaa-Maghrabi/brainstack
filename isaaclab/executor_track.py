@@ -186,7 +186,11 @@ def main(argv=None) -> int:
         print(f"EXECUTOR_TRACK_REFUSED: {exc}", flush=True)
         return 2
     out = host_path(str(Path(args.distill).parent / "val_paired.json"), Path(args.store))
-    out.write_text(json.dumps(pairs, indent=2, sort_keys=True) + "\n")
+    try:
+        out.write_text(json.dumps(pairs, indent=2, sort_keys=True) + "\n")
+    except OSError as exc:  # a run directory made by the container (uid 1234) and not 777
+        print(f"EXECUTOR_TRACK_REFUSED: cannot write {out}: {exc}", flush=True)
+        return 2
     print("EXECUTOR_VAL_PAIRED: " + json.dumps(pairs, sort_keys=True), flush=True)
     if args.dry_run:
         print("dry run: " + " ".join(cmd))
