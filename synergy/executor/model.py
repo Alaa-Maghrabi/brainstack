@@ -193,12 +193,15 @@ class ExecutorNet(nn.Module):
         self, actions: torch.Tensor, obs: torch.Tensor, theta: torch.Tensor
     ) -> None:
         """Scales from training data: actions (N, H, A), obs (N, O), theta (N, T). A
-        dimension that never varies keeps scale 1."""
+        dimension that never varies keeps scale 1. The data may live on another device than
+        the net (DAgger's aggregate is kept on the CPU)."""
 
         def scale(x: torch.Tensor) -> torch.Tensor:
             s = x.pow(2).mean(0).sqrt()
             return torch.where(s > 1e-8, s, torch.ones_like(s))
 
+        dev = self.obs_mean.device
+        actions, obs, theta = actions.to(dev), obs.to(dev), theta.to(dev)
         self.action_scale.copy_(scale(actions.reshape(-1, self.cfg.action_dim).float()))
         self.obs_mean.copy_(obs.float().mean(0))
         self.obs_std.copy_(scale(obs.float() - self.obs_mean))
