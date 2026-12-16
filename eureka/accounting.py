@@ -7,7 +7,9 @@ Each GPU unit is one entry: a proxy PPO run of one candidate, the winner's full 
 evaluation, or a local-LLM generation call (the local model holds the 5090 while it
 generates, D2). The 5090 is used exclusively by each unit (one GPU job at a time), so a
 unit's wall-clock is its GPU time. Hosted generation costs 0 GPU-hours and is metered in
-USD instead, against Alaa's spending cap.
+USD instead, against Alaa's spending cap. Generation on the lab server on another machine
+(provider ``lab``, D40) costs 0 GPU-hours and 0 USD; its wall time is reported apart
+(``llm_wall_hours_run``).
 
 ``check_budget`` is called BEFORE every unit with the unit's estimate: a unit that would
 take the primitive past the cap (default 12 GPU-hours) is not started; the harness
@@ -85,25 +87,30 @@ class Ledger:
             "gpu_hours_by_phase": by_phase,
             "units": len(es),
             "usd": round(sum(e.get("usd", 0.0) for e in es), 4),
+            "llm_wall_hours_run": round(sum(e.get("wall_s", 0.0) for e in es
+                                            if e["phase"] == "gen" and not e.get("gpu_s")) / 3600.0, 4),
             "remaining_gpu_hours": round(max(0.0, cap - total), 4),
         }
 
     @contextmanager
     def unit(self, primitive: str, run: str, phase: str, name: str, gpu: bool = True,
-             note: str = ""):
-        """Times a unit and appends it to the ledger even when the unit raises."""
+             note: str = "", extra: dict | None = None):
+        """Times a unit and appends it to the ledger even when the unit raises. ``extra``
+        adds fields (the run's LLM model and server, D40); it cannot replace the core ones."""
         t0 = self.clock()
         info = {"usd": 0.0, "note": note}
         try:
             yield info
         finally:
             t1 = self.clock()
-            self.append({
+            entry = dict(extra or {})
+            entry.update({
                 "primitive": primitive, "run": run, "phase": phase, "unit": name,
                 "started_utc": _utc(t0), "ended_utc": _utc(t1), "wall_s": round(t1 - t0, 3),
                 "gpu_s": round(t1 - t0, 3) if gpu else 0.0, "usd": round(info.get("usd", 0.0), 6),
                 "note": info.get("note", ""),
             })
+            self.append(entry)
 
 
 def check_budget(ledger: Ledger, primitive: str, estimate_h: float,

@@ -215,6 +215,10 @@ ROW_KEYS = {
 # What a held-object env's own reward is (isaaclab/primitive_lab.REWARD_TAG, DECISIONS.md D19):
 # a reference and backup teacher, never Eureka or H3 evidence.
 HANDWRITTEN = "handwritten"
+# D40: runs on the lab server use a different model from the lift runs, say so in every report.
+LAB_MODEL_NOTE = ("- Note (D40): the lift Eureka runs (lift-r1c, lift-r2) used the old local model "
+                  "Qwen3.8-27B on the 5090; this run uses the lab server's model, so the LLM differs "
+                  "across primitives.")
 
 
 class Harness:
@@ -294,6 +298,13 @@ class Harness:
                     raise Precondition(
                         f"run {self.run} is pinned to {rj['llm']['provider']}:{rj['llm']['model']}, "
                         f"not {cfg.provider}:{cfg.model}; a different LLM is a new --run (D2 re-run)")
+            if cfg.provider == "lab":
+                # The lab server can swap weights (another quantisation) under the same model id.
+                pinned = (rj["llm"].get("model_info") or {}).get("model_path")
+                now_file = (cfg.model_info or {}).get("model_path")
+                if pinned != now_file:
+                    raise Precondition(f"run {self.run} is pinned to model file {pinned!r}, the lab server "
+                                       f"now serves {now_file!r}; a different model file is a new --run (D40)")
             for k, v in overrides.items():
                 if v is not None and rj["params"].get(k) != v:
                     raise Precondition(f"run {self.run} was created with {k}={rj['params'].get(k)}; "
@@ -311,6 +322,16 @@ class Harness:
               "stock_arm": STOCK if self.family == "lift" else None}
         self._write(p, rj)
         return rj
+
+    def _llm_fields(self) -> dict:
+        """The run's LLM (model id, weights file, server) on every ledger entry of the run (D40)."""
+        p = self.run_dir / "run.json"
+        if not p.exists():
+            return {}
+        L = self._read(p).get("llm") or {}
+        return {"llm_provider": L.get("provider"), "llm_model": L.get("model"),
+                "llm_model_file": (L.get("model_info") or {}).get("model_path"),
+                "llm_server": L.get("base_url") or None}
 
     def _candidates(self, r: int) -> list[tuple[int, Path, dict]]:
         out = []
@@ -356,9 +377,13 @@ class Harness:
                 continue
             params = {"temperature": P["temperature"], "max_tokens": P["max_tokens"],
                       "sample": i, "seed": P["sample_seed"] + i}
-            if llm_cfg.provider == "local":
+            if llm_cfg.provider in llm.LAB_SERVED:
                 # Part of the request, hence of the cache key (a thinking-on reply is a different sample).
                 params["enable_thinking"] = bool(P.get("enable_thinking", False))
+            if llm_cfg.provider == "lab":
+                # Cache key only (not sent): the served weights file, so a re-quantised model
+                # under the same id never hits this model's cached rewards (D40).
+                params["model_file"] = (llm_cfg.model_info or {}).get("model_path") or ""
             if self.primitive != "lift":
                 # The primitive is part of the cache key itself, not only of the prompt text. Lift
                 # keeps its historical keys (no entry), so its cached rewards still hit. The
@@ -374,7 +399,7 @@ class Harness:
                                             P["cap_gpu_hours"], what=f"generation r{r} c{i}")
                 accounting.check_spend(self.ledger, llm_cfg.spend_cap_usd)
                 with self.ledger.unit(self.primitive, self.run, "gen", f"r{r}_c{i}", gpu=local,
-                                      note=llm_cfg.llm_tag) as info:
+                                      note=llm_cfg.llm_tag, extra=self._llm_fields()) as info:
                     cost = client.cost_usd if hasattr(client, "cost_usd") else (lambda usage: 0.0)
                     try:
                         out = client.chat(messages, params)
@@ -516,7 +541,8 @@ class Harness:
                 self._budget_stop(exc, f"train round {r} candidate {i}")
                 raise
             t0 = time.time()
-            with self.ledger.unit(self.primitive, self.run, "proxy", f"r{r}_c{i}", note=c["reward_sha256"]):
+            with self.ledger.unit(self.primitive, self.run, "proxy", f"r{r}_c{i}", note=c["reward_sha256"],
+                              extra=self._llm_fields()):
                 rc, out = self.runner(argv, P["proxy_timeout_s"], self.repo / "logs" / "eureka" / self.run / f"r{r}_c{i}.log")
             res = parse_train_output(rc, out)
             res["wall_s"] = round(time.time() - t0, 1)
@@ -622,7 +648,8 @@ class Harness:
             print("dry run: " + " ".join(argv))
             return {"argv": argv}
         self._gpu_preflight(P, self._proxy_estimate(P), "stock-reward proxy PPO", "stock proxy")
-        with self.ledger.unit(self.primitive, self.run, "proxy", "stock_proxy", note=self._reference_note()):
+        with self.ledger.unit(self.primitive, self.run, "proxy", "stock_proxy", note=self._reference_note(),
+                              extra=self._llm_fields()):
             rc, out = self.runner(argv, P["proxy_timeout_s"],
                                   self.repo / "logs" / "eureka" / self.run / "stock_proxy.log")
         result = {**head, "train": parse_train_output(rc, out)}
@@ -675,7 +702,8 @@ class Harness:
             return {"argv": argv}
         self._gpu_preflight(P, P["full_estimate_h"] + P["eval_estimate_h"], f"{name} run + eval", f"{name} run")
         logs = self.repo / "logs" / "eureka" / self.run
-        with self.ledger.unit(self.primitive, self.run, "full", name, note=sha or self._reference_note()):
+        with self.ledger.unit(self.primitive, self.run, "full", name, note=sha or self._reference_note(),
+                              extra=self._llm_fields()):
             rc, out = self.runner(argv, P["full_timeout_s"], logs / f"{name}.log")
         train = parse_train_output(rc, out)
         result = {**head, "train": train, "eval": None}
@@ -694,7 +722,8 @@ class Harness:
                           "--reward", f"eureka:{sha[:12]}" if sha else HANDWRITTEN]
         eval_argv += ["--checkpoint", ckpt, "--episodes", str(ep["episodes"]), "--seed", str(ep["seed"]),
                       "--out", out_json]
-        with self.ledger.unit(self.primitive, self.run, "eval", f"{name}_eval", note=ckpt):
+        with self.ledger.unit(self.primitive, self.run, "eval", f"{name}_eval", note=ckpt,
+                              extra=self._llm_fields()):
             rc, out = self.runner(eval_argv, P["eval_timeout_s"], logs / f"{name}_eval.log")
         summ = None
         for line in out.splitlines():
@@ -766,7 +795,10 @@ class Harness:
              "--tag", "split=val", "--tag", f"seed={rep['params']['seed']}",
              "--tag", f"val_seed={rep['val_seed']}", "--tag", f"eval_seed={(rep.get('eval_protocol') or {}).get('seed', STOCK['eval_seed'])}",
              "--tag", "prereg=none", "--tag", f"llm={rep['llm']['llm_tag']}",
-             "--tag", f"model={rep['llm']['model']}", "--tag", f"git_commit_at_start={rep['git_commit_at_start']}",
+             "--tag", f"model={rep['llm']['model']}",
+             "--tag", f"llm_server={rep['llm'].get('base_url') or 'none'}",
+             "--tag", f"llm_model_file={(rep['llm'].get('model_info') or {}).get('model_path') or 'none'}",
+             "--tag", f"git_commit_at_start={rep['git_commit_at_start']}",
              "--tag", "arm=eureka-reward",
              "--param", f"task={rep['task']}", "--param", f"provider={rep['llm']['provider']}",
              "--param", f"samples={rep['params']['samples']}", "--param", f"rounds_planned={rep['rounds_planned']}",
@@ -780,7 +812,8 @@ class Harness:
              "--metric", f"rounds_used={rep['rounds_used']}",
              "--metric", f"gpu_hours={acc['gpu_hours_run']}",
              "--metric", f"gpu_hours_primitive_total={acc['gpu_hours_primitive_total']}",
-             "--metric", f"llm_usd={acc['usd']}"]
+             "--metric", f"llm_usd={acc['usd']}",
+             "--metric", f"llm_wall_hours={acc.get('llm_wall_hours_run', 0.0)}"]
         for ph, h in acc["gpu_hours_by_phase"].items():
             a += ["--metric", f"gpu_hours_{ph}={h}"]
         if task_id:
@@ -813,7 +846,11 @@ class Harness:
 def render_md(rep: dict) -> str:
     acc = rep["accounting"]
     L = [f"# Eureka run `{rep['run']}` — {rep['primitive']} ({rep['task']})", "",
-         f"- LLM: `{rep['llm']['provider']}` model `{rep['llm']['model']}` (tag `llm={rep['llm']['llm_tag']}`)",
+         f"- LLM: `{rep['llm']['provider']}` model `{rep['llm']['model']}` (tag `llm={rep['llm']['llm_tag']}`)"
+         + (f", server `{rep['llm'].get('base_url')}`" if rep['llm'].get('base_url') else ""),
+         *([LAB_MODEL_NOTE] if rep['llm']['provider'] == "lab" else []),
+         f"- LLM generation wall time (another machine, not GPU-hours here): "
+         f"{acc.get('llm_wall_hours_run', 0.0)} h",
          f"- rounds used: {rep['rounds_used']}/{rep['rounds_planned']}; fitness = val split only "
          f"(seed {rep['val_seed']}); prereg={rep['prereg']}",
          f"- GPU-hours this run: {acc['gpu_hours_run']} (by phase {acc['gpu_hours_by_phase']}); "

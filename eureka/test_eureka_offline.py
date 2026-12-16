@@ -1808,6 +1808,159 @@ def test_held_val_is_the_primitive_scorers_protocol_and_a_released_box_is_a_fail
         raises((RuntimeError, ValueError), _run_held_val, torch, _FakeHeldEnv(torch), seed)
 
 
+# =========================================================================== lab LLM server (D40)
+LAB_KEY = "sk-labtest-" + "Q" * 30
+LAB_URL = "http://100.64.0.9:8402"
+LAB_INFO = {"id": "qwen4-35b-a3b", "model_path": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"}
+
+
+def _lab_env(d, **over):
+    conf = Path(tempfile.mkstemp(dir=d, suffix=".env")[1])     # one file per call: never shared
+    conf.write_text("# lab llm\nROBOLAB_LLM_MODE=remote\n"
+                    f"export ROBOLAB_LLM_URL='{over.pop('url', LAB_URL)}'\n"
+                    f"ROBOLAB_LLM_MODEL={over.pop('model', 'qwen4-35b-a3b')}\n"
+                    f"ROBOLAB_LLM_KEY=\"{over.pop('key', LAB_KEY)}\"\n")
+    return {"EUREKA_LLM_PROVIDER": "lab", "EUREKA_LAB_LLM_CONF": str(conf), **over}
+
+
+class _FakeTime:
+    def __init__(self):
+        self.t, self.sleeps = 0.0, []
+
+    def clock(self):
+        return self.t
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        self.t += s
+
+
+def test_lab_provider_reads_url_model_and_key_from_the_lab_config_and_never_records_the_key():
+    with tempfile.TemporaryDirectory() as d:
+        seen = []
+
+        def probe(base, headers=None):
+            seen.append((base, headers))
+            return dict(LAB_INFO)
+
+        env = _lab_env(d)
+        cfg = llm.resolve_config(env, AFTER_D2, probe)
+        assert (cfg.provider, cfg.model, cfg.base_url) == ("lab", "qwen4-35b-a3b", LAB_URL)
+        assert cfg.llm_tag == "lab-qwen4-35b-a3b-ud-iq4_xs-00001-of-00002"
+        assert seen == [(LAB_URL, {"Authorization": "Bearer " + LAB_KEY})]   # the probe authenticates
+        assert LAB_KEY not in json.dumps(cfg.public()) and LAB_KEY not in repr(cfg)
+        # env vars win over the file
+        cfg2 = llm.resolve_config({**env, "ROBOLAB_LLM_URL": "http://100.64.0.10:8402"}, AFTER_D2, probe)
+        assert cfg2.base_url == "http://100.64.0.10:8402"
+        # D40: never the 5090's own LLM, never without a key, never another model
+        for bad in (_lab_env(d, url="http://127.0.0.1:8402"), _lab_env(d, url="http://localhost:8402"),
+                    _lab_env(d, key=""), _lab_env(d, model="qwen3.8-27b"),
+                    {**_lab_env(d), "EUREKA_LLM_MODEL": "other-1"}):
+            raises(llm.LLMNotConfigured, llm.resolve_config, bad, AFTER_D2, probe)
+        raises(llm.LLMNotConfigured, llm.resolve_config,
+               {"EUREKA_LLM_PROVIDER": "lab", "EUREKA_LAB_LLM_CONF": str(Path(d) / "missing.env")}, AFTER_D2, probe)
+
+
+def test_lab_provider_waits_for_a_down_server_and_gives_up_only_after_the_wait():
+    with tempfile.TemporaryDirectory() as d:
+        ft, answers = _FakeTime(), [None, None, dict(LAB_INFO)]
+        cfg = llm.resolve_config(_lab_env(d), AFTER_D2, lambda base, headers=None: answers.pop(0),
+                                 sleep=ft.sleep, clock=ft.clock)
+        assert cfg.model == "qwen4-35b-a3b" and ft.sleeps == [30.0, 60.0]
+        ft = _FakeTime()
+        exc = raises(llm.LLMNotConfigured, llm.resolve_config, {**_lab_env(d), "EUREKA_LLM_WAIT_S": "600"},
+                     AFTER_D2, lambda base, headers=None: None, ft.sleep, ft.clock)
+        assert "never fall back" in str(exc) and sum(ft.sleeps) <= 600 and len(ft.sleeps) >= 3
+
+
+def test_lab_client_sends_the_key_as_a_header_retries_outages_and_429_and_fails_fast_on_401():
+    import urllib.error
+
+    with tempfile.TemporaryDirectory() as d:
+        env = _lab_env(d)
+        cfg = llm.resolve_config(env, AFTER_D2, lambda base, headers=None: dict(LAB_INFO))
+        sent, script = [], [urllib.error.URLError("connection refused"),
+                            urllib.error.HTTPError(LAB_URL, 429, "Too Many Requests", {}, None),
+                            urllib.error.HTTPError(LAB_URL, 503, "Loading model", {}, None),
+                            openai_reply(fixture("00"))]
+
+        def http(url, body=None, headers=None, timeout=0):
+            sent.append((url, body, headers))
+            r = script.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        ft = _FakeTime()
+        c = llm.Client(cfg, http=http, env=env, sleep=ft.sleep, clock=ft.clock)
+        msgs = prompts.initial_messages("transport")
+        out = c.chat(msgs, {"temperature": 1.0, "max_tokens": 8192, "seed": 2, "enable_thinking": False})
+        assert out["text"] == fixture("00") and c.retries == 3 and ft.sleeps == [30.0, 60.0, 120.0]
+        assert all(u == LAB_URL + "/v1/chat/completions" and h == {"Authorization": "Bearer " + LAB_KEY}
+                   for u, _, h in sent)
+        assert all(LAB_KEY not in json.dumps(b) for _, b, _ in sent)
+        assert sent[-1][1]["chat_template_kwargs"] == {"enable_thinking": False} and c.cost_usd(out["usage"]) == 0.0
+
+        def deny(url, body=None, headers=None, timeout=0):
+            raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+
+        ft = _FakeTime()
+        exc = raises(RuntimeError, llm.Client(cfg, http=deny, env=env, sleep=ft.sleep, clock=ft.clock).chat,
+                     msgs, {"temperature": 1.0, "max_tokens": 8192})
+        assert "401" in str(exc) and LAB_KEY not in str(exc) and ft.sleeps == []
+
+        def down(url, body=None, headers=None, timeout=0):
+            raise urllib.error.URLError("no route to host")
+
+        ft = _FakeTime()
+        exc = raises(RuntimeError, llm.Client(cfg, http=down, env={**env, "EUREKA_LLM_WAIT_S": "900"},
+                                              sleep=ft.sleep, clock=ft.clock).chat,
+                     msgs, {"temperature": 1.0, "max_tokens": 8192})
+        assert "no fallback" in str(exc) and sum(ft.sleeps) <= 900 and LAB_KEY not in str(exc)
+
+
+def test_a_lab_run_books_no_gpu_hours_for_generation_and_records_model_and_server_everywhere():
+    with tempfile.TemporaryDirectory() as d:
+        env = _lab_env(d)
+        cfg = llm.resolve_config(env, AFTER_D2, lambda base, headers=None: dict(LAB_INFO))
+
+        def http(url, body=None, headers=None, timeout=0):
+            return openai_reply(fixture("01"))
+
+        h, runner, clock = make_harness(d, client_factory=lambda c: llm.Client(c, http=http, env=env))
+        g = h.gen(1, cfg, {"proxy_iterations": 10})
+        assert g["valid"] == 8 and g["cache_misses"] == 8, g
+        cand = json.loads((h.round_dir(1) / "cand_0" / "candidate.json").read_text())
+        assert cand["params"]["model_file"] == LAB_INFO["model_path"]
+        assert cand["params"]["enable_thinking"] is False
+        gens = [e for e in h.ledger.entries("lift") if e["phase"] == "gen"]
+        assert len(gens) == 8 and all(e["gpu_s"] == 0.0 for e in gens)        # D40: not the 5090
+        h.train(1)
+        es = h.ledger.entries("lift")
+        assert {e["phase"] for e in es} == {"gen", "proxy"}
+        for e in es:
+            assert (e["llm_provider"], e["llm_model"], e["llm_server"], e["llm_model_file"]) == \
+                ("lab", "qwen4-35b-a3b", LAB_URL, LAB_INFO["model_path"]), e
+        assert abs(h.ledger.gpu_hours("lift") - 8 * 0.3) < 1e-6                # only the proxies count
+        rep = h.report()
+        assert "llm_wall_hours_run" in rep["accounting"] and LAB_KEY not in json.dumps(rep)
+        md = (h.run_dir / "report.md").read_text()
+        assert "Qwen3.8-27B" in md and LAB_URL in md and LAB_KEY not in md
+        ta = h.track_argv(rep, task_id="t_x")
+        assert f"llm_server={LAB_URL}" in ta and f"llm_model_file={LAB_INFO['model_path']}" in ta
+        assert "model=qwen4-35b-a3b" in ta and any(a.startswith("llm_wall_hours=") for a in ta)
+        assert LAB_KEY not in " ".join(ta)
+        # the run is pinned to the weights file as well as the model id
+        other = llm.resolve_config(env, AFTER_D2, lambda base, headers=None: {**LAB_INFO, "model_path": "Q8_0.gguf"})
+        h2, _, _ = make_harness(d)
+        exc = raises(harness.Precondition, h2.gen, 2, other)
+        assert "model file" in str(exc)
+        # nothing written anywhere holds the key
+        for p in (Path(d) / "nas").rglob("*"):
+            if p.is_file():
+                assert LAB_KEY not in p.read_text(errors="replace"), p
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = skipped = 0
