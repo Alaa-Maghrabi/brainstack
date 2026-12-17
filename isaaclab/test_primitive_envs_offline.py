@@ -1332,7 +1332,7 @@ class WrapperTest(unittest.TestCase):
     def test_usage_errors_exit_2(self):
         for argv in (
             ("check",),
-            ("check", "--primitive", "press"),
+            ("check", "--primitive", "pour"),  # push / press are valid since t_b10c0e5c
             ("bogus", "--primitive", "tilt"),
             ("eval", "--primitive", "tilt", "--checkpoint", "model.pt"),
             (

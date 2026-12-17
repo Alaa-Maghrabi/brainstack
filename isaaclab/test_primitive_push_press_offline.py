@@ -590,6 +590,297 @@ class SeedAndRangeTest(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# Part 2 wiring (t_b10c0e5c): train guard, wrapper, eval CLI guard, GPU-check verdict and
+# invalid-reset rules, tracking of a press run. Host half.
+# --------------------------------------------------------------------------- #
+WRAPPER = REPO / "scripts" / "primitive.sh"
+
+
+def good_contact_check(primitive="push", **over):
+    ranges = lab.contact_param_ranges(primitive)
+    names = list(ranges)
+    stats = {
+        "primitive": primitive,
+        "device": "cuda:0",
+        "num_envs": 4096,
+        "action_dim": 7,
+        "arm_action": ["TcpDeltaPoseAction", "TcpDifferentialIKAction"],
+        "ik_relative": True,
+        "gripper_action": "GripperCommandAction",
+        "reward_tag": "handwritten",
+        "finite": True,
+        "steps": 299,
+        "param_names": names,
+        "param_std": [
+            0.0 if i in lab.CONSTANT_PARAMS[primitive] else 0.1 for i in range(len(names))
+        ],
+        "param_min": [ranges[k][0] for k in names],
+        "param_max": [ranges[k][1] for k in names],
+        "param_unique": 4096,
+        "size_std": [0.0005, 0.0005, 0.0005],
+        "start_std": [0.05, 0.14],
+        "mass_std": 0.03,
+        "friction_std": 0.1,
+        "surface_friction_std": 0.1,
+        "invalid": {k: 0 for k in lab.CONTACT_CHECK_INVALID},
+        "invalid_any": 0,
+        "do_nothing_successes": 0,
+    }
+    stats.update(over)
+    return stats
+
+
+class ContactCheckVerdictTest(unittest.TestCase):
+    def test_a_good_run_passes_for_both(self):
+        for p in ("push", "press"):
+            self.assertEqual(lab.evaluate_contact_check(good_contact_check(p)), [], p)
+
+    def test_each_criterion_fails_on_its_own(self):
+        cases = {
+            "device": "cpu",
+            "action_dim": 8,
+            "arm_action": ["DifferentialInverseKinematicsAction"],
+            "ik_relative": False,
+            "gripper_action": "JointPositionAction",
+            "reward_tag": "eureka:abc",
+            "finite": False,
+            "steps": 0,
+            "param_unique": 10,
+            "size_std": [0.0, 0.0005, 0.0005],
+            "start_std": [0.05, 0.0],
+            "mass_std": 0.0,
+            "friction_std": None,
+            "do_nothing_successes": 100,
+            "invalid_any": 100,
+        }
+        for key, value in cases.items():
+            self.assertTrue(lab.evaluate_contact_check(good_contact_check(**{key: value})), key)
+        self.assertTrue(
+            lab.evaluate_contact_check(good_contact_check("press", surface_friction_std=0.0))
+        )
+        # push has no slab: its friction key is not required
+        self.assertEqual(
+            lab.evaluate_contact_check(good_contact_check("push", surface_friction_std=None)), []
+        )
+
+    def test_held_or_solved_at_reset_fails_even_below_the_invalid_rate(self):
+        for key in ("held_at_reset", "success_at_reset"):
+            inv = {k: 0 for k in lab.CONTACT_CHECK_INVALID}
+            inv[key] = 1
+            why = lab.evaluate_contact_check(good_contact_check(invalid=inv, invalid_any=1))
+            self.assertTrue(any(key in w for w in why), why)
+        inv = {k: 0 for k in lab.CONTACT_CHECK_INVALID}
+        inv["not_resting"] = 81  # 81 / 4096 < 2 %: reported, passes
+        self.assertEqual(
+            lab.evaluate_contact_check(good_contact_check(invalid=inv, invalid_any=81)), []
+        )
+        self.assertTrue(lab.evaluate_contact_check(good_contact_check(invalid_any=82)))
+        missing = {k: 0 for k in lab.CONTACT_CHECK_INVALID[1:]}
+        self.assertTrue(lab.evaluate_contact_check(good_contact_check(invalid=missing)))
+
+    def test_command_ranges_and_variation(self):
+        g = good_contact_check("press")
+        lo = list(g["param_min"])
+        lo[3] = lab.PRESS_FORCE_MIN_RANGE[0] - 0.1  # a band below the measured range
+        self.assertTrue(lab.evaluate_contact_check(dict(g, param_min=lo)))
+        hi = list(g["param_max"])
+        hi[4] = 19.5
+        self.assertTrue(lab.evaluate_contact_check(dict(g, param_max=hi)))
+        std = list(g["param_std"])
+        std[0] = 0.0  # point_x constant: refused; point_z constant: by design
+        self.assertTrue(lab.evaluate_contact_check(dict(g, param_std=std)))
+        self.assertEqual(lab.contact_param_ranges("press")["point_z"], (lab.PRESS_SURFACE_TOP,) * 2)
+        self.assertEqual(lab.contact_param_ranges("press")["force_max"], (9.4, 19.0))
+        self.assertEqual(lab.contact_param_ranges("push")["distance"], lab.PUSH_DISTANCE_RANGE)
+        self.assertTrue(lab.evaluate_contact_check(dict(g, param_names=["a"])))
+        self.assertTrue(lab.evaluate_contact_check(dict(good_contact_check(), primitive="tilt")))
+        with self.assertRaises(KeyError):
+            lab.contact_param_ranges("transport")
+        self.assertEqual(list(lab.contact_param_ranges("press")), list(primitives.PARAMS["press"]))
+        self.assertEqual(list(lab.contact_param_ranges("push")), list(primitives.PARAMS["push"]))
+
+
+class InvalidResetRulesTest(unittest.TestCase):
+    """`primitive_check.invalid_resets` on numpy rows, one env per rule."""
+
+    @classmethod
+    def setUpClass(cls):
+        import primitive_check
+
+        cls.f = staticmethod(primitive_check.invalid_resets)
+
+    def test_one_env_per_rule(self):
+        n = 10
+        held = np.zeros(n, bool)
+        succ = np.zeros(n, bool)
+        obj = np.tile([0.5, 0.0], (n, 1))
+        tcp = np.tile([0.3, 0.0], (n, 1))  # 20 cm away
+        point = np.tile([0.5, 0.2], (n, 1))  # 20 cm away
+        force = np.zeros(n)
+        z_err = np.zeros(n)
+        moved = np.zeros(n)
+        early = np.zeros(n, bool)
+        held[0] = True
+        succ[1] = True
+        tcp[2] = [0.5, 0.0799]  # 7.99 cm
+        obj[3] = [0.61, 0.0]  # outside x 0.40..0.60
+        tcp[3] = [0.3, 0.0]
+        point[3] = [0.61, 0.2]
+        point[4] = [0.5, 0.1199]
+        force[5] = 0.01
+        early[6] = True
+        z_err[7] = -0.0101
+        moved[8] = 0.0101
+        m = self.f(held, succ, obj, tcp, z_err, moved, early, point_xy=point, force0=force)
+        self.assertEqual(tuple(m), lab.CONTACT_CHECK_INVALID)
+        hits = {k: [int(i) for i in np.flatnonzero(v)] for k, v in m.items()}
+        self.assertEqual(
+            hits,
+            {
+                "held_at_reset": [0],
+                "success_at_reset": [1],
+                "tcp_too_close": [2],
+                "object_outside_box": [3],
+                "point_too_close": [4],
+                "force_at_reset": [5],
+                "early_during_settle": [6],
+                "not_resting": [7],
+                "moved_during_settle": [8],
+            },
+        )
+
+    def test_limits_themselves_are_valid_and_push_has_no_point_or_force(self):
+        n = 2
+        obj = np.array([[0.40, -0.25], [0.60, 0.25]])
+        tcp = obj + [lab.START_TCP_CLEARANCE + 1e-9, 0.0]
+        z = np.array([lab.REST_Z_TOL, -lab.REST_Z_TOL])
+        m = self.f(np.zeros(n, bool), np.zeros(n, bool), obj, tcp, z, np.full(n, lab.REST_XY_TOL),
+                   np.zeros(n, bool))  # fmt: skip
+        self.assertFalse(any(v.any() for v in m.values()), m)
+
+
+class ContactWiringTest(unittest.TestCase):
+    def test_train_guard_accepts_push_and_press_with_the_reference_only(self):
+        import primitive_train
+
+        for task in (lab.PUSH_TASK, lab.PRESS_TASK):
+            self.assertIsNone(primitive_train.check_argv(["--task", task, "--seed", "42"]))
+            self.assertIsNone(
+                primitive_train.check_argv(["--task", task, "--reward", "handwritten"])
+            )
+            for tag in (lab.REWARD_TAG_V2, lab.REWARD_TAG_V2B, lab.REWARD_TAG_V2C):
+                why = primitive_train.check_argv(["--task", task, "--reward", tag])
+                self.assertIn("reference only", why)
+            self.assertIn(
+                "'val'", primitive_train.check_argv(["--task", task, "--seed", "1000000"])
+            )
+            self.assertIn(
+                "'test_id'", primitive_train.check_argv(["--task", task, "--seed=3000000"])
+            )
+        self.assertIn(
+            "--task", primitive_train.check_argv(["--task", "Isaac-Synergy-Wipe-Franka-v0"])
+        )
+
+    def test_eval_cli_refuses_the_held_object_diagnostics_on_push_and_press(self):
+        args = types.SimpleNamespace(
+            task=lab.PRESS_TASK, checkpoint="/c/model_1.pt", checkpoint_sha256=None,
+            off_axis=False, hold_still=False, arm_term="primitive", reward="handwritten",
+        )  # fmt: skip
+        self.assertIsNone(pe.check_policy_args(args))
+        for over in ({"off_axis": True}, {"hold_still": True, "checkpoint": None}):
+            why = pe.check_policy_args(types.SimpleNamespace(**{**vars(args), **over}))
+            self.assertIn("transport and tilt only", why)
+        held = types.SimpleNamespace(**{**vars(args), "task": lab.TILT_TASK, "off_axis": True})
+        self.assertIsNone(pe.check_policy_args(held))
+
+    @unittest.skipUnless(WRAPPER.is_file(), "scripts/ is not mounted here")
+    def test_wrapper_runs_check_train_and_eval_on_push_and_press(self):
+        import subprocess
+
+        def run(*argv):
+            return subprocess.run(
+                ["bash", str(WRAPPER), *argv, "--dry-run"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=REPO,
+                env={"PATH": "/usr/bin:/bin", "NAS_CHECKPOINTS": "/nas/ckpt",
+                     "ISAACLAB_IMAGE": "brainstack-isaaclab:test"},
+            )  # fmt: skip
+
+        for p, task in lab.CONTACT_TASKS.items():
+            r = run("check", "--primitive", p)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for needle in ("primitive_check.py", f"--task {task}", "--num_envs 4096",
+                           f"--out /checkpoints/isaaclab/primitives/check/{p}_check_seed0.json"):  # fmt: skip
+                self.assertIn(needle, r.stdout)
+            r = run("train", "--primitive", p, "--max_iterations", "1500", "--seed", "42")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(
+                f"primitive-train --task {task} --headless --max_iterations 1500", r.stdout
+            )
+            r = run("eval", "--primitive", p, "--checkpoint", "/checkpoints/x/model_1499.pt")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for needle in (
+                f"--task {task}",
+                "--seed 1000000",
+                "--episodes 4096",
+                "--reward handwritten",
+            ):
+                self.assertIn(needle, r.stdout)
+            for extra in (("--off-axis",), ("--hold-still",)):
+                argv = ["eval", "--primitive", p, *extra]
+                if extra == ("--off-axis",):
+                    argv += ["--checkpoint", "/checkpoints/x/model_1499.pt"]
+                r = run(*argv)
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn("transport and tilt only", r.stderr)
+        r = run("check", "--primitive", "wipe")
+        self.assertEqual(r.returncode, 2)
+
+    @unittest.skipUnless((REPO / "scripts/primitive_track.py").is_file(), "needs scripts/")
+    def test_a_tracked_press_run_names_the_force_helper_and_its_evidence(self):
+        import json as _json
+
+        sys.path.insert(0, str(REPO / "scripts"))
+        import primitive_track as pt
+
+        ckpt = "/checkpoints/isaaclab/runs/logs/rsl_rl/synergy_press_franka/x/model_1499.pt"
+
+        def logs(p):
+            train = "\n".join([
+                "  Learning iteration 1499/1500  ", f"  Total steps: {4096 * 24 * 1500} ",
+                "  Mean reward: 1.0", "  Mean episode length: 250.00", "  Mean action std: 0.3",
+                "  Metrics/primitive/success: 0.5", "Training time: 1400.0 seconds",
+                f"PRIMITIVE_TRAIN_CKPT: {ckpt.replace('press', p)}", "PRIMITIVE_TRAIN_OK",
+                "PRIMITIVE_WALL_S: 1500",
+                f"PRIMITIVE_RUN: mode=train primitive={p} commit=abc123def456 args=--seed 42",
+            ])  # fmt: skip
+            s = {"checkpoint": ckpt.replace("press", p), "primitive": p, "split": "val",
+                 "reward": "handwritten", "seed": 1000000, "episodes": 4096, "successes": 10,
+                 "success_rate": 10 / 4096, "wilson95": [0.001, 0.004], "early_done": 0,
+                 "held_final": 0, "ever_success": 20, "error_median": 1.0, "error_unit": "N",
+                 "tolerance": 0.5, "scored_at_step": 249, "task": lab.ALL_TASKS[p],
+                 "git_commit": "abc123def456"}  # fmt: skip
+            ev = "\n".join([
+                "PRIMITIVE_EVAL_SUMMARY: " + _json.dumps(s),
+                "PRIMITIVE_EVAL_TRACKING: " + _json.dumps(pe.tracking_payload(s)),
+                "PRIMITIVE_EVAL_OK: 10/4096", "PRIMITIVE_WALL_S: 60",
+                f"PRIMITIVE_RUN: mode=eval primitive={p} commit=abc123def456 args=",
+            ])  # fmt: skip
+            return pt.read_train(train), pt.read_eval(ev)
+
+        for p in ("push", "press"):
+            joined = " ".join(pt.track_argv(p, *logs(p), task_id="t_x"))
+            self.assertIn(f"--experiment synergy/w1/franka-{p}-ref", joined)
+            self.assertIn("reward=handwritten", joined)
+            self.assertIn("gpu_hours=0.4333", joined)
+            self.assertEqual("force_evidence=t_99625caa" in joined, p == "press")
+            self.assertEqual("force_signal=force.normal_force(" in joined, p == "press")
+        self.assertEqual(pt.main(["--primitive", "press", "--off-axis"]), 2)
+
+
+# --------------------------------------------------------------------------- #
 # In-image half
 # --------------------------------------------------------------------------- #
 def _press_scorer_torch(forces, bands):
