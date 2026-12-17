@@ -108,7 +108,15 @@ def test_selector_sources_import_only_stdlib_numpy_torch_and_synergy():
         "torch",
         "synergy",
     }
-    torch_free = {"__init__.py", "conformal.py", "report.py", "rule_switch.py", "synth.py"}
+    torch_free = {
+        "__init__.py",
+        "calib_size.py",
+        "conformal.py",
+        "decisions.py",
+        "report.py",
+        "rule_switch.py",
+        "synth.py",
+    }
     for path in sorted(HERE.glob("*.py")):
         if path.name.startswith("test_"):
             continue

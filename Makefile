@@ -87,7 +87,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.pour.test isaaclab.pour.track \
         isaaclab.wipe.test isaaclab.wipe.track \
         isaaclab.stamp.test isaaclab.stamp.prim isaaclab.stamp.prim.test \
-        synergy.test synergy.gen synergy.compound synergy.compound.test synergy.policy synergy.track synergy.plan synergy.status synergy.validate \
+        synergy.test synergy.gen synergy.compound synergy.compound.test synergy.policy synergy.track synergy.plan synergy.status synergy.validate synergy.selector.pilot synergy.selector.track \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
         notebooks.run notebooks.strip notebooks.strip.check notebooks.gitfilter notebooks.shell \
@@ -542,7 +542,7 @@ isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
 		--entrypoint bash $(ISAACLAB_IMAGE)
 
-synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/leakage, post-conditions, start states, failures, schema, stats.py, status.py (MILESTONES/DECISIONS parsers + env probes), the toy executor / decision model / forward model of notebooks 07-09, the toy loop / edge budget / baseline rows of notebooks 10-12, the Pilot B executor core (synergy/executor/: flow matching, F1/F2/F3, DAgger on a 2-D toy, size report), the Pilot C selector core (synergy/selector/: decision heads, split conformal on calib rows only, coverage report, rule-switch baseline, synthetic rows) — host python3, then in the Isaac Lab image on the TREE with pyarrow (dataset write/read-back) and torch on CPU (executor, selector)
+synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/leakage, post-conditions, start states, failures, schema, stats.py, status.py (MILESTONES/DECISIONS parsers + env probes), the toy executor / decision model / forward model of notebooks 07-09, the toy loop / edge budget / baseline rows of notebooks 10-12, the Pilot B executor core (synergy/executor/: flow matching, F1/F2/F3, DAgger on a 2-D toy, size report), the Pilot C selector core (synergy/selector/: decision heads, split conformal on calib rows only, coverage report, rule-switch baseline, synthetic rows) and Pilot C's decision rows, calib-size curve and failure rates (D50) — host python3, then in the Isaac Lab image on the TREE with pyarrow (dataset write/read-back) and torch on CPU (executor, selector)
 	python3 synergy/test_stats_offline.py
 	python3 synergy/test_status_offline.py
 	python3 synergy/test_toy_offline.py
@@ -556,6 +556,7 @@ synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/le
 		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/executor/test_executor_offline.py --require-torch
 	python3 synergy/selector/test_selector_offline.py
+	python3 synergy/test_pilot_c_offline.py
 	docker run --rm --platform linux/amd64 \
 		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/selector/test_selector_offline.py --require-torch
@@ -591,6 +592,12 @@ synergy.validate: ## Validate a sharded synergy dataset as a whole, from disk (n
 		-v $(NAS_DATASETS):/data:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/dataset_manifest.py validate \
 		/data/lerobot/brainstack/synergy_franka_$(NAME)_$(SPLIT)
+
+synergy.selector.pilot: ## Pilot C: train the first selector on a sharded dataset and measure the calib size it needs (GPU, DECISIONS D50): reads train / val / calib only, judged on val -> selector.pt, report.json, predictions.npz — ARGS="--name pilotc-s3 --out /abs/dir [--subsets 500] [--epochs N] [--sizes 7,14,28]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) NAS_DATASETS="$(NAS_DATASETS)" bash scripts/selector_pilot.sh $(ARGS)
+
+synergy.selector.track: ## Log one selector pilot's report.json to MLflow synergy/w4/selector-pilot, one run per training seed — ARGS="--report /abs/dir/report.json [--task-id t_x] [--print]"
+	@python3 scripts/selector_pilot_track.py $(ARGS)
 
 # Notebooks (objective t_507b2ec6, W8; notebooks/README.md). JupyterLab binds 127.0.0.1:8605
 # ONLY (token auth, token in ~/.config/brainstack/notebooks.token, never in git); from the

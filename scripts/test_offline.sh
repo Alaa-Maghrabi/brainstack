@@ -245,6 +245,12 @@ else
     fail "synergy: test_synergy_offline.py (host) failed"
     printf '%s\n' "$sy_out" | sed 's/^/    /' | tail -25
 fi
+if pc_out="$(timeout 300 python3 synergy/test_pilot_c_offline.py 2>&1)"; then
+    pass "synergy: test_pilot_c_offline.py (host) ok — $(suite_summary "$pc_out")"
+else
+    fail "synergy: test_pilot_c_offline.py (host) failed"
+    printf '%s\n' "$pc_out" | sed 's/^/    /' | tail -25
+fi
 if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
     skip "synergy: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — dataset write/read-back"
 elif syi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
