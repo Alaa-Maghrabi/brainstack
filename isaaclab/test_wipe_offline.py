@@ -17,6 +17,8 @@ Host half (wipe_lab.py, postcond.py, numpy):
   * the wipe as primitive parameters, the scripted reference
   * postcond.py: press / push against synergy.primitives' checkers, the press clock, the
     PLAN.md 4.9 column names, schema validation of a press + push episode
+  * `settle_start_state` (reset, one hold step, reset after every start-state change) on a
+    fake env with the measured box jump, and its verdict
   * the check's verdict, scripts/wipe_check.sh argv, the Makefile switch, scripts/wipe_track.py
 In-image half (torch, Isaac Lab config classes, no Kit):
   * `WipeEnvCfg` without a force band does not validate; `make_env_cfg` builds the scene of
@@ -576,6 +578,101 @@ class PostConditions(unittest.TestCase):
         )
 
 
+class FakeWipeEnv:
+    """The measured defect, nothing else: the first step after a start state was put in moves
+    the box 0.55 mm; a reset puts the box back; a moving arm (non-zero action) pushes it."""
+
+    def __init__(self):
+        self.calls, self.state, self.fresh = [], start(0), True
+        self.box = None
+
+    def install(self, state):
+        self.calls.append("install")
+        self.state, self.fresh = state, True
+
+    def reset(self):
+        self.calls.append("reset")
+        self.box = np.array(self.state.object_pos)
+        return {"policy": len(self.calls)}, {}
+
+    def step(self, action):
+        self.calls.append("step")
+        self.box = self.box + np.array([5.5e-4 if self.fresh else 4e-7, 0.0, 0.0])
+        self.box[1] += float(np.abs(np.asarray(action)[:6]).sum())
+        self.fresh = False
+
+    def read_back(self):
+        return dict(wipe_lab.state_arrays(self.state), object_pos=self.box.copy())
+
+
+HOLD = np.array([0.0] * 6 + [1.0])
+
+
+class SettleAfterStartState(unittest.TestCase):
+    def moved_by_next_step(self, env) -> float:
+        before = env.box.copy()
+        env.step(HOLD)
+        return float(np.abs(env.box - before).max())
+
+    def test_without_it_the_scored_episode_starts_with_the_jump(self):
+        env = FakeWipeEnv()
+        env.install(start(1))
+        env.reset()
+        self.assertGreater(self.moved_by_next_step(env), wipe_lab.SETTLE_TOL_POS)
+
+    def test_every_switch_is_settled(self):
+        env = FakeWipeEnv()
+        for seed in (1, 2, 3, 0):
+            env.calls.clear()
+            target = start(seed)
+            obs, info, moved = wipe_lab.settle_start_state(
+                env, HOLD, install=lambda s=target: env.install(s), watch=env.read_back
+            )
+            self.assertEqual(env.calls, ["install", "reset", "step", "reset"])
+            self.assertEqual((obs, info), ({"policy": 4}, {}))  # the LAST reset's observation
+            self.assertIs(env.state, target)
+            self.assertAlmostEqual(moved["object_pos"], 5.5e-4)  # the jump, taken off the record
+            np.testing.assert_array_equal(env.box, target.object_pos)  # back at the saved state
+            self.assertLess(self.moved_by_next_step(env), wipe_lab.SETTLE_TOL_POS)
+
+    def test_the_first_reset_of_a_process(self):
+        env = FakeWipeEnv()
+        _, _, moved = wipe_lab.settle_start_state(env, HOLD)
+        self.assertEqual(env.calls, ["reset", "step", "reset"])
+        self.assertIsNone(moved)
+        self.assertLess(self.moved_by_next_step(env), wipe_lab.SETTLE_TOL_POS)
+
+    def test_switch_seeds_stay_in_the_scene_check_blocks(self):
+        for seed in (0, 5, 999_999, 1_999_999):
+            seeds = wipe_lab.switch_seeds(seed)
+            self.assertEqual(len(set(seeds) - {seed}), 3)
+            for s in seeds:
+                wipe_lab.check_split("none", s)  # raises for a calib or test seed
+
+    def test_verdict(self):
+        good = good_stats()["settle"]
+        self.assertEqual(wipe_lab.evaluate_settle(good), [])
+        # the recorded jumps (4.4e-4 to 7.9e-4 m) are far above the tolerance, the recorded
+        # later steps (up to 5.1e-7 m, 9.2e-6) below it
+        self.assertEqual((wipe_lab.SETTLE_TOL_POS, wipe_lab.SETTLE_TOL_QUAT), (1e-5, 1e-4))
+        for value in (4.4e-4, 1.1e-5, float("nan"), None):
+            bad = good_stats()["settle"]
+            bad[2]["moved_after_settle"]["object_pos"] = value
+            self.assertIn("moved object_pos", "; ".join(wipe_lab.evaluate_settle(bad)))
+        bad = good_stats()["settle"]
+        bad[0]["moved_after_settle"]["object_quat"] = 1.1e-4
+        self.assertIn("moved object_quat", "; ".join(wipe_lab.evaluate_settle(bad)))
+        bad = good_stats()["settle"]
+        bad[1]["restored"]["object_pos"] = 5.5e-4
+        self.assertIn("not at the saved state", "; ".join(wipe_lab.evaluate_settle(bad)))
+        self.assertIn("3 start-state switches", "; ".join(wipe_lab.evaluate_settle(good[:3])))
+        self.assertIn("0 start-state switches", "; ".join(wipe_lab.evaluate_settle(None)))
+        # what the settling step itself moved is information
+        bad = good_stats()["settle"]
+        bad[1]["settle_step_moved"]["object_pos"] = 7.9e-4
+        self.assertEqual(wipe_lab.evaluate_settle(bad), [])
+
+
 def good_stats() -> dict:
     zero = dict.fromkeys(wipe_lab.READBACK_KEYS, 0.0)
     demo = {"columns_ok": True, "tracker_matches_trace": True, "covered_fraction": 1.0}
@@ -593,6 +690,10 @@ def good_stats() -> dict:
         "start_state": {"path_length": 0.21},
         "restore": {"saved_vs_readback": dict(zero, object_pos=2e-8), "between_restores": zero, "after_episode": zero, "id_roundtrip": True},
         "reset": {"explicit": dict(reset), "auto": dict(reset)},
+        "settle": [
+            {"seed": s, "restored": dict(zero), "settle_step_moved": dict(zero), "moved_after_settle": dict(zero, object_pos=5e-7)}
+            for s in (1, 2, 3, 0)
+        ],
         "sliding": [{"depth_m": 0.002, "force_mean_n": 7.0}],
         "demos": {
             "wipe": dict(demo, success=True, expected_success=True),
@@ -637,6 +738,7 @@ class CheckVerdict(unittest.TestCase):
         self.assertIn("were not pressing", self.broken(reset__auto__force_before_n=0.0))
         self.assertIn("reset (auto)", self.broken(reset__auto={}))
         self.assertIn("no sliding-force", self.broken(sliding=[]))
+        self.assertIn("0 start-state switches", self.broken(settle=[]))
         self.assertIn("no scripted demo succeeded", self.broken(demos__wipe__success=False))
         self.assertIn(
             "no scripted demo failed",

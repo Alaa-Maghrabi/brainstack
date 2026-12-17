@@ -6,7 +6,8 @@
                 bookkeeping of `wipe_lab.advance`), `tracker`, `covered_cells`,
                 `covered_fraction`, `wipe_success`, `last_episode`
   * start state `make_start_state` (seed -> draw -> forward kinematics -> `WipeStartState`),
-                `set_start_state`, `restore`, `read_back`, and the reset event
+                `set_start_state`, `settle_start_state` (call it after EVERY change of the
+                start state, before scoring), `restore`, `read_back`, and the reset event
                 `reset_to_start_state`: every reset writes the SAME saved state
   * observations `object_pose_b`, `normal_force_obs`, `path_obs`
 
@@ -28,6 +29,7 @@ import torch  # noqa: E402
 from isaaclab.utils.math import subtract_frame_transforms  # noqa: E402
 
 import force  # noqa: E402
+import primitive_lab as lab  # noqa: E402
 import wipe_lab  # noqa: E402
 from pour_mdp import _joint_ids, _t, tcp_action, tcp_pose_at  # noqa: E402, F401  (robot-only helpers)
 
@@ -179,7 +181,8 @@ def start_state(env) -> wipe_lab.WipeStartState:
 
 
 def set_start_state(env, state: wipe_lab.WipeStartState) -> None:
-    """The state every following reset restores."""
+    """The state every following reset restores. Before a SCORED episode use
+    `settle_start_state`: the first step after a change can move the box."""
     if state.variant != env.cfg.variant:
         raise wipe_lab.WipeConfigError(
             f"start state {state.id} is of variant {state.variant!r}, the env of {env.cfg.variant!r}"
@@ -187,6 +190,27 @@ def set_start_state(env, state: wipe_lab.WipeStartState) -> None:
     if state.path_length < wipe_lab.MIN_PATH_LENGTH - 1e-9:
         raise wipe_lab.WipeConfigError(f"start state {state.id}: path below 20 cm")
     env.wipe_start = state
+
+
+def hold_action(env) -> torch.Tensor:
+    """(N, 7) zero delta pose, gripper closed: the arm holds still."""
+    a = torch.zeros(env.num_envs, lab.ACTION_DIM, device=env.device)
+    a[:, 6] = 1.0
+    return a
+
+
+def settle_start_state(env, state: wipe_lab.WipeStartState | None = None, measure: bool = False):
+    """Switch every env to `state` (None: keep the env's own, e.g. at a process's first reset)
+    and make it ready for a scored episode: reset, one hold step, reset -> (obs, info, moved).
+
+    For the arm runner: call it after EVERY start-state change and start scoring from the
+    returned observation. `measure` also reports what the hold step moved (env 0)."""
+    return wipe_lab.settle_start_state(
+        env,
+        hold_action(env),
+        install=None if state is None else lambda: set_start_state(env, state),
+        watch=(lambda: read_back(env)) if measure else None,
+    )
 
 
 def make_start_state(env, seed: int, split: str | None = None) -> wipe_lab.WipeStartState:

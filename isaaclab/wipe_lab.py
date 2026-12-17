@@ -19,6 +19,7 @@ What is decided and tested here without Kit:
   * the start state: `draw_start` (from the seed alone) -> `realise` (with the TCP pose the
     simulator's forward kinematics gives) -> `WipeStartState`, saved under a content id by
     `WipeStartStore`. Every arm restores the SAME saved state (`wipe_mdp.restore`)
+  * `settle_start_state`: the step and reset every start-state change needs before scoring
   * the wipe's primitive parameters (`wipe_plan`: press point and band, push direction and
     distance) and the time-indexed scripted reference (`reference`) that `wipe_check.py` tracks
   * the GPU check's verdict (`evaluate_check`)
@@ -512,6 +513,69 @@ def assert_restored(saved, readback: dict, tol: float = RESTORE_TOL) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# After a start-state change: one hold step, then a reset, before anything is scored
+# --------------------------------------------------------------------------- #
+# The first control step after a start state is put in (the process's first reset, or a switch
+# to another state) can move the box by 0.4 to 0.8 mm; after one step and a reset on the SAME
+# state it moves by about 5e-7 m. The cause is not known. Written down before the first run
+# judged by them (DECISIONS.md D43).
+SETTLE_TOL_POS = 1.0e-5  # m the box may move in the first step after `settle_start_state`
+SETTLE_TOL_QUAT = 1.0e-4  # quaternion component, same step (normal: up to 9e-6)
+MIN_SETTLE_SWITCHES = 4  # start-state switches a scene check must cover
+
+
+def settle_start_state(env, hold_action, install=None, watch=None):
+    """Put a start state in and make the env ready for a SCORED episode -> (obs, info, moved).
+
+    `install()` (optional) makes the new state the env's start state. Then: reset, ONE step of
+    `hold_action`, reset. Call it after EVERY start-state change, the first reset of a process
+    included, and start the scored episode from the returned observation, with no further
+    reset. `watch()` (optional) returns a read-back: `moved` is then what the hold step moved
+    (`restore_errors`), else None. `wipe_mdp.settle_start_state` is the one to call."""
+    if install is not None:
+        install()
+    env.reset()
+    before = watch() if watch is not None else None
+    env.step(hold_action)
+    moved = restore_errors(before, watch()) if watch is not None else None
+    obs, info = env.reset()
+    return obs, info, moved
+
+
+def switch_seeds(seed: int, n: int = MIN_SETTLE_SWITCHES - 1) -> list[int]:
+    """`n` other scene-check seeds next to `seed` (train / val blocks only)."""
+    out, k = [], 1
+    while len(out) < n:
+        for s in (seed + k, seed - k):
+            if s >= 0 and splits.split_of(s) in ("train", "val") and len(out) < n:
+                out.append(s)
+        k += 1
+    return out
+
+
+def evaluate_settle(switches: list | None) -> list[str]:
+    """Failed criteria of the start-state switches of a wipe check (empty = pass): after
+    `settle_start_state` the env is at the saved state, and its next step leaves the box."""
+    switches = switches or []
+    problems = []
+    if len(switches) < MIN_SETTLE_SWITCHES:
+        problems.append(
+            f"settle: {len(switches)} start-state switches, needs {MIN_SETTLE_SWITCHES}"
+        )
+    for s in switches:
+        restored, moved = s.get("restored") or {}, s.get("moved_after_settle") or {}
+        if not restored or not all(v <= RESTORE_TOL for v in restored.values()):
+            problems.append(f"settle (seed {s.get('seed')}): not at the saved state ({restored})")
+        for key, tol in (("object_pos", SETTLE_TOL_POS), ("object_quat", SETTLE_TOL_QUAT)):
+            v = moved.get(key)
+            if v is None or not v <= tol:  # a NaN fails too
+                problems.append(
+                    f"settle (seed {s.get('seed')}): the first step after it moved {key} by {v}, above {tol}"
+                )
+    return problems
+
+
+# --------------------------------------------------------------------------- #
 # The wipe as primitive parameters, and the scripted reference of the scene check
 # --------------------------------------------------------------------------- #
 def push_distance(s: WipeStartState, p: WipeSceneParams, tool_front: float = TOOL_FRONT) -> float:
@@ -669,6 +733,7 @@ def evaluate_check(stats: dict) -> list[str]:
             problems.append(f"restore {key}: an error above {RESTORE_TOL} ({errs})")
     if restore.get("id_roundtrip") is not True:
         problems.append("the start state loaded from the store is not the one saved")
+    problems += evaluate_settle(stats.get("settle"))
     for path in ("explicit", "auto"):
         r = (stats.get("reset") or {}).get(path) or {}
         before = r.get("force_before_n")

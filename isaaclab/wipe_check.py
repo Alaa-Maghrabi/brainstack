@@ -10,6 +10,10 @@ One Kit boot, one env build (`wipe_env.make_env_cfg`, 1 env), then:
                id, and restores it; the state is read back from PhysX (saved vs read back)
   3. restore   the state is loaded from the store by id and restored again: the two
                read-backs must agree within 1e-5 (joints, object, surface)
+     settle    four start-state switches in this process (three other seeds, then back),
+               each through `wipe_mdp.settle_start_state`: the env is at the saved state and
+               its next step leaves the box where it is. What the settling step itself
+               moved is reported, no verdict
   4. sliding   MEASUREMENT, no verdict: the scripted wipe at several press depths and speeds
                (and twice without the swept object). Normal force, its noise and the friction
                force while the fingertips move along the path, at the physics and env rates
@@ -449,6 +453,24 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
         again = wipe_mdp.make_start_state(env, state.seed, state.split)
         restore["remade_from_seed_same_id"] = bool(again.id == state_id)
 
+        # ---- every start-state switch goes through `settle_start_state`
+        stats["settle"] = []
+        others = [wipe_mdp.make_start_state(env, s) for s in wipe_lab.switch_seeds(state.seed)]
+        for target in (*others, state):
+            _, _, jump = wipe_mdp.settle_start_state(env, target, measure=True)
+            ready = wipe_mdp.read_back(env)
+            step(hold())  # what the first step of a scored episode would do
+            moved = wipe_lab.restore_errors(ready, wipe_mdp.read_back(env))
+            stats["settle"].append(
+                {
+                    "seed": target.seed,
+                    "id": target.id,
+                    "restored": _round(wipe_lab.restore_errors(target, ready)),
+                    "settle_step_moved": _round(jump),
+                    "moved_after_settle": _round(moved),
+                }
+            )
+
         # the arm holds still: nothing touches, the object stays where it was put
         env.reset()
         for _ in range(HOLD_STEPS):
@@ -640,6 +662,13 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
         f"restore errors {restore}",
         flush=True,
     )
+    for s in stats["settle"]:
+        print(
+            f"WIPE_CHECK_SETTLE: switch to seed {s['seed']} ({s['id']}): the settling step moved the box "
+            f"{s['settle_step_moved']['object_pos']:.2e} m, the first step after the settle "
+            f"{s['moved_after_settle']['object_pos']:.2e} m (tolerance {wipe_lab.SETTLE_TOL_POS})",
+            flush=True,
+        )
     for r in sliding:
         print(
             f"WIPE_CHECK_SLIDING: depth {r['depth_m'] * 1000:g} mm at {r['speed_m_s'] * 100:g} cm/s"
@@ -702,6 +731,10 @@ def _tracking(stats: dict) -> dict:
     for key in ("saved_vs_readback", "between_restores", "after_episode", "after_one_step"):
         metrics[f"restore_{key}_max"] = max(restore[key].values())
     metrics["restore_remade_from_seed_same_id"] = int(restore["remade_from_seed_same_id"])
+    for name in ("settle_step_moved", "moved_after_settle"):
+        metrics[f"settle_{name}_object_pos_max"] = max(
+            s[name]["object_pos"] for s in stats["settle"]
+        )
     for path, r in stats["reset"].items():
         metrics[f"reset_{path}_force_before_n"] = r["force_before_n"]
         metrics[f"reset_{path}_helper_n"] = r["helper_n"]
