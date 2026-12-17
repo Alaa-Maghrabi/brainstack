@@ -87,7 +87,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.pour.test isaaclab.pour.track \
         isaaclab.wipe.test isaaclab.wipe.track \
         isaaclab.stamp.test \
-        synergy.test synergy.gen synergy.track synergy.plan synergy.status synergy.validate \
+        synergy.test synergy.gen synergy.compound synergy.compound.test synergy.track synergy.plan synergy.status synergy.validate \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
         notebooks.run notebooks.strip notebooks.strip.check notebooks.gitfilter notebooks.shell \
@@ -552,6 +552,16 @@ synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/le
 
 synergy.gen: ## Synergy Phase 0 sample dataset for ONE split on the Franka (GPU) — ARGS="--split train [--episodes 8] [--name p0sample] [--overwrite]"; sharded, both object sizes, resumable: ARGS="--split train --manifest --episodes 200 --name pilotc [--first K] [--shard-size 50] [--families a,b] [--max-shards N]" (same command again = resume)
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy.sh gen $(ARGS)
+
+synergy.compound: ## T7 training compound (press + tilt with a held stamp), one env (GPU): saved held starts, generator episodes, paired SCRIPTED arms, repeated restores; train and val only, compares no operator — ARGS="--split train --name TAG [--starts 8] [--first 0] [--failure-fraction 0.5]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy_compound.sh $(ARGS)
+
+synergy.compound.test: ## Offline checks of the T7 family, held start states and compound evaluator (no GPU): train / val only, press + tilt the only pair, every restored quantity, calib / test refused, fixture rows -> stats.py, wrapper argv — host, then with pyarrow in the Isaac Lab image on the TREE
+	python3 synergy/test_compound_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/test_compound_offline.py --require-pyarrow
 
 synergy.track: ## Log one finished synergy.gen run (its meta/synergy_run.json) to MLflow synergy/w1/franka-generator: git commit, seeds, split, task_done, failures scheduled / injected, recovery lifts started / completed, cap hits — train and val only — ARGS="--split train [--name p0sample] [--wall-s SEC] [--task-id t_x] [--print]"
 	@python3 scripts/synergy_gen_track.py $(ARGS)

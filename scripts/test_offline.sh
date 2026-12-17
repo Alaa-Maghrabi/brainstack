@@ -43,6 +43,8 @@
 #               and recorded episodes, start-state save / restore, press + push
 #               post-conditions, wrapper, tracking) + in brainstack-isaaclab on the TREE
 #               (torch, the scene config: no force band, no env)
+#   compound    synergy/test_compound_offline.py on the host (T7 family, held starts, compound
+#               evaluator) + in brainstack-isaaclab (the runner's dataset half)
 #   stamp       isaaclab/test_stamp_offline.py on the host (T7 press + tilt: both
 #               post-conditions together, the known-load gate, range rule, wrapper) + in
 #               brainstack-isaaclab on the TREE (torch, the scene config)
@@ -586,6 +588,33 @@ elif sti_out="$(timeout 600 docker run --rm --platform linux/amd64 \
 else
     fail "stamp: test_stamp_offline.py in-image failed in $ISAACLAB_IMAGE"
     printf '%s\n' "$sti_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
+fi
+
+# --------------------------------------------------------------------------- #
+# 3k. compound — the T7 generator family, held start states and compound evaluator (synergy/
+#     compound_eval.py, compound_run.py, held_tool.py): offered for train / val only, press + tilt
+#     the only co-active pair, every restored quantity checked, calib / test splits refused,
+#     fixture rows -> stats.py, scripts/synergy_compound.sh argv (host, numpy); then the whole
+#     runner on the fake scene with pyarrow in brainstack-isaaclab. SKIPs without the image.
+# --------------------------------------------------------------------------- #
+if co_out="$(timeout 300 python3 synergy/test_compound_offline.py 2>&1)"; then
+    pass "compound: test_compound_offline.py (host) ok — $(suite_summary "$co_out")"
+else
+    fail "compound: test_compound_offline.py (host) failed"
+    printf '%s\n' "$co_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "compound: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — dataset half of the runner"
+elif coi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro" \
+        -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/synergy/test_compound_offline.py --require-pyarrow 2>&1)" \
+     && printf '%s\n' "$coi_out" | grep -qE '^compound offline: 0 failed, [0-9]+ passed'; then
+    # the only in-image skips are the wrapper cases (scripts/ is not mounted)
+    pass "compound: test_compound_offline.py in-image (pyarrow) ok — $(suite_summary "$coi_out")"
+else
+    fail "compound: test_compound_offline.py in-image failed in $ISAACLAB_IMAGE"
+    printf '%s\n' "$coi_out" | sed 's/^/    /' | tail -25
 fi
 
 # --------------------------------------------------------------------------- #

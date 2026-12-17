@@ -1,0 +1,495 @@
+"""Offline (no GPU, no Kit) checks of the T7 generator family, held starts and compound evaluator.
+
+    python3 synergy/test_compound_offline.py                          # host
+    isaaclab.sh -p /opt/brainstack-tree/synergy/test_compound_offline.py --require-pyarrow
+                                          # in brainstack-isaaclab on the TREE (synergy/, isaac/,
+                                          # isaaclab/): adds the dataset half of the runner
+
+The simulator is ``fake_sim.FakeStampScene``: it exercises the code paths and says nothing about
+Isaac Lab physics. Needs ``isaaclab/`` beside ``synergy/`` (the Kit-free ``stamp_lab``).
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import math
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "isaaclab"))
+import stamp_lab  # noqa: E402
+
+from synergy import compound_eval as ce  # noqa: E402
+from synergy import (  # noqa: E402
+    compound_run,
+    fake_sim,
+    generator,
+    held_tool,
+    primitives,
+    schema,
+    splits,
+    start_states,
+    stats,
+)
+
+REQUIRE_PYARROW = "--require-pyarrow" in sys.argv
+if REQUIRE_PYARROW:
+    sys.argv.remove("--require-pyarrow")
+try:
+    import pyarrow  # noqa: F401
+
+    HAVE_PYARROW = True
+except ImportError:
+    HAVE_PYARROW = False
+
+HELD = splits.load_compound_split()["held_out_pairs"]
+PARAMS = stamp_lab.variant()
+PROVENANCE = {"git_commit": "fixture", "device": "fake", "policy": "scripted"}
+WRAPPER = REPO / "scripts" / "synergy_compound.sh"
+
+
+def held_start(seed: int = 0, **edit) -> start_states.HeldStartState:
+    """What the scene makes, without a simulator: the seed's draw, the stamp at a fixed TCP."""
+    ep = stamp_lab.draw_episode(seed, PARAMS)
+    readback = {
+        "joint_pos": [*ep.joint_pos, 0.0241, 0.0241],
+        "gripper_target": 0.0,
+        "gripper_closed": True,
+        "object_pos": [0.49, 0.01, 0.20],
+        "object_quat": list(stamp_lab.TOOL_DOWN),
+        "object_mass": ep.mass,
+        "object_inertia": [1e-4, 0, 0, 0, 1e-4, 0, 0, 0, 5e-5],
+        "object_friction": np.full((5, 2), PARAMS.friction),
+    }
+    fields = stamp_lab.held_fields(ep, PARAMS)
+    return start_states.make_held_start(seed=seed, readback={**readback, **edit}, **fields)
+
+
+def readback_of(s) -> dict:
+    return {**{k: getattr(s, k) for k in start_states.HELD_KEYS}, "velocity": np.zeros(15)}
+
+
+class FakeStampSim(fake_sim.FakeStampScene):
+    """The scene's `make_start_state` on the fake."""
+
+    bad_seeds = ()
+
+    def make_start_state(self, seed):
+        return held_start(seed)
+
+    def restore(self, s):
+        if s.seed in self.bad_seeds:
+            raise start_states.InvalidHeldStart(f"{s.id}: not held")
+        return super().restore(s)
+
+
+class Family(unittest.TestCase):
+    def test_offered_for_train_and_val_only(self):
+        pool = generator.COMPOUND_FAMILIES
+        for split in splits.SPLITS:
+            want = ["rock_stamp"] if split in ("train", "val") else []
+            self.assertEqual(generator.families_for(split, HELD, pool), want, split)
+            self.assertNotIn("rock_stamp", generator.families_for(split, HELD))
+        self.assertNotIn("rock_stamp", generator.ALL_FAMILIES)
+        for split in ("calib", "test_id", "test_shift", "test_compound"):
+            with self.assertRaises(ValueError):
+                generator.episode_specs(split, 1, HELD, pool=pool)
+            with self.assertRaises(splits.SplitLeakError):
+                generator.check_family_split("rock_stamp", split)
+
+    def test_press_tilt_is_the_only_coactive_pair_and_not_held_out(self):
+        self.assertEqual(generator.family_pairs("rock_stamp"), {("press", "tilt")})
+        self.assertNotIn(("press", "tilt"), HELD)
+        stages = generator.family_spec("rock_stamp")["stages"]
+        for split in ("train", "val"):
+            splits.check_episode_split(split, stages, HELD)
+        with self.assertRaises(splits.SplitLeakError):  # were it held out, the rule would bite
+            splits.check_episode_split("train", stages, {("press", "tilt")})
+        self.assertEqual(
+            generator.families_for("train", {("press", "tilt")}, generator.COMPOUND_FAMILIES), []
+        )
+
+    def test_plan_takes_the_saved_task(self):
+        s = held_start(7)
+        plan = generator.make_plan("rock_stamp", 7, s)
+        self.assertEqual([st.active for st in plan.stages], [("press",), ("press", "tilt")])
+        self.assertEqual(plan.stages[1].params, s.task)
+        for seed, start in ((8, s), (7, object.__new__(start_states.StartState))):
+            with self.assertRaises((ValueError, AttributeError)):
+                generator.make_plan("rock_stamp", seed, start)
+        with self.assertRaises(ValueError):
+            generator.make_plan("rock_stamp", 7, replace(s, scene="cube"))
+
+    def test_episodes_are_labelled_and_complete(self):
+        for k in range(6):
+            s = held_start(k)
+            r = generator.run_episode(FakeStampSim(), s, s.id, "rock_stamp")
+            schema.validate_episode_arrays(r.data)
+            schema.validate_meta(r.meta)
+            self.assertTrue(r.meta["task_done"], k)
+            active = {tuple(sorted(a)) for a in schema.active_sets_of(r.data["active_primitives"])}
+            self.assertEqual(active - {()}, {("press",), ("press", "tilt")})
+            json.dumps(r.meta)
+
+    def test_contact_loss_fires(self):
+        s = held_start(3)
+        r = generator.run_episode(FakeStampSim(), s, s.id, "rock_stamp", "contact_loss_press")
+        self.assertGreaterEqual(r.meta["failure_step"], 0)
+        self.assertTrue(r.data["failure_injected"].any())
+
+
+class HeldStarts(unittest.TestCase):
+    def test_round_trip_keeps_every_quantity(self):
+        s = held_start(5)
+        with tempfile.TemporaryDirectory() as d:
+            store = start_states.HeldStartStore(d)
+            sid = store.save(s)
+            self.assertEqual(store.load(sid), s)
+            store.path(sid).write_text(s.to_json().replace('"seed":5', '"seed":6'))
+            with self.assertRaises(RuntimeError):
+                store.load(sid)
+        self.assertEqual(s.split, "train")
+        self.assertEqual(held_start(1_000_005).split, "val")
+        self.assertEqual(s.dr["object_mass"], s.object_mass)
+
+    def test_every_quantity_is_checked(self):
+        s = held_start(5)
+        self.assertEqual(max(start_states.assert_held_restored(s, readback_of(s)).values()), 0.0)
+        flipped = {**readback_of(s), "object_quat": -np.array(s.object_quat)}
+        start_states.assert_held_restored(s, flipped)  # q and -q are one rotation
+        for key, tol in start_states.HELD_RESTORE_TOL.items():
+            scale = max(map(abs, s.object_inertia)) if key == "object_inertia" else 1.0
+            for bad in (max(2 * tol, 0.5 if key == "gripper_closed" else 0) * scale, float("nan")):
+                rb = readback_of(s)
+                value = np.array(rb[key], dtype=float).ravel()
+                value[-1] += bad
+                rb[key] = value if np.ndim(getattr(s, key, value)) else value[0]
+                with self.assertRaises(RuntimeError, msg=f"{key} {bad}"):
+                    start_states.assert_held_restored(s, rb)
+        rb = readback_of(s)
+        del rb["object_mass"]
+        with self.assertRaises(KeyError):
+            start_states.assert_held_restored(s, rb)
+
+    def test_mixed_friction_is_refused(self):
+        with self.assertRaises(ValueError):
+            held_start(0, object_friction=[[1.0, 1.0], [1.0, 0.9]])
+
+    def test_settled_spread(self):
+        one = {"object_pos": [0, 0, 0], "object_quat": [1, 0, 0, 0], "gripper_width": 0.048}
+        a = math.radians(0.3) / 2
+        turned = {**one, "object_quat": [math.cos(a), math.sin(a), 0, 0]}
+        same = start_states.settled_spread([one, {**one, "object_quat": [-1, 0, 0, 0]}])
+        self.assertEqual(start_states.settled_problems(same), [])
+        spread = start_states.settled_spread([one, one, turned])
+        self.assertAlmostEqual(spread["object_rot_deg"], 0.3, places=6)
+        self.assertEqual(len(start_states.settled_problems(spread)), 1)
+        moved = {**one, "object_pos": [0, 0, 3e-4], "gripper_width": 0.0482}
+        self.assertEqual(
+            len(start_states.settled_problems(start_states.settled_spread([one, moved]))), 2
+        )
+        with self.assertRaises(ValueError):
+            start_states.settled_spread([one])
+
+    def test_the_scene_refuses_a_foreign_state(self):
+        s = held_start(0)
+        stamp_lab.check_held_start(s, PARAMS)
+        other = next(v for k, v in stamp_lab.VARIANTS.items() if k != PARAMS.name)
+        for bad in (replace(s, scene="cube"), replace(s, fingerprint="x"), replace(s, split="val"),
+                    replace(s, seed=2_000_000, split="calib")):  # fmt: skip
+            with self.assertRaises(stamp_lab.StampConfigError):
+                stamp_lab.check_held_start(bad, PARAMS)
+        with self.assertRaises(stamp_lab.StampConfigError):
+            stamp_lab.check_held_start(s, other)
+
+
+class Evaluator(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.store = start_states.HeldStartStore(self.root / "starts")
+        self.ids = [self.store.save(held_start(k)) for k in range(4)]
+
+    def evaluate(self, ids=None, arms=None, split="train", **kw):
+        arms = arms or dict.fromkeys(compound_run.SCRIPTED_ARMS, compound_run.scripted_policy)
+        kw = {"provenance": PROVENANCE, **kw}
+        return ce.evaluate(FakeStampSim(), self.store, ids or self.ids, arms, split, **kw)
+
+    def test_fixture_run_to_rows_to_paired_statistics(self):
+        path = ce.write_rows(self.root / "rows.jsonl", self.evaluate())
+        rows = ce.read_rows(path)
+        self.assertEqual(len(rows), 16)
+        c = ce.counts(rows)
+        self.assertEqual(
+            [c[a]["successes"] for a in compound_run.SCRIPTED_ARMS],
+            [4, c["sequencing"]["successes"], 0, 0],
+        )
+        self.assertEqual(ce.evaluate_demo(rows), [])
+        p = ce.paired_outcomes(rows, "scripted", "press_only")
+        self.assertEqual(list(p.start_state_ids), self.ids)
+        out = stats.effect_size(p.a, p.b)
+        self.assertEqual(float(np.mean(p.a - p.b)), 1.0)
+        self.assertTrue(out)
+        with self.assertRaises(FileExistsError):
+            ce.write_rows(path, rows)
+
+    def test_calib_and_test_splits_are_refused(self):
+        rows = self.evaluate(arms={"scripted": compound_run.scripted_policy})
+        for split in ("calib", "test_id", "test_shift", "test_compound"):
+            with self.assertRaises(splits.SplitLeakError):
+                self.evaluate(split=split)
+            seed = splits.seed_for(split, 0)
+            with self.assertRaises(splits.SplitLeakError):  # a forged row
+                ce.check_rows([{**rows[0], "split": split, "seed": seed}])
+            with self.assertRaises((splits.SplitLeakError, ValueError)):  # its seed betrays it
+                ce.check_rows([{**rows[0], "seed": seed}])
+            # a saved state of that split, offered under an allowed name
+            sid = self.store.save(replace(held_start(0), seed=seed, split=split))
+            with self.assertRaises((splits.SplitLeakError, ValueError)):
+                self.evaluate(ids=[sid])
+        with self.assertRaises(
+            (splits.SplitLeakError, ValueError)
+        ):  # a train state is not a val state
+            self.evaluate(split="val")
+
+    def test_held_out_pair_stops_every_compound_arm(self):
+        with self.assertRaises(splits.SplitLeakError):
+            self.evaluate(held_out_pairs={("press", "tilt")})
+        for arm in ce.ARMS:
+            self.assertTrue(splits.coactive_pairs(ce.check_arm(arm, HELD)) <= {("press", "tilt")})
+
+    def test_scripted_expert_is_never_an_operator(self):
+        for arm in ce.OPERATORS:
+            with self.assertRaises(ValueError):
+                self.evaluate(arms={arm: compound_run.scripted_policy})
+
+    def test_a_held_frame_policy_is_not_converted(self):
+        seen = []
+
+        class Scene(FakeStampSim):
+            def contract_action(self, a):
+                seen.append(1)
+                return a
+
+        class Still:
+            kind, action_frame = "fixture", "held"
+
+            def start_stage(self, stage, s):
+                pass
+
+            def act(self, s):
+                return np.array([0, 0, 0, 0, 0, 0, 1.0])
+
+        s = held_start(0)
+        row = ce.run_arm(Scene(), s, "F2", Still())
+        self.assertEqual((seen, row["approach_done"], row["success"]), ([], 0, 0))
+        self.assertEqual((row["steps"], row["tilt_error_deg"]), (ce.APPROACH_STEPS, None))
+        ce.run_arm(Scene(), s, "scripted", compound_run.scripted_policy(s, 0.02))
+        self.assertTrue(seen)
+        Still.action_frame = "world"
+        with self.assertRaises(ValueError):
+            ce.run_arm(Scene(), s, "F2", Still())
+
+    def test_the_last_step_decides(self):
+        class LetsGo(held_tool.HeldToolExpert):
+            n = 0
+
+            def act(self, s):
+                self.n += "tilt" in self.params
+                a = super().act(s)
+                a[6] = float(self.n < ce.PHASE_STEPS)
+                return a
+
+        s = held_start(0)
+        row = ce.run_arm(FakeStampSim(), s, "scripted", LetsGo(s.tool, 0.02))
+        self.assertEqual((row["ever"], row["success"], row["held_at_end"]), (1, 0, 0))
+
+    def test_pairing_refuses_what_does_not_match(self):
+        rows = self.evaluate()
+        bad = {
+            "a start state only one arm has": [r for r in rows if r is not rows[0]],
+            "two code versions": [{**r, "git_commit": r["arm"]} for r in rows],
+            "two devices": [{**rows[0], "device": "cpu"}, *rows[1:]],
+            "a duplicate": [*rows, rows[0]],
+        }
+        for why, broken in bad.items():
+            with self.assertRaises(ValueError, msg=why):
+                ce.paired_outcomes(broken, "scripted", "tilt_only")
+        for key in (*ce.ROW_KEYS, *ce.PROVENANCE_KEYS):
+            with self.assertRaises(ValueError, msg=key):
+                ce.check_rows([{k: v for k, v in rows[0].items() if k != key}])
+        with self.assertRaises(ValueError):
+            ce.paired_outcomes(rows, "scripted", "scripted")
+        shuffled = ce.paired_outcomes(rows[::-1], "scripted", "tilt_only")
+        self.assertEqual(shuffled.start_state_ids, tuple(self.ids))
+
+    def test_bad_calls(self):
+        for kw in (
+            {"provenance": {}},
+            {"ids": [self.ids[0]] * 2},
+            {"provenance": {**PROVENANCE, "seed": 1}},
+        ):
+            with self.assertRaises(ValueError):
+                self.evaluate(**kw)
+        with self.assertRaises(KeyError):
+            self.evaluate(arms={"F4": compound_run.scripted_policy})
+
+
+class Verdicts(unittest.TestCase):
+    def log(self, n=ce.MIN_RESTORES, **edit):
+        ok = {"start_state_id": "a", "errors": dict.fromkeys(start_states.HELD_RESTORE_TOL, 0.0),
+              "settled": {"object_pos": [0, 0, 0], "object_quat": [1, 0, 0, 0], "gripper_width": 0.05}}  # fmt: skip
+        return [ok] * (n - 1) + [{**ok, **edit}]
+
+    def test_restores(self):
+        def verdict(log, ids=("a",)):
+            return ce.evaluate_restores(ce.restore_summary(log), ids)
+
+        self.assertEqual(verdict(self.log()), [])
+        self.assertTrue(verdict([]))
+        self.assertTrue(verdict([], ()))
+        self.assertTrue(verdict(self.log(ce.MIN_RESTORES - 1)))
+        self.assertTrue(verdict(self.log(), ("a", "b")))
+        zero = dict.fromkeys(start_states.HELD_RESTORE_TOL, 0.0)
+        for k in zero:
+            for bad in (1.0, float("nan")):
+                self.assertTrue(verdict(self.log(errors={**zero, k: bad})), (k, bad))
+        settled = {"object_pos": [0, 0, 1e-3], "object_quat": [1, 0, 0, 0], "gripper_width": 0.05}
+        self.assertEqual(len(verdict(self.log(settled=settled))), 1)
+
+    def test_demo(self):
+        base = {
+            **dict.fromkeys(ce.ROW_KEYS, 0),
+            **PROVENANCE,
+            "split": "train",
+            "family": ce.FAMILY,
+        }
+
+        def rows(**arms):
+            return [{**base, "start_state_id": "a", "arm": a, "success": s, "ever": e}
+                    for a, (s, e) in arms.items()]  # fmt: skip
+
+        none = (0, 0)
+        self.assertEqual(
+            ce.evaluate_demo(rows(scripted=(1, 1), press_only=none, tilt_only=none)), []
+        )
+        self.assertTrue(ce.evaluate_demo(rows(scripted=none, press_only=none, tilt_only=none)))
+        self.assertTrue(ce.evaluate_demo(rows(scripted=(1, 1), press_only=(0, 1), tilt_only=none)))
+        self.assertTrue(ce.evaluate_demo(rows(scripted=(1, 1), tilt_only=none)))
+        self.assertIn("no episode failed", ce.evaluate_demo(rows(scripted=(1, 1))))
+
+
+class Runner(unittest.TestCase):
+    def test_rejected_starts_are_listed_and_replaced(self):
+        sim = FakeStampSim()
+        sim.bad_seeds = (1,)
+        with tempfile.TemporaryDirectory() as d:
+            store = start_states.HeldStartStore(d)
+            ids, rejected = compound_run.make_starts(sim, store, "train", 3, log=lambda m: None)
+            self.assertEqual([store.load(i).seed for i in ids], [0, 2, 3])
+            self.assertEqual([r["seed"] for r in rejected], [1])
+            self.assertEqual(len(list(Path(d).glob("*.json"))), 3)
+            sim.bad_seeds = range(100)
+            self.assertEqual(
+                compound_run.make_starts(sim, store, "train", 3, log=lambda m: None)[0], []
+            )
+
+    @unittest.skipUnless(HAVE_PYARROW, "needs pyarrow (the Isaac Lab image)")
+    def test_the_whole_run_on_the_fake(self):
+        for split in ("train", "val"):
+            with tempfile.TemporaryDirectory() as d:
+                out = compound_run.paths(d, "fixture", split)
+                summary, problems = compound_run.run(
+                    FakeStampSim(), out, split, 4, 0, 0.5, PROVENANCE, log=lambda m: None)  # fmt: skip
+                self.assertEqual(problems, [])
+                self.assertEqual(summary["generator"]["episodes"], 4)
+                self.assertEqual(summary["scripted_repeat"], {"starts": 4, "outcome_changed": 0})
+                self.assertEqual(
+                    {v["restores"] for v in summary["restores"]["per_state"].values()}, {7})  # fmt: skip
+                self.assertEqual(len(ce.read_rows(out["rows"] / "rows.jsonl")), 16)
+                json.dumps(summary)
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(splits.SplitLeakError):
+            compound_run.run(
+                FakeStampSim(), compound_run.paths(d, "x", "calib"), "calib", 4, 0, 0.5, PROVENANCE
+            )
+
+
+@unittest.skipUnless(WRAPPER.is_file(), "scripts/ is not mounted")
+class Wrapper(unittest.TestCase):
+    def sh(self, *argv):
+        return subprocess.run(
+            ["bash", str(WRAPPER), *argv], capture_output=True, text=True, cwd=REPO
+        )
+
+    def test_dry_run(self):
+        for split in ("train", "val"):
+            r = self.sh("--dry-run", "--split", split, "--name", "t", "--starts", "4")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for part in (
+                "synergy/compound_run.py",
+                f"--split {split}",
+                "--starts 4",
+                "isaaclab:ro",
+            ):
+                self.assertIn(part, r.stdout)
+
+    def test_refusals(self):
+        ok = ("--split", "train", "--name", "t")
+        for argv in (*(("--split", s, "--name", "t") for s in ("calib", "test_id", "test_shift", "test_compound", "")),
+                     ("--split", "train"), (*ok, "--starts", "1"), (*ok, "--first", "x"),
+                     (*ok, "--failure-fraction", "2"), ("--split", "train", "--name", "a/b"),
+                     (*ok, "--nope")):  # fmt: skip
+            self.assertEqual(self.sh("--dry-run", *argv).returncode, 2, argv)
+
+    def test_make_target(self):
+        r = subprocess.run(
+            ["make", "-n", "synergy.compound"], capture_output=True, text=True, cwd=REPO
+        )
+        self.assertIn("scripts/synergy_compound.sh", r.stdout)
+
+
+class Hygiene(unittest.TestCase):
+    def test_pure_modules_never_import_isaac(self):
+        banned = {"isaacsim", "isaaclab", "isaaclab_tasks", "omni", "carb", "pxr", "torch", "warp"}
+        for name in (
+            "compound_eval.py",
+            "held_tool.py",
+            "start_states.py",
+            "generator.py",
+            "fake_sim.py",
+        ):
+            for node in ast.walk(ast.parse((HERE / name).read_text())):
+                mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                        else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])  # fmt: skip
+                self.assertFalse({m.split(".")[0] for m in mods} & banned, name)
+
+    def test_force_checker_reads_the_tool_not_the_grip(self):
+        s = FakeStampSim().restore(held_start(0))[0]
+        press = primitives.make_checker("press", held_start(0).task["press"])
+        self.assertEqual(press.normal_force(s), 0.0)
+
+
+if __name__ == "__main__":
+    if REQUIRE_PYARROW and not HAVE_PYARROW:
+        print("compound offline: FAIL — --require-pyarrow but pyarrow is not importable")
+        sys.exit(1)
+    result = unittest.main(verbosity=0, exit=False).result
+    failed = len(result.failures) + len(result.errors)
+    for case, _ in result.failures + result.errors:
+        print(f"  FAIL {case.id()}")
+    skipped = len(result.skipped)
+    print(
+        f"compound offline: {failed} failed, {result.testsRun - failed - skipped} passed, {skipped} skipped"
+    )
+    sys.exit(1 if failed else 0)
