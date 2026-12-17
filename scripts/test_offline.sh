@@ -43,6 +43,9 @@
 #               and recorded episodes, start-state save / restore, press + push
 #               post-conditions, wrapper, tracking) + in brainstack-isaaclab on the TREE
 #               (torch, the scene config: no force band, no env)
+#   stamp       isaaclab/test_stamp_offline.py on the host (T7 press + tilt: both
+#               post-conditions together, the known-load gate, range rule, wrapper) + in
+#               brainstack-isaaclab on the TREE (torch, the scene config)
 #   lerobot     scripts/test_lerobot_wrappers.py (host python3, stdlib, shimmed docker)
 #   reasoner    reasoner/test_subgoals_offline.py (host python3, stdlib — the parser
 #               the Cosmos-Reason2 smoke judges its reply by) and

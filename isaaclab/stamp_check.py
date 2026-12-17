@@ -126,6 +126,8 @@ def _run(env_cfg, args, t0: float) -> int:
     robot, obj = env.scene["robot"], env.scene["object"]
     origins = _t(env.scene.env_origins)
     p = stamp_mdp.params_of(env)
+    if args.phase == "all":  # the sweep draws from the whole range, not from the selected one
+        p = env._stamp_params = replace(p, tilt_range=stamp_lab.SWEEP_RANGE)
     gravity = abs(float(env_cfg.sim.gravity[2]))
     arm_ids, _ = stamp_mdp._joint_ids(env, robot)
     gains = _t(robot.data.joint_stiffness)[:, arm_ids].clone()

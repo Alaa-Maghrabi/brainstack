@@ -26,7 +26,7 @@ NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
 
 usage() { sed -n '2,20p' "$0"; }
 
-VARIANT="flat"
+VARIANT="round"
 PHASE="all"
 SEED=0
 NUM_ENVS=1024

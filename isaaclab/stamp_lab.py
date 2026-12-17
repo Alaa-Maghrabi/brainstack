@@ -102,11 +102,13 @@ class StampParams:
 
 
 SWEEP_RANGE = (math.radians(15.0), math.radians(60.0))  # what the feasibility sweep draws from
+# The tilt ranges and the default shape are what `select_range` / `select_shape` return on the
+# train-seed sweeps recorded in fixtures/stamp_force_check.json (DECISIONS.md D46).
 VARIANTS = {
-    "flat": StampParams("flat", "flat", SWEEP_RANGE),
-    "round": StampParams("round", "round", SWEEP_RANGE),
+    "flat": StampParams("flat", "flat", (math.radians(15.0), math.radians(35.0))),
+    "round": StampParams("round", "round", (math.radians(15.0), math.radians(40.0))),
 }
-DEFAULT_VARIANT = "flat"
+DEFAULT_VARIANT = "round"
 
 
 def variant(name: str = DEFAULT_VARIANT) -> StampParams:

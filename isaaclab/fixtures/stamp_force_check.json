@@ -1,0 +1,403 @@
+{
+ "note": "Written from the GPU feasibility runs of t_3a629f56 (make isaaclab.check TASK=stamp). stamp_lab.require_force_check re-judges a record before force-based success is enabled; `sweeps` are the train-seed tables the tilt range and the shape were selected from (D46).",
+ "records": {
+  "flat": {
+   "device": "cuda:0",
+   "force_source": "held_stamp",
+   "fingerprint": "ce71e290336fbcce",
+   "variant": "flat",
+   "envs": 1024,
+   "seed": 0,
+   "git_commit": "05f5a88e801e",
+   "tolerance": {
+    "load_rel": 0.05,
+    "load_abs_n": 0.1,
+    "grip_only_max_n": 0.05,
+    "min_grip_n": 10.0
+   },
+   "loads": [
+    {
+     "case": "free",
+     "external_n": 0.0,
+     "envs": 1024,
+     "load_mean_n": 1.38493,
+     "force_mean_n": 1.38493,
+     "error_abs_max_n": 0.00017,
+     "error_rel_max": 0.0001,
+     "envs_outside_tol": 0
+    },
+    {
+     "case": "free",
+     "external_n": 5.0,
+     "envs": 1024,
+     "load_mean_n": 6.38493,
+     "force_mean_n": 6.38493,
+     "error_abs_max_n": 6e-05,
+     "error_rel_max": 1e-05,
+     "envs_outside_tol": 0
+    },
+    {
+     "case": "free",
+     "external_n": 10.0,
+     "envs": 1024,
+     "load_mean_n": 11.38493,
+     "force_mean_n": 11.38493,
+     "error_abs_max_n": 0.00013,
+     "error_rel_max": 1e-05,
+     "envs_outside_tol": 0
+    },
+    {
+     "case": "free",
+     "external_n": 20.0,
+     "envs": 1024,
+     "load_mean_n": 21.38493,
+     "force_mean_n": 21.38493,
+     "error_abs_max_n": 0.00025,
+     "error_rel_max": 1e-05,
+     "envs_outside_tol": 0
+    },
+    {
+     "case": "gripped",
+     "external_n": 0.0,
+     "envs": 1024,
+     "load_mean_n": 1.38493,
+     "force_mean_n": 1.36523,
+     "error_abs_max_n": 0.03834,
+     "error_rel_max": 0.03298,
+     "envs_outside_tol": 0,
+     "grip_per_finger_min_n": 43.7002,
+     "default_helper_abs_max_n": 0.0
+    },
+    {
+     "case": "gripped",
+     "external_n": 5.0,
+     "envs": 1024,
+     "load_mean_n": 6.38493,
+     "force_mean_n": 6.29661,
+     "error_abs_max_n": 0.11813,
+     "error_rel_max": 0.01797,
+     "envs_outside_tol": 0,
+     "grip_per_finger_min_n": 43.6824,
+     "default_helper_abs_max_n": 0.0
+    },
+    {
+     "case": "gripped",
+     "external_n": 10.0,
+     "envs": 1024,
+     "load_mean_n": 11.38493,
+     "force_mean_n": 11.28206,
+     "error_abs_max_n": 0.18669,
+     "error_rel_max": 0.01578,
+     "envs_outside_tol": 0,
+     "grip_per_finger_min_n": 43.6438,
+     "default_helper_abs_max_n": 0.0
+    },
+    {
+     "case": "gripped",
+     "external_n": 20.0,
+     "envs": 1024,
+     "load_mean_n": 21.38493,
+     "force_mean_n": 21.28797,
+     "error_abs_max_n": 0.17119,
+     "error_rel_max": 0.00796,
+     "envs_outside_tol": 0,
+     "grip_per_finger_min_n": 43.5696,
+     "default_helper_abs_max_n": 0.0
+    }
+   ],
+   "grip_only": [
+    {
+     "external_n": 0.0,
+     "envs": 1024,
+     "force_abs_max_n": 0.0,
+     "grip_per_finger_min_n": 43.3864,
+     "grip_per_finger_mean_n": 43.873,
+     "default_helper_abs_max_n": 0.0,
+     "gap_min_m": 0.1146
+    },
+    {
+     "external_n": 10.0,
+     "envs": 1024,
+     "force_abs_max_n": 0.0,
+     "grip_per_finger_min_n": 43.2671,
+     "grip_per_finger_mean_n": 43.9107,
+     "default_helper_abs_max_n": 0.0,
+     "gap_min_m": 0.1065
+    }
+   ],
+   "after_reset": {
+    "before_n_min": 9.5388,
+    "after_abs_max_n": 0.0
+   }
+  },
+  "round": {
+   "device": "cuda:0",
+   "force_source": "held_stamp",
+   "fingerprint": "191c89bfb6f06fd0",
+   "variant": "round",
+   "envs": 1024,
+   "seed": 0,
+   "git_commit": "05f5a88e801e",
+   "tolerance": {
+    "load_rel": 0.05,
+    "load_abs_n": 0.1,
+    "grip_only_max_n": 0.05,
+    "min_grip_n": 10.0
+   },
+   "loads": [
+    {
+     "case": "free",
+     "external_n": 0.0,
+     "envs": 1024,
+     "load_mean_n": 1.38493,
+     "force_mean_n": 1.38493,
+     "error_abs_max_n": 0.0,
+     "error_rel_max": 0.0,
+     "envs_outside_tol": 0
+    },
+    {
+     "case": "free",
+     "external_n": 5.0,
+     "envs": 1024,
+     "load_mean_n": 6.38493,
+     "force_mean_n": 6.38493,
+     "error_abs_max_n": 0.0,
+     "error_rel_max": 0.0,
+     "envs_outside_tol": 0
+    },
+    {
+     "case": "free",
+     "external_n": 10.0,
+     "envs": 1024,
+     "load_mean_n": 11.38493,
+     "force_mean_n": 11.38493,
+     "error_abs_max_n": 0.0,
+     "error_rel_max": 0.0,
+     "envs_outside_tol": 0
+    },
+    {
+     "case": "free",
+     "external_n": 20.0,
+     "envs": 1024,
+     "load_mean_n": 21.38493,
+     "force_mean_n": 21.38493,
+     "error_abs_max_n": 1e-05,
+     "error_rel_max": 0.0,
+     "envs_outside_tol": 0
+    },
+    {
+     "case": "gripped",
+     "external_n": 0.0,
+     "envs": 1024,
+     "load_mean_n": 1.38493,
+     "force_mean_n": 1.38882,
+     "error_abs_max_n": 0.01743,
+     "error_rel_max": 0.01574,
+     "envs_outside_tol": 0,
+     "grip_per_finger_min_n": 43.8724,
+     "default_helper_abs_max_n": 0.0
+    },
+    {
+     "case": "gripped",
+     "external_n": 5.0,
+     "envs": 1024,
+     "load_mean_n": 6.38493,
+     "force_mean_n": 6.38978,
+     "error_abs_max_n": 0.01562,
+     "error_rel_max": 0.00259,
+     "envs_outside_tol": 0,
+     "grip_per_finger_min_n": 43.863,
+     "default_helper_abs_max_n": 0.0
+    },
+    {
+     "case": "gripped",
+     "external_n": 10.0,
+     "envs": 1024,
+     "load_mean_n": 11.38493,
+     "force_mean_n": 11.39088,
+     "error_abs_max_n": 0.01633,
+     "error_rel_max": 0.00137,
+     "envs_outside_tol": 0,
+     "grip_per_finger_min_n": 43.8707,
+     "default_helper_abs_max_n": 0.0
+    },
+    {
+     "case": "gripped",
+     "external_n": 20.0,
+     "envs": 1024,
+     "load_mean_n": 21.38493,
+     "force_mean_n": 21.39267,
+     "error_abs_max_n": 0.02282,
+     "error_rel_max": 0.00106,
+     "envs_outside_tol": 0,
+     "grip_per_finger_min_n": 43.8704,
+     "default_helper_abs_max_n": 0.0
+    }
+   ],
+   "grip_only": [
+    {
+     "external_n": 0.0,
+     "envs": 1024,
+     "force_abs_max_n": 0.0,
+     "grip_per_finger_min_n": 43.2347,
+     "grip_per_finger_mean_n": 43.8542,
+     "default_helper_abs_max_n": 0.0,
+     "gap_min_m": 0.1146
+    },
+    {
+     "external_n": 10.0,
+     "envs": 1024,
+     "force_abs_max_n": 0.0,
+     "grip_per_finger_min_n": 43.2041,
+     "grip_per_finger_mean_n": 43.8958,
+     "default_helper_abs_max_n": 0.0,
+     "gap_min_m": 0.1065
+    }
+   ],
+   "after_reset": {
+    "before_n_min": 9.1136,
+    "after_abs_max_n": 0.0
+   }
+  }
+ },
+ "sweeps": {
+  "flat": {
+   "git_commit": "05f5a88e801e",
+   "first_seed": 0,
+   "bins": [
+    {
+     "from_deg": 15.0,
+     "to_deg": 20.0,
+     "episodes": 117,
+     "successes": 116,
+     "rate": 0.9915
+    },
+    {
+     "from_deg": 20.0,
+     "to_deg": 25.0,
+     "episodes": 122,
+     "successes": 120,
+     "rate": 0.9836
+    },
+    {
+     "from_deg": 25.0,
+     "to_deg": 30.0,
+     "episodes": 99,
+     "successes": 99,
+     "rate": 1.0
+    },
+    {
+     "from_deg": 30.0,
+     "to_deg": 35.0,
+     "episodes": 116,
+     "successes": 110,
+     "rate": 0.9483
+    },
+    {
+     "from_deg": 35.0,
+     "to_deg": 40.0,
+     "episodes": 102,
+     "successes": 91,
+     "rate": 0.8922
+    },
+    {
+     "from_deg": 40.0,
+     "to_deg": 45.0,
+     "episodes": 99,
+     "successes": 78,
+     "rate": 0.7879
+    },
+    {
+     "from_deg": 45.0,
+     "to_deg": 50.0,
+     "episodes": 109,
+     "successes": 74,
+     "rate": 0.6789
+    },
+    {
+     "from_deg": 50.0,
+     "to_deg": 55.0,
+     "episodes": 125,
+     "successes": 82,
+     "rate": 0.656
+    },
+    {
+     "from_deg": 55.0,
+     "to_deg": 60.0,
+     "episodes": 135,
+     "successes": 46,
+     "rate": 0.3407
+    }
+   ]
+  },
+  "round": {
+   "git_commit": "05f5a88e801e",
+   "first_seed": 0,
+   "bins": [
+    {
+     "from_deg": 15.0,
+     "to_deg": 20.0,
+     "episodes": 117,
+     "successes": 117,
+     "rate": 1.0
+    },
+    {
+     "from_deg": 20.0,
+     "to_deg": 25.0,
+     "episodes": 122,
+     "successes": 122,
+     "rate": 1.0
+    },
+    {
+     "from_deg": 25.0,
+     "to_deg": 30.0,
+     "episodes": 99,
+     "successes": 99,
+     "rate": 1.0
+    },
+    {
+     "from_deg": 30.0,
+     "to_deg": 35.0,
+     "episodes": 116,
+     "successes": 114,
+     "rate": 0.9828
+    },
+    {
+     "from_deg": 35.0,
+     "to_deg": 40.0,
+     "episodes": 102,
+     "successes": 97,
+     "rate": 0.951
+    },
+    {
+     "from_deg": 40.0,
+     "to_deg": 45.0,
+     "episodes": 99,
+     "successes": 82,
+     "rate": 0.8283
+    },
+    {
+     "from_deg": 45.0,
+     "to_deg": 50.0,
+     "episodes": 109,
+     "successes": 89,
+     "rate": 0.8165
+    },
+    {
+     "from_deg": 50.0,
+     "to_deg": 55.0,
+     "episodes": 125,
+     "successes": 77,
+     "rate": 0.616
+    },
+    {
+     "from_deg": 55.0,
+     "to_deg": 60.0,
+     "episodes": 135,
+     "successes": 48,
+     "rate": 0.3556
+    }
+   ]
+  }
+ }
+}

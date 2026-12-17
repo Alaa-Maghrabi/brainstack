@@ -21,6 +21,7 @@ In-image half (torch, Isaac Lab config classes, no Kit): the evaluator on tensor
 from __future__ import annotations
 
 import copy
+import json
 import math
 import subprocess
 import sys
@@ -271,12 +272,22 @@ class Gate(unittest.TestCase):
                 ev.update(state(9.0, GOAL, source=source))
 
     def test_committed_record(self):
-        if not stamp_lab.RECORD_FILE.is_file():
-            self.skipTest("no committed known-load record")
-        p = stamp_lab.variant()
-        rec = stamp_lab.require_force_check(stamp_lab.committed_record(p), p)
-        self.assertNotIn("dirty", rec["git_commit"])
-        stamp_lab.check_seed(rec["seed"])
+        for name in stamp_lab.VARIANTS:
+            p = stamp_lab.variant(name)
+            rec = stamp_lab.require_force_check(stamp_lab.committed_record(p), p)
+            self.assertNotIn("dirty", rec["git_commit"])
+            self.assertEqual(stamp_lab.check_seed(rec["seed"]), "train")
+
+    def test_range_and_shape_are_what_the_rule_selects(self):
+        sweeps = json.loads(stamp_lab.RECORD_FILE.read_text())["sweeps"]
+        self.assertEqual(set(sweeps), set(stamp_lab.VARIANTS))
+        for name, sweep in sweeps.items():
+            self.assertEqual(splits.split_of(sweep["first_seed"]), "train")
+            self.assertEqual(stamp_lab.thin_bins(sweep["bins"]), [])
+            got = [math.degrees(v) for v in stamp_lab.variant(name).tilt_range]
+            np.testing.assert_allclose(got, stamp_lab.select_range(sweep["bins"]))
+        shape, _ = stamp_lab.select_shape({k: v["bins"] for k, v in sweeps.items()})
+        self.assertEqual(shape, stamp_lab.DEFAULT_VARIANT)
 
 
 class ForceInterface(unittest.TestCase):
