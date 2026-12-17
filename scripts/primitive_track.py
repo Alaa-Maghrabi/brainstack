@@ -189,6 +189,10 @@ def read_train(text: str) -> dict:
             re.findall(r"^PRIMITIVE_TRAIN: reward=(\S+)", text, flags=re.MULTILINE) or [REWARD]
         )[-1],
         "num_envs": _arg(run["args"], "--num_envs", "--num-envs"),
+        # the cap on the action std (push and press since D51); None = no cap
+        "max_std": (
+            re.findall(r"^PRIMITIVE_TRAIN: .*\bmax_std=(\S+)", text, flags=re.MULTILINE) or [None]
+        )[-1],
     }
     if out["num_envs"] is None:
         out["num_envs"] = out["env_steps"] // (STEPS_PER_ENV * planned)
@@ -272,7 +276,8 @@ def track_argv(
         "num_envs": train["num_envs"],
         "max_iterations": train["iterations"],
         "num_steps_per_env": STEPS_PER_ENV,
-        "ppo": "LiftCubePPORunnerCfg+std_type=log",
+        "ppo": "LiftCubePPORunnerCfg+std_type=log"
+        + (f"+max_std={train['max_std']}" if train.get("max_std") else ""),
         "action": "tcp-delta-pose+gripper",
         "checkpoint": train["checkpoint"],
         "tolerance": s["tolerance"],

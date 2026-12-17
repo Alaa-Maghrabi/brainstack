@@ -26,6 +26,9 @@ TASKS = {"transport": TRANSPORT_TASK, "tilt": TILT_TASK}
 # backup teacher. It is never Eureka or H3 evidence; every run on it carries this tag.
 REWARD_TAG = "handwritten"
 PPO_STD_TYPE = "log"  # DECISIONS.md D13 (rsl-rl-lib 5 GaussianDistribution)
+# Push and press only (D51): no action std above its initial value. Their gripper command
+# matters to nothing, so the entropy bonus alone drove its std to 2.4e6 (primitive_ppo.py).
+PPO_CONTACT_MAX_STD = 1.0  # = the stock LiftCubePPORunnerCfg's init_std
 
 # reward=handwritten-v2 (t_c1c4c41e; D19 still holds: reference / backup teachers, never
 # Eureka or H3 evidence). The reference reward plus ONE penalty per primitive on the motion

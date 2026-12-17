@@ -40,7 +40,7 @@ too). Same rule: only the reward changes. ``env_cfg.rewards`` (the hand-written 
 state dict and ``env_cfg.reward_tag`` becomes ``eureka:<sha256[:12]>``; the task-space
 delta-pose + gripper action, observations, reset, randomisation and termination are the
 env's own. The agent config goes through the same ``configure_agent()`` (log std, which the
-task's config already has). Val = isaaclab/primitive_eval.py's protocol (``rollout`` +
+task's config already has; push and press also cap it at its initial value, D51). Val = isaaclab/primitive_eval.py's protocol (``rollout`` +
 ``summarise``: held AND within tolerance on the last step before the time-out, an early
 end = a failure) after the same seeded val reset; the summary's tie-break metric is
 ``error_median`` (m for transport, rad for tilt). Object size and friction are drawn per
@@ -105,7 +105,10 @@ def configure_agent(agent_cfg, max_iterations: int, seed: int):
 
 def ppo_summary(agent_cfg) -> dict:
     dist = agent_cfg.actor.distribution_cfg
-    return {"std_type": dist.std_type, "init_std": getattr(dist, "init_std", None)}
+    out = {"std_type": dist.std_type, "init_std": getattr(dist, "init_std", None)}
+    if getattr(dist, "max_std", None) is not None:   # push and press (D51): the task's own agent config
+        out["max_std"] = dist.max_std
+    return out
 
 
 def state_module(primitive: str):

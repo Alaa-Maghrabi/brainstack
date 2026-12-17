@@ -871,8 +871,9 @@ class ContactWiringTest(unittest.TestCase):
 
         ckpt = "/checkpoints/isaaclab/runs/logs/rsl_rl/synergy_press_franka/x/model_1499.pt"
 
-        def logs(p):
+        def logs(p, *said):
             train = "\n".join([
+                *said,
                 "  Learning iteration 1499/1500  ", f"  Total steps: {4096 * 24 * 1500} ",
                 "  Mean reward: 1.0", "  Mean episode length: 250.00", "  Mean action std: 0.3",
                 "  Metrics/primitive/success: 0.5", "Training time: 1400.0 seconds",
@@ -901,6 +902,9 @@ class ContactWiringTest(unittest.TestCase):
             self.assertIn("gpu_hours=0.4333", joined)
             self.assertEqual("force_evidence=t_99625caa" in joined, p == "press")
             self.assertEqual("force_signal=force.normal_force(" in joined, p == "press")
+            self.assertNotIn("max_std", joined)  # a run from before the cap does not claim it
+        capped, _ = logs("push", "PRIMITIVE_TRAIN: reward=handwritten-push-v2 max_std=1.0 x=1")
+        self.assertEqual((capped["reward"], capped["max_std"]), ("handwritten-push-v2", "1.0"))
         self.assertEqual(pt.main(["--primitive", "press", "--off-axis"]), 2)
 
 
@@ -956,6 +960,79 @@ def _cfgs():
 
 
 @NEED_IMAGE
+class CappedGaussianTest(unittest.TestCase):
+    """The std PPO acts with (D51), driven by rsl_rl's loss terms on the real class."""
+
+    def step(self, dist, opt, pull):
+        """One Adam step on -0.006 entropy - pull . log_std (`pull` = the surrogate's part)."""
+        import torch
+
+        dist.update(torch.zeros(4, 7))
+        acted = dist.std[0].detach().clone()
+        loss = -0.006 * dist.entropy.mean() - (torch.tensor(pull) * dist.log_std_param).sum()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        return acted
+
+    def test_the_entropy_bonus_alone_cannot_raise_a_std_above_the_cap(self):
+        import torch
+        from rsl_rl.modules.distribution import GaussianDistribution
+
+        import primitive_ppo
+
+        top = {}
+        for cls in (GaussianDistribution, primitive_ppo.CappedGaussianDistribution):
+            dist = cls(7, init_std=1.0, std_type="log")
+            opt = torch.optim.Adam(dist.parameters(), lr=1e-2)
+            for _ in range(300):
+                acted = self.step(dist, opt, [0.0] * 7)
+            top[cls.__name__] = float(acted.max())
+        self.assertGreater(top["GaussianDistribution"], 10.0)  # what happened to the gripper
+        self.assertLessEqual(top["CappedGaussianDistribution"], 1.0 + 1e-6)
+
+    def test_a_capped_dimension_still_shrinks_when_the_reward_asks_for_it(self):
+        import torch
+
+        import primitive_ppo
+
+        dist = primitive_ppo.CappedGaussianDistribution(7)
+        opt = torch.optim.Adam(dist.parameters(), lr=1e-2)
+        for _ in range(100):
+            self.step(dist, opt, [0.0] * 7)  # sits on the cap
+        for _ in range(100):
+            acted = self.step(dist, opt, [-0.05] + [0.0] * 6)
+        self.assertLess(float(acted[0]), 0.7)
+        self.assertAlmostEqual(float(acted[1]), 1.0, places=5)
+
+    def test_it_samples_like_the_stock_gaussian_and_loads_its_checkpoints(self):
+        import torch
+        from rsl_rl.modules.distribution import GaussianDistribution
+
+        import primitive_ppo
+
+        stock = GaussianDistribution(7, init_std=1.0, std_type="log")
+        with torch.no_grad():  # arm dims below the cap, the gripper as the first push run left it
+            stock.log_std_param[:] = torch.tensor([-1.0] * 6 + [14.7])
+        mine = primitive_ppo.CappedGaussianDistribution(7)
+        mine.load_state_dict(stock.state_dict())  # strict: the same parameter name and shape
+        mean = torch.randn(5, 7)
+        stock.update(mean)
+        with torch.inference_mode():  # how rsl_rl collects its rollouts
+            mine.update(mean)
+        torch.testing.assert_close(mine.std[:, :6], stock.std[:, :6])
+        self.assertTrue(bool((mine.std[:, 6] == 1.0).all()))
+        torch.testing.assert_close(mine.deterministic_output(mean), mean)
+
+    def test_settings_that_make_no_sense_are_refused(self):
+        import primitive_ppo
+
+        for kw in ({"std_type": "scalar"}, {"init_std": 2.0}, {"max_std": 0.5}, {"init_std": 0.0}):
+            with self.assertRaises(ValueError):
+                primitive_ppo.CappedGaussianDistribution(7, **kw)
+
+
+@NEED_IMAGE
 class EnvConfigTest(unittest.TestCase):
     def test_both_gym_ids_register_with_their_configs(self):
         import gymnasium as gym
@@ -988,6 +1065,32 @@ class EnvConfigTest(unittest.TestCase):
             )
             self.assertEqual(cfg.episode_length_s, lab.EPISODE_S)
             self.assertEqual(m.CONTACT_AGENT_CFGS[prim]().actor.distribution_cfg.std_type, "log")
+
+    def test_ppo_is_the_stock_lift_config_with_a_capped_log_std_only(self):
+        from isaaclab_tasks.manager_based.manipulation.lift.config.franka.agents.rsl_rl_ppo_cfg import (
+            LiftCubePPORunnerCfg,
+        )
+
+        m = _cfgs()
+        stock = LiftCubePPORunnerCfg().to_dict()
+        for prim, cls in m.CONTACT_AGENT_CFGS.items():
+            mine = cls().to_dict()
+            dist = mine["actor"].pop("distribution_cfg")
+            self.assertEqual(dist, {
+                "class_name": "primitive_ppo:CappedGaussianDistribution",
+                "init_std": stock["actor"]["distribution_cfg"]["init_std"],
+                "std_type": "log", "max_std": 1.0,
+            })  # fmt: skip
+            self.assertEqual(dist["max_std"], dist["init_std"])  # no new constant
+            want = {
+                **stock,
+                "actor": {k: v for k, v in stock["actor"].items() if k != "distribution_cfg"},
+            }
+            self.assertEqual(mine.pop("experiment_name"), f"synergy_{prim}_franka")
+            want.pop("experiment_name")
+            self.assertEqual(mine, want)
+        for cls in m.AGENT_CFGS.values():  # the held pair is untouched
+            self.assertNotIn("max_std", cls().to_dict()["actor"]["distribution_cfg"])
 
     def test_only_the_reference_reward_exists_for_push_and_press(self):
         m = _cfgs()

@@ -100,9 +100,10 @@ def main() -> int:
     import primitive_envs  # registers the gym ids before upstream resolves --task
 
     primitive_envs.select_reward(reward)
+    task = cli_value(sys.argv[1:], "--task")
+    cap = f"max_std={lab.PPO_CONTACT_MAX_STD} " if task in lab.CONTACT_TASKS.values() else ""
     print(
-        f"PRIMITIVE_TRAIN: reward={reward} std_type={lab.PPO_STD_TYPE} "
-        f"task={cli_value(sys.argv[1:], '--task')}",
+        f"PRIMITIVE_TRAIN: reward={reward} std_type={lab.PPO_STD_TYPE} {cap}task={task}",
         flush=True,
     )
     sys.path.insert(0, str(UPSTREAM.parent))  # upstream imports its sibling cli_args.py

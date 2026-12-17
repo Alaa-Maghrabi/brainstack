@@ -996,6 +996,33 @@ def test_the_real_stock_agent_cfg_becomes_log_std_and_its_std_stays_positive():
         assert bool((dist._distribution.scale > 0).all()) is positive, std_type
 
 
+def test_push_and_press_candidates_train_with_the_capped_std_of_the_tasks_agent_config():
+    """D51: the Eureka trainer takes push and press PPO settings from the same agent configs as
+    the reference runs; configure_agent() keeps the cap, and no other primitive gets one."""
+    _torch()
+    import importlib
+    import importlib.metadata as md
+
+    try:
+        from isaaclab_rl.rsl_rl import handle_deprecated_rsl_rl_cfg
+        from rsl_rl.utils import resolve_callable
+    except ImportError:
+        if REQUIRE_TORCH:
+            raise
+        raise Skip("isaaclab_rl / rsl_rl not installed here") from None
+    m = importlib.import_module("eureka.isaac_reward_train")      # puts isaaclab/ on sys.path
+    import primitive_envs
+
+    agents = {**primitive_envs.AGENT_CFGS, **primitive_envs.CONTACT_AGENT_CFGS}
+    for p, agent in agents.items():
+        cfg = m.configure_agent(handle_deprecated_rsl_rl_cfg(agent(), md.version("rsl-rl-lib")), 750, 42)
+        dist = dict(cfg.to_dict()["actor"]["distribution_cfg"])
+        built = resolve_callable(dist.pop("class_name"))(7, **dist)  # what rsl_rl builds
+        capped = p in ("push", "press")
+        assert (m.ppo_summary(cfg).get("max_std") == 1.0) is capped, (p, dist)
+        assert (type(built).__name__ == "CappedGaussianDistribution") is capped, p
+
+
 def test_stage_diagnostics_from_state():
     torch = _torch()
     from eureka import lift_state

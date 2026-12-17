@@ -68,6 +68,7 @@ from isaaclab.managers import SceneEntityCfg  # noqa: E402
 from isaaclab.managers import TerminationTermCfg as DoneTerm  # noqa: E402
 from isaaclab.sensors.contact_sensor.contact_sensor_cfg import ContactSensorCfg  # noqa: E402
 from isaaclab.utils.configclass import configclass  # noqa: E402
+from isaaclab_rl.rsl_rl import RslRlMLPModelCfg  # noqa: E402
 
 from isaaclab_tasks.manager_based.manipulation.lift import mdp  # noqa: E402
 from isaaclab_tasks.manager_based.manipulation.lift.config.franka import ik_rel_env_cfg  # noqa: E402
@@ -765,23 +766,38 @@ AGENT_CFGS = {"transport": TransportPPORunnerCfg, "tilt": TiltPPORunnerCfg}
 
 
 @configclass
+class CappedGaussianCfg(RslRlMLPModelCfg.GaussianDistributionCfg):
+    """`primitive_ppo.CappedGaussianDistribution`: log std, never above `max_std` (D51)."""
+
+    class_name: str = "primitive_ppo:CappedGaussianDistribution"
+    std_type: str = lab.PPO_STD_TYPE
+    max_std: float = lab.PPO_CONTACT_MAX_STD
+
+
+def capped_gaussian_cfg(stock) -> CappedGaussianCfg:
+    """The push / press action distribution: the stock one's initial std, log and capped. Both
+    trainers (`primitive_train.py` and Eureka's) read it from the task's agent config."""
+    return CappedGaussianCfg(init_std=stock.init_std)
+
+
+@configclass
 class PushPPORunnerCfg(LiftCubePPORunnerCfg):
-    """Stock lift PPO; the ONLY change is the action std parameterisation (D13, D20, D41)."""
+    """Stock lift PPO; the ONLY change is the action std: log (D13, D20, D41), capped (D51)."""
 
     experiment_name = "synergy_push_franka"
 
     def __post_init__(self):
-        self.actor.distribution_cfg.std_type = lab.PPO_STD_TYPE
+        self.actor.distribution_cfg = capped_gaussian_cfg(self.actor.distribution_cfg)
 
 
 @configclass
 class PressPPORunnerCfg(LiftCubePPORunnerCfg):
-    """Stock lift PPO; the ONLY change is the action std parameterisation (D13, D20, D41)."""
+    """Stock lift PPO; the ONLY change is the action std: log (D13, D20, D41), capped (D51)."""
 
     experiment_name = "synergy_press_franka"
 
     def __post_init__(self):
-        self.actor.distribution_cfg.std_type = lab.PPO_STD_TYPE
+        self.actor.distribution_cfg = capped_gaussian_cfg(self.actor.distribution_cfg)
 
 
 CONTACT_AGENT_CFGS = {"push": PushPPORunnerCfg, "press": PressPPORunnerCfg}
