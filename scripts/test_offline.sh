@@ -414,6 +414,27 @@ else
     fail "primitive: test_primitive_envs_offline.py in-image failed in $ISAACLAB_IMAGE"
     printf '%s\n' "$pri_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
 fi
+# push / press (DECISIONS D41): the vectorised scorers + the press timer against
+# synergy.primitives.Push / Press (host, numpy), then the env configs, command terms, press
+# clock and shared observation on fakes in the image (no Kit).
+if pp_out="$(timeout 300 python3 isaaclab/test_primitive_push_press_offline.py 2>&1)"; then
+    pass "primitive: test_primitive_push_press_offline.py (host) ok — $(suite_summary "$pp_out")"
+else
+    fail "primitive: test_primitive_push_press_offline.py (host) failed"
+    printf '%s\n' "$pp_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "primitive: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — push / press configs + torch"
+elif ppi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro" \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/isaaclab/test_primitive_push_press_offline.py --require-isaaclab 2>&1)" \
+     && printf '%s\n' "$ppi_out" | grep -qE '^push/press offline: 0 failed, [0-9]+ passed$'; then
+    pass "primitive: test_primitive_push_press_offline.py in-image (configs, terms, torch) ok — $(suite_summary "$ppi_out")"
+else
+    fail "primitive: test_primitive_push_press_offline.py in-image failed in $ISAACLAB_IMAGE"
+    printf '%s\n' "$ppi_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
+fi
 
 # --------------------------------------------------------------------------- #
 # 3f2. executor teacher — the executor's shared privileged observation

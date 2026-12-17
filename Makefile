@@ -425,12 +425,17 @@ isaaclab.ik.check: ## Franka IK check (GPU, one job, two runs): stock Differenti
 isaaclab.ik.track: ## Log one finished Franka IK check pair (logs/franka_ik_check_<label>_{stock,corrected}.log) to MLflow synergy/w1/franka-ik-check: git commit, seed, both terms' numbers, the verdict, summary + path artifacts — ARGS="[--label check] [--task-id t_x] [--print]"
 	@python3 scripts/franka_ik_track.py $(ARGS)
 
-isaaclab.prim.test: ## Offline primitive-env checks (no GPU): vectorised transport/tilt scorer vs synergy.primitives, tolerance pins, DR partition, wrapper argv — host, then the Isaac Lab configs + torch in the image on the TREE
+isaaclab.prim.test: ## Offline primitive-env checks (no GPU): vectorised transport/tilt/push/press scorers vs synergy.primitives (press timer restarts, per-env clocks), tolerance pins, DR partition, wrapper argv — host, then the Isaac Lab configs + torch in the image on the TREE
 	python3 isaaclab/test_primitive_envs_offline.py
 	docker run --rm --platform linux/amd64 \
 		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
 		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_primitive_envs_offline.py --require-isaaclab
+	python3 isaaclab/test_primitive_push_press_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_primitive_push_press_offline.py --require-isaaclab
 
 isaaclab.exec.test: ## Offline checks of the executor's shared observation (synergy/executor/observation.py, priv-v1, 56 values), teacher adapter (isaaclab/executor_teacher.py) and the step-2 distillation / single-primitive eval / tracker (isaaclab/executor_distill*.py, executor_track.py), no GPU: every field, frames and units, the pour mapping on a start state, raw action <-> command, 16-step chunks from a restored state, refusal of calib and test splits, the committed restore tolerances — host, then torch on CPU in the image on the TREE
 	python3 isaaclab/test_executor_teacher_offline.py
