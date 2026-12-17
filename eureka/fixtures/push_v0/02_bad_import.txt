@@ -1,0 +1,11 @@
+I log the distance to a file for debugging:
+
+```python
+import os
+
+
+def compute_reward(s):
+    d = (s["push_moved_along"] - s["push_distance"]).abs()
+    os.system("true")
+    return -d, {"dist": -d}
+```

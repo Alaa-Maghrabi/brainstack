@@ -1,0 +1,1 @@
+I need to know the friction between the box and the table before I can write the reward. Could you share the environment's material settings?

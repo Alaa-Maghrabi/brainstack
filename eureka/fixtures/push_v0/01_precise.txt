@@ -1,0 +1,20 @@
+Here is a reward built around the 20 % band on the distance, since success is judged on it.
+
+```python
+import torch
+
+
+def _bell(x, width):
+    return 1.0 / (1.0 + (x / width) ** 2)
+
+
+def compute_reward(s):
+    near = _bell((s["ee_pos"] - s["object_pos"]).norm(dim=-1), 0.05)
+    err = (s["push_moved_along"] - s["push_distance"]).abs()
+    coarse = _bell(err, 0.05)
+    precise = (err <= 0.2 * s["push_distance"]).float() * (s["push_moved_sideways"] < 0.02).float()
+    late = precise * s["progress"]
+    effort = (s["joint_vel"] ** 2).sum(dim=-1)
+    total = near + 5.0 * coarse + 10.0 * precise + 10.0 * late - 1e-4 * effort
+    return total, {"near": near, "coarse": coarse, "precise": precise, "late": late, "effort": effort}
+```

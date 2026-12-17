@@ -1,0 +1,1 @@
+I need the stiffness of the arm's joint controllers before I can write the reward. Could you share the actuator settings?

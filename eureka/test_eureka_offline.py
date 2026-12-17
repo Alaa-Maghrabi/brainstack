@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import sys
 import tempfile
 from datetime import datetime
@@ -1240,7 +1241,7 @@ def _primitive_lab():
 
 
 def test_transport_and_tilt_are_registered_with_their_own_task_state_module_and_metric():
-    assert set(prompts.PRIMITIVES) == {"lift", "transport", "tilt"}
+    assert set(prompts.PRIMITIVES) == {"lift", "transport", "tilt", "push", "press"}   # push / press: t_b10c0e5c
     assert prompts.family("lift") == "lift" and prompts.PRIMITIVES["lift"]["val_error"] == "height_err_median"
     for p in HELD:
         e = prompts.PRIMITIVES[p]
@@ -1249,7 +1250,7 @@ def test_transport_and_tilt_are_registered_with_their_own_task_state_module_and_
         assert prompts.END_MARKER in (HERE / e["state_module"]).read_text()
         assert len(list(held_fixtures(p).glob("*.txt"))) == 5
     tasks = [e["task"] for e in prompts.PRIMITIVES.values()]
-    assert len(set(tasks)) == 3                                    # one env per primitive, never a shared one
+    assert len(set(tasks)) == len(tasks) == 5                      # one env per primitive, never a shared one
     lab, pe = _primitive_lab()
     assert {p: prompts.PRIMITIVES[p]["task"] for p in HELD} == lab.TASKS == pe.TASKS
     assert harness.HANDWRITTEN == lab.REWARD_TAG
@@ -1959,6 +1960,309 @@ def test_a_lab_run_books_no_gpu_hours_for_generation_and_records_model_and_serve
         for p in (Path(d) / "nas").rglob("*"):
             if p.is_file():
                 assert LAB_KEY not in p.read_text(errors="replace"), p
+
+
+# =========================================================================== contact primitives (push, press)
+# t_b10c0e5c (DECISIONS D41): registered like transport / tilt, family "contact", scored by the
+# same isaaclab/primitive_eval.py. Offline only: fixture replies, a fake container, no round.
+CONTACT = ("push", "press")
+CONTACT_REFERENCE_WORDS = REFERENCE_REWARD_WORDS + ("push_approach", "push_progress", "push_lateral",
+                                                    "press_approach", "press_band", "push_contact_point")
+
+
+def test_push_and_press_are_registered_as_contact_primitives_of_the_synergy_scorer():
+    lab, pe = _primitive_lab()
+    for p in CONTACT:
+        e = prompts.PRIMITIVES[p]
+        assert e["family"] == "contact" and prompts.synergy(p) and e["val_error"] == "error_median"
+        assert e["state_module"] == f"{p}_state.py" and prompts.END_MARKER in (HERE / e["state_module"]).read_text()
+        assert len(list(held_fixtures(p).glob("*.txt"))) == 5
+        assert e["error_unit"] == pe.ERROR_UNITS[p]
+    assert {p: prompts.PRIMITIVES[p]["task"] for p in CONTACT} == lab.CONTACT_TASKS == pe.CONTACT_TASKS
+    assert [p for p in prompts.PRIMITIVES if prompts.synergy(p)] == ["transport", "tilt", "push", "press"]
+    assert not prompts.synergy("lift")
+    assert harness.ROW_KEYS["contact"] == harness.ROW_KEYS["held"]
+
+
+def test_contact_prompts_pass_the_guard_and_keep_scoring_reference_and_other_primitives_home():
+    for p in CONTACT:
+        msgs = prompts.initial_messages(p)
+        llm.check_outbound(msgs)
+        user = msgs[1]["content"]
+        assert "def extract(env)" in user and prompts.PRIMITIVES[p]["description"] in user
+        assert "(N, 7)  this step's action" in user
+        for home in ("success_now", "held_state", prompts.END_MARKER, "PLAN.md", "primitive_eval.py"):
+            assert home not in user, (p, home)
+        assert "val" not in user.split()
+        for word in CONTACT_REFERENCE_WORDS:                         # D19: the reference never goes out
+            assert all(word not in m["content"] for m in msgs), (p, word)
+        for other in set(prompts.PRIMITIVES) - {p}:                  # one primitive per prompt
+            assert prompts.PRIMITIVES[other]["task"] not in user, (p, other)
+            assert f"{other.capitalize()}:" not in user, (p, other)
+        assert ("push_distance" in user) == (p == "push") and ("normal_force" in user) == (p == "press")
+        assert "wipe" not in user.lower()                            # press+push = the held-out pair
+
+
+def test_contact_prompt_numbers_are_the_envs_own_constants():
+    lab, pe = _primitive_lab()
+    from synergy import primitives
+
+    pu, pr = (" ".join(prompts.env_code(p).split()) for p in CONTACT)
+    lo, hi = (round(s * lab.OBJECT_BASE_EDGE * 100, 1) for s in lab.OBJECT_SCALE_RANGE)
+    (x0, x1), (y0, y1) = lab.OBJECT_XY_RANGES
+    for text in (pu, pr):
+        assert f"{lo} to {hi} cm along each edge" in text
+        assert f"{lab.OBJECT_MASS_RANGE[0]:.2f} to {lab.OBJECT_MASS_RANGE[1]:.2f} kg" in text
+        assert f"up to {lab.JOINT_NOISE} rad per joint" in text
+        assert f"x {x0:.2f}..{x1:.2f} m, y {y0:.2f}..{y1:.2f} m" in text
+        assert f"{lab.EPISODE_S:.0f} s = {lab.EPISODE_S * 50:.0f} policy steps" in text
+        assert (f"{lab.ARM_ACTION_SCALE[0] * 100:.0f} cm / {lab.ARM_ACTION_SCALE[3]} rad, at most "
+                f"{lab.ARM_MAX_DELTA[0] * 100:.0f} cm / {lab.ARM_MAX_DELTA[3]} rad per step") in text
+        assert f"above {lab.GRIPPER_CLOSED_ABOVE} = closed" in text
+        assert f"more than {lab.OFF_TABLE_DROP * 100:.0f} cm below the" in text
+    assert f"at least {lab.START_TCP_CLEARANCE * 100:.0f} cm" in pu
+    assert f"{lab.OBJECT_FRICTION_RANGE[0]} to {lab.OBJECT_FRICTION_RANGE[1]}" in pu
+    assert f"towards the point ({lab.PUSH_CENTRE[0]}, {lab.PUSH_CENTRE[1]})" in pu
+    assert f"turned by up to {math.degrees(lab.PUSH_DIR_SPREAD):.0f} degrees" in pu
+    assert f"a distance of {lab.PUSH_DISTANCE_RANGE[0]:.2f}..{lab.PUSH_DISTANCE_RANGE[1]:.2f} m" in pu
+    sx, sy, sz = lab.PRESS_SURFACE_SIZE
+    assert f"{sx * 100:.0f} x {sy * 100:.0f} cm, {sz * 100:.0f} cm thick" in pr
+    assert f"centred at x {lab.PRESS_SURFACE_POS[0]:.2f} m, y {lab.PRESS_SURFACE_POS[1]:.1f} m" in pr
+    assert f"top face at z = {lab.PRESS_SURFACE_TOP:.2f} m" in pr
+    assert f"{lab.PRESS_SURFACE_FRICTION_RANGE[0]} to {lab.PRESS_SURFACE_FRICTION_RANGE[1]}" in pr
+    assert f"at least {lab.PRESS_OBJECT_CLEARANCE * 100:.0f} cm from the box" in pr
+    fmin, width = lab.PRESS_FORCE_MIN_RANGE, lab.PRESS_BAND_WIDTH_RANGE
+    assert f"force_min {fmin[0]}..{fmin[1]:.0f} N and a width of {width[0]:.0f}..{width[1]:.0f} N" in pr
+    assert f"force_max at most {fmin[1] + width[1]:.0f} N" in pr
+    d = {p: " ".join(prompts.PRIMITIVES[p]["description"].split()) for p in CONTACT}
+    assert f"within {primitives.TOL['push_rel'] * 100:.0f} % of it" in d["push"]
+    assert f"less than {primitives.TOL['push_lateral'] * 100:.0f} cm sideways" in d["push"]
+    assert (f"between {primitives.MIN_GRASP_WIDTH * 1000:.0f} mm and the box width plus "
+            f"{primitives.GRASP_WIDTH_SLACK * 1000:.0f} mm") in d["push"]
+    assert f"within {primitives.HELD_TOL * 100:.0f} cm of the gripper" in d["push"]
+    assert f"at least {primitives.TOL['press_hold_s']} s" in d["press"]
+    assert f"{lab.PUSH_DISTANCE_RANGE[0] * 100:.0f} to {lab.PUSH_DISTANCE_RANGE[1] * 100:.0f} cm" in d["push"]
+
+
+def test_gen_dry_run_and_ledger_for_push_and_press_each_under_its_own_name():
+    import contextlib
+    import io
+
+    with tempfile.TemporaryDirectory() as d:
+        keys = {}
+        for p in CONTACT:
+            h, runner, _ = make_held(d, p)
+            g = h.gen(1, held_cfg(p), {"rounds": 1, "proxy_iterations": 10})
+            assert (g["candidates"], g["valid"], g["cache_misses"], g["failed_calls"]) == (8, 5, 8, []), (p, g)
+            rj = h.run_json()
+            assert (rj["primitive"], rj["task"], rj["stock_arm"]) == (p, prompts.PRIMITIVES[p]["task"], None)
+            keys[p] = {json.loads((h.round_dir(1) / f"cand_{i}" / "candidate.json").read_text())["cache_key"]
+                       for i in range(8)}
+            before = len(h.ledger.entries())
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                assert h.train(1, dry_run=True) == {}
+            lines = [ln for ln in buf.getvalue().splitlines() if ln.startswith("dry run: docker run")]
+            assert len(lines) == 5, buf.getvalue()
+            for frag in (f"--task {prompts.PRIMITIVES[p]['task']}", "--val-seed 1000000", "--mode proxy",
+                         "/synergy:/opt/brainstack-tree/synergy:ro", "/isaac:/opt/brainstack-tree/isaac:ro",
+                         f"--reward-file /eureka/runs/{p}-t1/round_1/cand_0/reward.py"):
+                assert frag in lines[0], (p, frag)
+            assert "test_" not in buf.getvalue() and "--stock-reward" not in buf.getvalue()
+            assert runner.calls == [] and len(h.ledger.entries()) == before     # dry run: nothing started or booked
+            gen = h.ledger.entries(p)
+            assert gen and all(e["phase"] == "gen" and e["gpu_s"] == 0.0 and e["run"] == f"{p}-t1" for e in gen)
+            assert h.ledger.report(p)["primitive"] == p and h.ledger.gpu_hours(p) == 0.0
+        assert not keys["push"] & keys["press"]
+        led = accounting.Ledger(Path(d) / "nas" / "eureka" / "ledger" / "gpu_hours.jsonl")
+        assert {e["primitive"] for e in led.entries()} == set(CONTACT)          # separate entries, one name each
+        for p in CONTACT:
+            assert {e["run"] for e in led.entries(p)} == {f"{p}-t1"}
+
+
+def test_cli_gen_and_train_dry_run_for_push_and_press():
+    import contextlib
+    import io
+    import os
+
+    saved_env = {k: os.environ.get(k) for k in ("EUREKA_LLM_PROVIDER", "EUREKA_LLM_FIXTURES", "EUREKA_LLM_MODEL")}
+    saved_probe = harness.ppo_running
+    harness.ppo_running = lambda: False
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            for p in CONTACT:
+                os.environ.update({"EUREKA_LLM_PROVIDER": "fixture", "EUREKA_LLM_FIXTURES": str(held_fixtures(p))})
+                os.environ.pop("EUREKA_LLM_MODEL", None)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = harness.main(["gen", "--run", f"{p}-cli", "--round", "1", "--primitive", p, "--root", d])
+                assert rc == 0 and '"valid": 5' in out.getvalue(), out.getvalue()
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = harness.main(["train", "--run", f"{p}-cli", "--round", "1", "--dry-run", "--root", d])
+                assert rc == 0 and out.getvalue().count(f"--task {prompts.PRIMITIVES[p]['task']}") == 5
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    assert harness.main(["ledger", "--primitive", p, "--root", d]) == 0
+                rep = json.loads(out.getvalue())
+                assert rep["primitive"] == p and rep["gpu_hours_primitive_total"] == 0.0
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    other = "press" if p == "push" else "push"
+                    assert harness.main(["train", "--run", f"{p}-cli", "--round", "1", "--dry-run",
+                                         "--primitive", other, "--root", d]) == 2
+                assert f"is a {p} run" in err.getvalue()
+    finally:
+        harness.ppo_running = saved_probe
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_contact_reflection_and_full_run_use_the_val_scorer_and_never_the_reference():
+    with tempfile.TemporaryDirectory() as d:
+        for p in CONTACT:
+            e = prompts.PRIMITIVES[p]
+            h, runner, _ = make_held(d, p)
+            h.gen(1, held_cfg(p), {"rounds": 2, "proxy_iterations": 10})
+            h.train(1)
+            h.stock("proxy")
+            h.gen(2, held_cfg(p))
+            p2 = json.loads((h.round_dir(2) / "prompt.json").read_text())
+            llm.check_outbound(p2)
+            fb = p2[3]["content"]
+            for frag in (f"episodes ended early ({e['early_text']}): 7",
+                         f"median {e['error_text']} at the last step: 0.02 {e['error_unit']}",
+                         f"| median final error ({e['error_unit']}) | ended early ({e['early_text']}) |",
+                         "statuses: code error 4, ok 4"):
+                assert frag in fb, (p, frag)
+            for wrong in ("box let go", "still held", "cube", "stage reach"):
+                assert wrong not in fb, (p, wrong)
+            for word in CONTACT_REFERENCE_WORDS + ("stock",):
+                assert all(word not in m["content"] for m in p2), (p, word)
+            w = h.select()
+            full = h.full()
+            ea = runner.calls[-1]
+            assert ea[1].endswith("scripts/primitive.sh") and ea[ea.index("--primitive") + 1] == p
+            assert ea[ea.index("--reward") + 1] == "eureka:" + w["reward_sha256"][:12]
+            assert ea[ea.index("--seed") + 1] == "1000000" and full["eval_ok"]
+            st = h.stock("full")
+            assert st["arm"] == "handwritten-reference" and st["reward_tag"] == "handwritten"
+            rep = h.report()
+            assert rep["experiment"] == f"synergy/w2/eureka-{p}" and rep["reference_reward"] == "handwritten"
+            assert "**not Eureka or H3 evidence**" in (h.run_dir / "report.md").read_text()
+
+
+def test_trainer_routes_push_and_press_through_the_synergy_path():
+    import importlib
+
+    m = importlib.import_module("eureka.isaac_reward_train")
+    sha = "cd" * 32
+    for p in CONTACT:
+        assert m.TASK_PRIMITIVE[prompts.PRIMITIVES[p]["task"]] == p
+        assert m.state_module(p).PRIMITIVE == p and callable(m.state_module(p).success_now)
+        assert m.reward_labels(p, sha, True) == ("candidate", "eureka:" + sha[:12])
+        assert m.reward_labels(p, "stock", False) == ("handwritten", None)
+    for name in ("push_state.py", "press_state.py"):                 # host-importable: lazy heavy imports
+        tree = ast.parse((HERE / name).read_text())
+        for node in tree.body:
+            mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                    else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+            assert all(mod.split(".")[0] in ("__future__", "eureka") for mod in mods), (name, mods)
+
+
+def _contact_state(torch, primitive, n=16, seed=0):
+    """A random reward state dict with the keys eureka/<primitive>_state.py documents."""
+    g = torch.Generator().manual_seed(seed)
+    r = lambda *shape: torch.rand(*shape, generator=g)                       # noqa: E731
+    obj = r(n, 3) * torch.tensor([0.2, 0.5, 0.0]) + torch.tensor([0.4, -0.25, 0.024])
+    s = {"object_pos": obj, "object_size": 0.045 + 0.003 * r(n, 3), "object_start_pos": obj + (r(n, 3) - 0.5) * 0.1,
+         "ee_pos": obj + (r(n, 3) - 0.5) * 0.2, "ee_quat": torch.tensor([[0.0, 0.0, 0.0, 1.0]]).repeat(n, 1),
+         "gripper_width": 0.002 * r(n), "gripper_closed": r(n) > 0.25, "joint_pos": (r(n, 9) - 0.5) * 0.2,
+         "joint_vel": r(n, 9) - 0.5, "action": r(n, 7) - 0.5, "prev_action": r(n, 7) - 0.5, "progress": r(n)}
+    if primitive == "push":
+        h = r(n) * 6.2832
+        s.update({"object_quat": torch.tensor([[0.0, 0.0, 0.0, 1.0]]).repeat(n, 1),
+                  "object_lin_vel": (r(n, 3) - 0.5) * 0.2, "object_ang_vel": (r(n, 3) - 0.5) * 0.2,
+                  "push_dir": torch.stack([h.cos(), h.sin(), torch.zeros(n)], dim=-1),
+                  "push_distance": 0.05 + 0.07 * r(n)})
+        moved = s["push_dir"] * (s["push_distance"] * (0.6 + 0.8 * r(n)))[:, None]
+        moved[:, :2] += (r(n, 2) - 0.5) * 0.05
+        s["object_pos"] = s["object_start_pos"] + moved
+        s["push_moved_along"] = (moved * s["push_dir"]).sum(-1)
+        s["push_moved_sideways"] = (moved - s["push_moved_along"][:, None] * s["push_dir"])[:, :2].norm(dim=-1)
+    else:
+        s.update({"press_point": torch.cat([obj[:, :2], torch.full((n, 1), 0.02)], dim=-1),
+                  "force_min": 5.4 + 5.6 * r(n), "plate_top_z": torch.full((n,), 0.02),
+                  "ee_lin_vel": (r(n, 3) - 0.5) * 0.2})
+        s["force_max"] = s["force_min"] + 4.0 + 4.0 * r(n)
+        s["normal_force"] = s["force_min"] - 2.0 + (s["force_max"] - s["force_min"] + 4.0) * r(n)
+        s["in_band_time"] = (r(n) - 0.3) * 1.0
+    return s
+
+
+def test_contact_fixture_rewards_run_through_the_recorder_with_per_term_series():
+    torch = _torch()
+    import importlib
+
+    from eureka import stats
+
+    for p, first in (("push", {"reach", "along", "line", "open_hand", "jerk"}),
+                     ("press", {"over", "lower", "band", "hold", "jerk"})):
+        state = importlib.import_module(f"eureka.{p}_state")
+        replies = sorted(held_fixtures(p).glob("*.txt"))
+        for path, comps in ((replies[0], first), (replies[1], {"near", "coarse", "precise", "late", "effort"})):
+            fn = reward_code.compile_reward(reward_code.extract(path.read_text()))
+            rec = stats.RewardRecorder(fn, steps_per_iter=4, success_fn=state.success_now)
+            for k in range(10):
+                out = rec(_contact_state(torch, p, seed=k))
+                assert out.shape == (16,) and bool(out.isfinite().all())
+            rec.freeze()
+            s = rec.summary(points=2)
+            assert set(s["components"]) == comps, (p, path.name, s["components"].keys())
+            assert 0.0 <= s["train_success"]["max"] <= 1.0
+        nan = reward_code.compile_reward(reward_code.extract(replies[3].read_text()))
+        bad = _contact_state(torch, p)
+        bad["object_lin_vel" if p == "push" else "ee_lin_vel"] = torch.zeros(16, 3)
+        assert "not finite" in str(raises(stats.RewardError, stats.RewardRecorder(nan, 4), bad))
+        raises(ValueError, reward_code.compile_reward, reward_code.extract(replies[2].read_text()))
+        assert reward_code.extract(replies[4].read_text()) is None
+
+
+def test_contact_success_now_is_the_val_scorers_own_post_condition():
+    torch = _torch()
+    from eureka import press_state, push_state
+    _, pe = _primitive_lab()
+
+    seen = {p: set() for p in CONTACT}
+    for seed in range(40):
+        s = _contact_state(torch, "push", n=64, seed=seed)
+        sim = {"obj_pos": s["object_pos"], "ee_pos": s["ee_pos"], "gripper_width": s["gripper_width"],
+               "gripper_closed": s["gripper_closed"], "object_width": s["object_size"][:, 1]}
+        params = torch.cat([s["push_dir"][:, :2], s["push_distance"][:, None]], dim=-1)
+        want = pe.success("push", sim, params, ref_pos=s["object_start_pos"])
+        got = push_state.success_now(s)
+        assert got.dtype == torch.bool and got.tolist() == want.tolist()
+        seen["push"] |= set(want.tolist())
+        t = _contact_state(torch, "press", n=64, seed=seed)
+        params = torch.cat([t["press_point"], t["force_min"][:, None], t["force_max"][:, None]], dim=-1)
+        want = pe.success("press", {"normal_force": t["normal_force"]}, params, in_band_s=t["in_band_time"])
+        assert press_state.success_now(t).tolist() == want.tolist()
+        seen["press"] |= set(want.tolist())
+    assert seen == {"push": {True, False}, "press": {True, False}}, seen
+    # boundaries are the scorer's: 0.5 s exactly passes, a held box never pushes
+    one = _contact_state(torch, "press", n=3, seed=1)
+    one["normal_force"] = 0.5 * (one["force_min"] + one["force_max"])
+    one["in_band_time"] = torch.tensor([0.5, 0.48, 1.0])
+    assert press_state.success_now(one).tolist() == [True, False, True]
+    two = _contact_state(torch, "push", n=2, seed=2)
+    two["object_pos"] = two["object_start_pos"] + two["push_dir"] * two["push_distance"][:, None]
+    two["ee_pos"] = two["object_pos"].clone()
+    two["gripper_closed"] = torch.tensor([True, False])
+    two["gripper_width"] = two["object_size"][:, 1].clone()
+    assert push_state.success_now(two).tolist() == [False, True]
 
 
 if __name__ == "__main__":

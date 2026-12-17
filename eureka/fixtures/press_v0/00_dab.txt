@@ -1,0 +1,19 @@
+<think>
+Bring the fingertips over the point, lower them until they touch, then hold the force in the band.
+</think>
+The reward below pays for hovering over the point, for touching the plate and for a force inside the band, more the longer it stays there.
+
+```python
+def compute_reward(s: dict) -> tuple[torch.Tensor, dict]:
+    d_xy = torch.norm(s["ee_pos"][:, :2] - s["press_point"][:, :2], dim=-1)
+    over = torch.exp(-d_xy / 0.03)
+    height = (s["ee_pos"][:, 2] - s["plate_top_z"]).clamp(min=0.0)
+    lower = over * torch.exp(-height / 0.02)
+    mid = 0.5 * (s["force_min"] + s["force_max"])
+    half = 0.5 * (s["force_max"] - s["force_min"])
+    band = torch.exp(-((s["normal_force"] - mid).abs() / half) ** 2)
+    hold = (s["in_band_time"] >= 0).float() * s["in_band_time"].clamp(max=1.0)
+    jerk = torch.sum((s["action"][:, :6] - s["prev_action"][:, :6]) ** 2, dim=-1)
+    total = 0.5 * over + 1.0 * lower + 4.0 * band + 4.0 * hold - 5e-4 * jerk
+    return total, {"over": over, "lower": lower, "band": band, "hold": hold, "jerk": jerk}
+```

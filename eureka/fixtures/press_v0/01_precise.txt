@@ -1,0 +1,20 @@
+Here is a reward built around the band and the 0.5 s hold, since success is judged on them.
+
+```python
+import torch
+
+
+def _bell(x, width):
+    return 1.0 / (1.0 + (x / width) ** 2)
+
+
+def compute_reward(s):
+    near = _bell((s["ee_pos"] - s["press_point"]).norm(dim=-1), 0.05)
+    out = (s["force_min"] - s["normal_force"]).clamp(min=0.0) + (s["normal_force"] - s["force_max"]).clamp(min=0.0)
+    coarse = _bell(out, 3.0)
+    precise = (s["in_band_time"] >= 0.5).float()
+    late = precise * s["progress"]
+    effort = (s["joint_vel"] ** 2).sum(dim=-1)
+    total = near + 5.0 * coarse + 10.0 * precise + 10.0 * late - 1e-4 * effort
+    return total, {"near": near, "coarse": coarse, "precise": precise, "late": late, "effort": effort}
+```

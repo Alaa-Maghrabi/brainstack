@@ -1,0 +1,10 @@
+This one normalises the remaining distance by the box's speed.
+
+```python
+def compute_reward(s):
+    speed = s["object_lin_vel"].norm(dim=-1)
+    left = (s["push_distance"] - s["push_moved_along"]).abs()
+    ratio = left / speed
+    total = -ratio * 0.0 + torch.log(speed * 0.0)
+    return total, {"ratio": ratio}
+```

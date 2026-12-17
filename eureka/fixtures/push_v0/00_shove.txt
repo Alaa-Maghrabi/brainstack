@@ -1,0 +1,19 @@
+<think>
+The box rests on the table. Get the fingertips behind it, move it along the direction, stop at the distance.
+</think>
+The reward below pays for reaching behind the box, for moving it along the direction and for stopping on the line.
+
+```python
+def compute_reward(s: dict) -> tuple[torch.Tensor, dict]:
+    box = s["object_pos"]
+    behind = box - s["push_dir"] * (0.5 * s["object_size"][:, 0:1] + 0.02)
+    d_behind = torch.norm(s["ee_pos"] - behind, dim=-1)
+    reach = torch.exp(-d_behind / 0.05)
+    left = (s["push_distance"] - s["push_moved_along"]).abs()
+    along = torch.exp(-left / 0.03)
+    line = torch.exp(-s["push_moved_sideways"] / 0.01)
+    open_hand = (~s["gripper_closed"]).float()
+    jerk = torch.sum((s["action"][:, :6] - s["prev_action"][:, :6]) ** 2, dim=-1)
+    total = 0.5 * reach + 4.0 * along * line - 0.5 * open_hand - 5e-4 * jerk
+    return total, {"reach": reach, "along": along, "line": line, "open_hand": open_hand, "jerk": jerk}
+```

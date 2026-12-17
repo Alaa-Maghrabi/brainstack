@@ -1,0 +1,10 @@
+This one normalises the force error by the hand's speed.
+
+```python
+def compute_reward(s):
+    speed = s["ee_lin_vel"].norm(dim=-1)
+    err = (s["normal_force"] - s["force_min"]).abs()
+    ratio = err / speed
+    total = -ratio * 0.0 + torch.log(speed * 0.0)
+    return total, {"ratio": ratio}
+```
