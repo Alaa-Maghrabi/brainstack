@@ -281,8 +281,9 @@ def clean_reset(env, first_finger: float = 1.0):
       * out of the hand: a plain reset writes the fingers and the stamp together, so their contact
         never breaks and is carried into the next episode, where the stamp then slips more
       * beside one finger: the same read-back state settles in one of two places 0.6 mm apart.
-        Which contact is made first decides it nearly always, NOT always: a paired episode must
-        check where it settled (`franka_adapter.FrankaStampAdapter.restore` does, and retries)"""
+        Which contact is made first influences it but does NOT fix it (23 of 56 restores of the D47
+        run missed): a paired episode must check where it settled and reset again with the other
+        finger first, as `franka_adapter.FrankaStampAdapter.restore` does"""
     out = env.reset()
     obj = env.scene["object"]
     for world_z, stamp_y in (
