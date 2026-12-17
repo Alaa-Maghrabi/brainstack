@@ -4,6 +4,8 @@
                                          [--baseline offaxis_holdstill_*.json] [--v1 offaxis_*.json]
     python3 isaaclab/primitive_limits.py --primitive transport|tilt --baseline-only
                                          --baseline offaxis_holdstill_*.json
+    python3 isaaclab/primitive_limits.py --primitive transport|tilt --summary <eureka offaxis>.json
+                                         --handwritten <kept teacher offaxis>.json
 
 DECISIONS.md D33 (t_c1c4c41e). The limits were written down and committed BEFORE any v2
 training run, after the hold-still baseline was measured. A teacher passes when, on the val
@@ -23,6 +25,10 @@ per-episode values, numpy linear percentile) over the full-length finite episode
 The hold-still baseline (no policy: zero arm action, gripper closed) shows what the grasp
 settling and the IK do alone. If it is at or above HALF of a limit, a reward change cannot be
 expected to meet that limit: `--baseline-only` then says STOP and nothing is trained.
+
+`--handwritten` adds the teacher rule of DECISIONS.md D48 (`choose_teacher`): which of the
+Eureka checkpoint and the kept hand-written teacher the primitive uses from now on, printed as
+`PRIMITIVE_TEACHER`. The limits and the exit code are unchanged by it.
 
 Exit codes: 0 every limit met (or the baseline is below half of every limit) · 1 a limit
 failed (or the baseline says stop) · 2 usage / a summary that is not the protocol's.
@@ -67,6 +73,10 @@ OFF_AXIS_LIMITS = {
         ("offaxis_angle_final", "median", V1_TILT_OFFAXIS_MEDIAN),
     ),
 }
+
+# The off-axis motion whose p95 the teacher rule (D48) compares with the hand-written teacher's.
+TEACHER_DECISION = "D48"
+TEACHER_COLUMN = {"transport": "rot_angle_final", "tilt": "disp_norm_final"}
 
 
 class NotTheProtocol(ValueError):
@@ -208,6 +218,28 @@ def baseline_held(baseline: dict) -> str | None:
     return None
 
 
+def choose_teacher(primitive: str, eureka: dict, handwritten: dict) -> tuple[str, list[str]]:
+    """D48: ("eureka" | "handwritten", the clauses as read). The Eureka checkpoint is used if it
+    meets every D33 limit, or if its success bound is >= `MIN_WILSON_LO` AND its p95 off-axis
+    motion is no worse than the hand-written teacher's (equal counts as no worse)."""
+    for name, s in (("eureka:", eureka), ("handwritten", handwritten)):
+        if not str(s.get("reward")).startswith(name):
+            raise NotTheProtocol(f"expected a {name} summary, got reward {s.get('reward')!r}")
+    rows = evaluate(primitive, eureka)
+    check_protocol(primitive, handwritten)
+    column = TEACHER_COLUMN[primitive]
+    ours, theirs = (off_axis_stat(s, column, "p95") for s in (eureka, handwritten))
+    limits_met = all(row["ok"] for row in rows)
+    bound_met, no_worse = rows[0]["ok"], ours <= theirs
+    (a, unit), (b, _) = display(column, ours), display(column, theirs)
+    clauses = [
+        f"every {DECISION} limit met: {'yes' if limits_met else 'no'}",
+        f"success bound {rows[0]['value']:.4f} >= {MIN_WILSON_LO}: {'yes' if bound_met else 'no'}",
+        f"{column} p95 {a:.2f} <= {b:.2f} {unit} (hand-written): {'yes' if no_worse else 'no'}",
+    ]
+    return ("eureka" if limits_met or (bound_met and no_worse) else "handwritten"), clauses
+
+
 def _column(summary: dict | None, column: str, stat: str) -> str:
     if summary is None:
         return "-"
@@ -275,11 +307,12 @@ def main(argv=None) -> int:
     ap.add_argument("--baseline", help="the hold-still baseline's off-axis summary JSON")
     ap.add_argument("--v1", help="the reference teacher's off-axis summary JSON (for the report)")
     ap.add_argument("--baseline-only", action="store_true")
+    ap.add_argument("--handwritten", help="the kept hand-written teacher's summary (teacher rule)")
     a = ap.parse_args(argv)
     try:
         if a.baseline_only:
-            if not a.baseline or a.summary:
-                print("primitive limits: --baseline-only takes --baseline and no --summary")
+            if not a.baseline or a.summary or a.handwritten:
+                print("primitive limits: --baseline-only takes --baseline and no teacher summary")
                 return 2
             lines, stop = baseline_report(a.primitive, _load(a.baseline))
             print("\n".join(lines))
@@ -297,7 +330,12 @@ def main(argv=None) -> int:
             check_protocol(a.primitive, baseline, hold_still=True)
         if v1 is not None:
             check_protocol(a.primitive, v1)
-        lines, failed = report(a.primitive, _load(a.summary), baseline, v1)
+        summary = _load(a.summary)
+        lines, failed = report(a.primitive, summary, baseline, v1)
+        if a.handwritten:
+            teacher, clauses = choose_teacher(a.primitive, summary, _load(a.handwritten))
+            lines += [f"teacher rule {TEACHER_DECISION}:", *(f"  {c}" for c in clauses)]
+            lines.append(f"PRIMITIVE_TEACHER: {a.primitive}: {teacher}")
     except (NotTheProtocol, OSError, json.JSONDecodeError, KeyError) as exc:
         print(f"primitive limits: refused: {type(exc).__name__}: {exc}")
         return 2

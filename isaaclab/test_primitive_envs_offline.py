@@ -3124,6 +3124,33 @@ class TrackV2Test(unittest.TestCase):
                         "tilt", pt.read_eval(self.log(store, **bad)), repo=repo, host_store=store
                     )
 
+    def test_an_eureka_off_axis_run_needs_its_own_table_and_hash(self):
+        pt, tag = self.pt, "eureka:0123456789ab"
+        with tempfile.TemporaryDirectory() as tmp:
+            store, repo = Path(tmp), self.repo(tmp)
+            readme = repo / "isaaclab" / "README.md"
+            readme.write_text(
+                readme.read_text()
+                + f"\n| {tag} | transport | tilt |\n|---|---|---|\n| sha256 | - | `{'c' * 64}` |\n"
+            )
+
+            def argv(**over):
+                ev = pt.read_eval(self.log(store, **{"checkpoint_sha256": "c" * 64, **over}))
+                return pt.offaxis_argv("tilt", ev, "t_x", repo=repo, host_store=store)
+
+            joined = " ".join(argv(reward=tag))
+            for want in ("--experiment synergy/w1/franka-tilt-offaxis", f"--tag teacher={tag}-ppo",
+                         f"--tag reward={tag}", f"--tag checkpoint_sha256={'c' * 64}"):  # fmt: skip
+                self.assertIn(want, joined)
+            for bad in (
+                {"reward": tag, "checkpoint_sha256": "b" * 64},  # the hand-written checkpoint
+                {"reward": "handwritten-v2"},  # the Eureka checkpoint as a hand-written teacher
+                {"reward": "eureka:ba9876543210"},  # another reward's tag: no table
+                {"reward": "eureka:0123"},
+            ):
+                with self.assertRaises(pt.LogError, msg=str(bad)):
+                    argv(**bad)
+
     BASELINE = {"policy": "hold-still", "reward": "none", "checkpoint": None,
                 "drop": ("checkpoint_sha256",)}  # fmt: skip
 
@@ -3689,6 +3716,61 @@ class LimitsTest(unittest.TestCase):
         self.assertEqual(failed, ["disp_norm_final median", "disp_norm_final p95"])
         self.assertIn("FAIL  disp_norm_final p95: 85.00 <= 25.00 mm  [reference v1 -, hold-still -]",
                       "\n".join(lines))  # fmt: skip
+
+    def test_the_teacher_rule(self):
+        """D48: every limit, or the success bound and a p95 no worse than the hand-written one."""
+        k_min = next(k for k in range(3800, 4097) if stats.wilson_ci(k, 4096)[0] >= 0.95)
+        self.assertEqual(
+            pl.TEACHER_COLUMN, {"transport": "rot_angle_final", "tilt": "disp_norm_final"}
+        )
+        tag = "eureka:0123456789ab"
+        for primitive, column in pl.TEACHER_COLUMN.items():
+
+            def pick(motion, successes=4096, hand_p95=0.30, primitive=primitive, column=column):
+                eureka = limits_summary(
+                    primitive, successes=successes, reward=tag, stats={column: motion}
+                )
+                hand = limits_summary(primitive, stats={column: (0.001, hand_p95, 0.4)})
+                return pl.choose_teacher(primitive, eureka, hand)[0]
+
+            # equal = no worse; the medians (0.2 against 0.001) are not compared
+            self.assertEqual(pick((0.2, 0.30, 0.9)), "eureka")
+            self.assertEqual(pick((0.2, 0.30 + 1e-9, 0.9)), "handwritten")
+            self.assertEqual(pick((0.2, 0.25, 0.9), successes=k_min), "eureka")
+            self.assertEqual(pick((0.2, 0.25, 0.9), successes=k_min - 1), "handwritten")
+            # every limit met: used even when the hand-written teacher moves less
+            good = GOOD_STATS[primitive][column]
+            self.assertEqual(pick(good, hand_p95=1e-4), "eureka")
+            self.assertEqual(pick(good, hand_p95=1e-4, successes=k_min - 1), "handwritten")
+            hand, eureka = limits_summary(primitive), limits_summary(primitive, reward=tag)
+            for a, b in (
+                (hand, eureka), (hand, hand), (eureka, eureka),
+                (eureka, {**hand, "split": "train"}), ({**eureka, "seed": 1_000_001}, hand),
+            ):  # fmt: skip
+                with self.assertRaises(pl.NotTheProtocol):
+                    pl.choose_teacher(primitive, a, b)
+
+    def test_cli_names_the_teacher_only_when_asked(self):
+        import contextlib
+        import io
+
+        def run(*argv):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                return pl.main(list(argv)), out.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eu, hand = Path(tmp) / "eu.json", Path(tmp) / "hand.json"
+            wide = {"rot_angle_final": (0.2, 0.3, 0.8)}
+            tag = "eureka:0123456789ab"
+            eu.write_text(json.dumps(limits_summary("transport", reward=tag, stats=wide)))
+            hand.write_text(json.dumps(limits_summary("transport", stats=wide)))
+            argv = ("--primitive", "transport", "--summary", str(eu))
+            rc, out = run(*argv, "--handwritten", str(hand))
+            self.assertEqual(rc, 1)  # the limits' own verdict
+            self.assertIn("PRIMITIVE_TEACHER: transport: eureka\n", out)
+            self.assertNotIn("PRIMITIVE_TEACHER", run(*argv)[1])
+            self.assertEqual(run(*argv, "--handwritten", str(eu))[0], 2)
 
     def test_cli_exit_codes_and_markers(self):
         import contextlib

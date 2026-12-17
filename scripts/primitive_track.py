@@ -42,6 +42,10 @@ A v2 hand-written teacher (`--reward handwritten-v2` at training and at eval, DE
 D19 as for the reference) goes to `synergy/w1/franka-<primitive>-ref-v2`; its off-axis run
 goes to the `-offaxis` experiment and must carry the sha256 of the README table headed
 `| handwritten-v2 | transport | tilt |`. The reference experiment holds `handwritten` only.
+
+The off-axis run of an Eureka winner (`--reward eureka:<reward sha256[:12]>`, D48) goes to the
+same `-offaxis` experiment under its own table, `| eureka:<sha12> | transport | tilt |`. Its
+training is tracked by the Eureka harness, never here.
 """
 
 from __future__ import annotations
@@ -64,6 +68,7 @@ PRESS_FORCE_EVIDENCE = "t_99625caa"
 REWARD = "handwritten"  # the reference (v1); the other hand-written tags are v2 teachers
 HOLD_STILL = "hold-still"  # primitive_eval.HOLD_STILL
 NO_REWARD = "none"  # primitive_eval.NO_REWARD
+EUREKA_REWARD = re.compile(r"eureka:[0-9a-f]{12}")  # the harness's reward tag
 TRAIN_SEED_DEFAULT = 42  # LiftCubePPORunnerCfg.seed, used when the run passed no --seed
 STEPS_PER_ENV = 24  # LiftCubePPORunnerCfg.num_steps_per_env
 
@@ -346,9 +351,9 @@ def offaxis_argv(
                 f"a hold-still baseline has reward {NO_REWARD!r} and no checkpoint "
                 f"(got reward {reward!r}, checkpoint {s.get('checkpoint')!r})"
             )
-    elif reward not in reward_tags(repo):
+    elif reward not in reward_tags(repo) and not EUREKA_REWARD.fullmatch(reward):
         raise LogError(
-            f"reward tag {reward!r}: tracked teachers are hand-written only {reward_tags(repo)}"
+            f"reward tag {reward!r}: neither hand-written {reward_tags(repo)} nor eureka:<sha12>"
         )
     commit = ev["run"]["commit"]
     if commit == "unknown" or commit.endswith("-dirty") or s.get("git_commit") != commit:
