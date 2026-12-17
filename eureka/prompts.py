@@ -78,11 +78,68 @@ PRIMITIVES = {
             "from the tool centre point at any step) is not solved."
         ),
     },
+    # Push and press (t_b10c0e5c, DECISIONS D41): family "contact" = the Synergy unheld-object
+    # envs, scored by the same isaaclab/primitive_eval.py. Separate primitives, runs, cache keys
+    # and ledgers; never co-active (press+push is the held-out wipe pair).
+    "push": {
+        "task": "Isaac-Synergy-Push-Franka-v0",
+        "state_module": "push_state.py",
+        "family": "contact",
+        "val_error": "error_median",
+        "val_error_label": "median push distance error",
+        "error_text": "|distance moved along push_dir - push_distance|",
+        "error_unit": "m",
+        "early_text": "box fell off the table",
+        "description": (
+            "Push: the Franka arm starts every episode with its gripper closed on nothing, above "
+            "the table, and a small box resting on the table in front of it. It must push the box "
+            "along the table, without picking it up, by the commanded distance (push_distance, "
+            "5 to 12 cm) in the commanded horizontal direction (push_dir), and leave it there "
+            "until the 5 s episode ends. The episode counts as solved when, at its last step, the "
+            "box centre has moved along push_dir by the commanded distance within 20 % of it, has "
+            "moved less than 2 cm sideways (across push_dir) and the box is not held: it is held "
+            "when the gripper is commanded closed, the finger opening is between 5 mm and the box "
+            "width plus 5 mm and the box centre is within 5 cm of the gripper tool centre point. "
+            "An episode in which the box fell off the table (its centre more than 5 cm below the "
+            "table top) is not solved."
+        ),
+    },
+    "press": {
+        "task": "Isaac-Synergy-Press-Franka-v0",
+        "state_module": "press_state.py",
+        "family": "contact",
+        "val_error": "error_median",
+        "val_error_label": "median force outside the band",
+        "error_text": "newtons outside the force band",
+        "error_unit": "N",
+        "early_text": "box fell off the plate",
+        "description": (
+            "Press: the Franka arm starts every episode with its gripper closed on nothing, above "
+            "a flat plate lying on the table. It must press its closed fingertips down on the "
+            "plate at the commanded point (press_point) with a contact force between force_min "
+            "and force_max newtons, and keep the force in that band. The force is the plate's "
+            "push on the two fingertips along the plate's upward normal (normal_force). The "
+            "episode counts as solved when, at its last step (the 5 s episode end), the force is "
+            "inside the band and has stayed inside it without a break for at least 0.5 s "
+            "(in_band_time). Where on the plate the fingertips press is not part of that check. "
+            "An episode in which the small box lying on the plate fell off it (its centre more "
+            "than 5 cm below the plate top) is not solved."
+        ),
+    },
 }
+
+# The scorer families of the Synergy envs (isaaclab/primitive_envs.py + primitive_eval.py):
+# what the trainer, the val fitness, the full run's eval and the reference arm have in common.
+SYNERGY_FAMILIES = ("held", "contact")
 
 
 def family(primitive: str) -> str:
     return PRIMITIVES[primitive]["family"]
+
+
+def synergy(primitive: str) -> bool:
+    """A Synergy primitive env (held or contact family), not the stock lift task."""
+    return family(primitive) in SYNERGY_FAMILIES
 
 SYSTEM = (
     "You are a reward engineer writing reward functions for reinforcement learning. Your goal "
@@ -164,6 +221,8 @@ def format_feedback(stats: dict, val: dict | None, primitive: str = "lift") -> s
                          f"Min: {_fmt(c['min'])}")
     if val and family(primitive) == "held":
         lines.append(held_val_line(val, primitive))
+    elif val and family(primitive) == "contact":
+        lines.append(contact_val_line(val, primitive))
     elif val:
         lines.append(f"evaluation success rate (held-out episodes, deterministic policy): "
                      f"{_fmt(val['success_rate'])} ({val['successes']}/{val['episodes']}); "
@@ -193,6 +252,20 @@ def held_val_line(val: dict, primitive: str) -> str:
             f"{_fmt(err) if err is not None else 'n/a'} {p['error_unit']}")
 
 
+def contact_val_line(val: dict, primitive: str) -> str:
+    """The val result of a push / press primitive (isaaclab/primitive_eval.py's summary). No
+    "still held" figure: nothing is held in these tasks."""
+    p = PRIMITIVES[primitive]
+    n = val["episodes"]
+    err = val.get("error_median")
+    return (f"evaluation success rate (held-out episodes, deterministic policy): "
+            f"{_fmt(val['success_rate'])} ({val['successes']}/{n}); "
+            f"episodes ended early ({p['early_text']}): {val.get('early_done', 0)}; "
+            f"the success condition was true at some step: {_pct(val.get('ever_success') or 0, n)}; "
+            f"median {p['error_text']} at the last step: "
+            f"{_fmt(err) if err is not None else 'n/a'} {p['error_unit']}")
+
+
 def stage_lines(val: dict) -> list[str]:
     """Which stage of the task the policy reaches, from the state at every evaluation step."""
     if val.get("ever_near") is None:
@@ -211,6 +284,8 @@ def format_round_table(rows: list[dict], primitive: str = "lift") -> str:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     if family(primitive) == "held":
         return _held_round_table(rows, counts, primitive)
+    if family(primitive) == "contact":
+        return _contact_round_table(rows, counts, primitive)
     L = [f"All {len(rows)} reward functions of the previous round (statuses: "
          + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) + "). "
          "'diverged' = PPO became numerically unstable and stopped at the given iteration; "
@@ -254,6 +329,30 @@ def _held_round_table(rows: list[dict], counts: dict, primitive: str) -> str:
                      _pct(r.get("held_final") or 0, n), _pct(r.get("early_done") or 0, n)]
         else:
             cells = ["-"] * 5
+        L.append(f"| {r['index']} | {(r.get('reward_sha256') or '-')[:12]} | {status} | " + " | ".join(cells) + " |")
+    return "\n".join(L)
+
+
+def _contact_round_table(rows: list[dict], counts: dict, primitive: str) -> str:
+    p = PRIMITIVES[primitive]
+    L = [f"All {len(rows)} reward functions of the previous round (statuses: "
+         + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) + "). "
+         "'diverged' = PPO became numerically unstable and stopped at the given iteration; "
+         "'code error' = the reward function failed its checks or raised.",
+         f"| # | reward sha256 | status | success | success condition true at some step "
+         f"| median final error ({p['error_unit']}) | ended early ({p['early_text']}) |",
+         "|---|---|---|---|---|---|---|"]
+    for r in rows:
+        status = r["status"]
+        if status == "diverged" and r.get("diverged_at_iteration") is not None:
+            status = f"diverged at iteration {r['diverged_at_iteration']}"
+        if r.get("episodes"):
+            n = r["episodes"]
+            cells = [f"{r['successes']}/{n}", _pct(r.get("ever_success") or 0, n),
+                     _fmt(r["error_median"]) if r.get("error_median") is not None else "-",
+                     _pct(r.get("early_done") or 0, n)]
+        else:
+            cells = ["-"] * 4
         L.append(f"| {r['index']} | {(r.get('reward_sha256') or '-')[:12]} | {status} | " + " | ".join(cells) + " |")
     return "\n".join(L)
 

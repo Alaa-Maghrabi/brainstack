@@ -609,7 +609,7 @@ eureka.test: ## Offline Eureka harness tests (no GPU, no LLM): cache, D2 LLM res
 	docker run --rm --platform linux/amd64 $(EUREKA_TREE_MOUNTS) \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/eureka/test_eureka_offline.py --require-torch
 
-eureka.gen: ## Eureka: LLM writes the round's reward candidates into the cache (LLM per D2, no GPU job) — ARGS="--run NAME --round R [--primitive lift|transport|tilt]" (the primitive is fixed at round 1 and read from the run afterwards)
+eureka.gen: ## Eureka: LLM writes the round's reward candidates into the cache (LLM per D2, no GPU job) — ARGS="--run NAME --round R [--primitive lift|transport|tilt|push|press]" (the primitive is fixed at round 1 and read from the run afterwards)
 	python3 eureka/harness.py gen $(ARGS)
 
 eureka.train: ## Eureka: proxy PPO + val fitness per candidate on the run's primitive (GPU job; refuses while the :8402 LLM is up; GPU-hours booked under that primitive) — ARGS="--run NAME --round R [--only I] [--dry-run]"
@@ -618,16 +618,16 @@ eureka.train: ## Eureka: proxy PPO + val fitness per candidate on the run's prim
 eureka.select: ## Eureka: best candidate over the rounds by val success — ARGS="--run NAME"
 	python3 eureka/harness.py select $(ARGS)
 
-eureka.full: ## Eureka: winner at the stock 147,456,000 env steps + make isaaclab.eval (lift) or the val eval of scripts/primitive.sh (transport, tilt) (GPU job) — ARGS="--run NAME [--dry-run]"
+eureka.full: ## Eureka: winner at the stock 147,456,000 env steps + make isaaclab.eval (lift) or the val eval of scripts/primitive.sh (transport, tilt, push, press) (GPU job) — ARGS="--run NAME [--dry-run]"
 	ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) python3 eureka/harness.py full $(ARGS)
 
-eureka.stock: ## Eureka: the STOCK reward through the same trainer + PPO config as the candidates (H3 like for like, D13; GPU job); on a transport / tilt run = the hand-written reference, labelled reward=handwritten, never Eureka or H3 evidence (D19) — ARGS="--run NAME [--mode full|proxy] [--dry-run]"
+eureka.stock: ## Eureka: the STOCK reward through the same trainer + PPO config as the candidates (H3 like for like, D13; GPU job); on a transport / tilt / push / press run = the hand-written reference, labelled reward=handwritten, never Eureka or H3 evidence (D19) — ARGS="--run NAME [--mode full|proxy] [--dry-run]"
 	ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) python3 eureka/harness.py stock $(ARGS)
 
 eureka.report: ## Eureka: report.{json,md} (rounds, GPU-hours, cache hashes, success + Wilson); --log -> MLflow synergy/w2/eureka-<primitive> — ARGS="--run NAME [--log]"
 	python3 eureka/harness.py report $(ARGS)
 
-eureka.status: ## Eureka: run state + GPU-hours of the run's primitive — ARGS="--run NAME"; ledger: python3 eureka/harness.py ledger --primitive lift|transport|tilt
+eureka.status: ## Eureka: run state + GPU-hours of the run's primitive — ARGS="--run NAME"; ledger: python3 eureka/harness.py ledger --primitive lift|transport|tilt|push|press
 	python3 eureka/harness.py status $(ARGS)
 
 wm.build: ## Build the worldmodels image (V-JEPA 2 + Cosmos 3)

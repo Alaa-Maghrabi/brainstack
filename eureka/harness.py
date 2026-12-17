@@ -211,6 +211,8 @@ ROW_KEYS = {
              "early_done", "ever_near", "ever_held"),
     "held": ("successes", "episodes", "success_rate", "ever_success", "error_median", "error_unit",
              "early_done", "held_final"),
+    "contact": ("successes", "episodes", "success_rate", "ever_success", "error_median", "error_unit",
+                "early_done", "held_final"),
 }
 # What a held-object env's own reward is (isaaclab/primitive_lab.REWARD_TAG, DECISIONS.md D19):
 # a reference and backup teacher, never Eureka or H3 evidence.
@@ -244,6 +246,7 @@ class Harness:
             primitive = pinned
         self.run, self.primitive = run, primitive or "lift"
         self.family = prompts.family(self.primitive)
+        self.synergy = prompts.synergy(self.primitive)   # held or contact: primitive_eval scores it
         self.cache = RewardCache(self.root / "reward_cache")
         self.ledger = accounting.Ledger(self.root / "ledger" / "gpu_hours.jsonl", clock=clock)
         self.client_factory = client_factory or (lambda cfg: llm.Client(cfg))
@@ -476,7 +479,7 @@ class Harness:
                 "-v", f"{self.repo}/eureka:/opt/brainstack-tree/eureka:ro",
                 "-v", f"{self.repo}/isaaclab:/opt/brainstack-tree/isaaclab:ro",
                 "-v", f"{self.root}:/eureka"]
-        if self.family == "held":
+        if self.synergy:
             # isaaclab/primitive_*.py import synergy/ (post-condition constants, splits) and,
             # through z1_mdp, isaac/ — the mounts scripts/primitive.sh uses.
             args += ["-v", f"{self.repo}/synergy:/opt/brainstack-tree/synergy:ro",
@@ -567,7 +570,7 @@ class Harness:
                             "val_height_err_median": v.get("height_err_median"),
                             "val_ever_near": v.get("ever_near"), "val_ever_held": v.get("ever_held"),
                             "ppo_std_type": (res.get("ppo") or {}).get("std_type")})
-                if self.family == "held":
+                if self.synergy:
                     row.update({"val_error_median": v.get("error_median"), "val_error_unit": v.get("error_unit"),
                                 "val_held_final": v.get("held_final"), "val_ever_success": v.get("ever_success"),
                                 "val_early_done": v.get("early_done")})
@@ -659,20 +662,20 @@ class Harness:
         return result
 
     def _reference_head(self) -> dict:
-        if self.family == "held":
+        if self.synergy:
             return {"arm": "handwritten-reference", "reward_tag": HANDWRITTEN,
                     "evidence": "reference and backup teacher only, never Eureka or H3 evidence (D19)"}
         return {"arm": "stock-reward"}
 
     def _reference_note(self) -> str:
-        return HANDWRITTEN if self.family == "held" else "stock"
+        return HANDWRITTEN if self.synergy else "stock"
 
     def eval_protocol(self, P: dict) -> dict:
         """How a full run's checkpoint is scored. lift: the stock arm's protocol
         (scripts/isaaclab.sh eval, seed 1000 x 50). Held-object primitives: the val protocol
         of isaaclab/primitive_eval.py through scripts/primitive.sh eval, in a fresh env
         (val seed, one episode per env) — never a test split."""
-        if self.family == "held":
+        if self.synergy:
             return {"script": "primitive.sh", "seed": P["val_seed"], "episodes": P["num_envs"],
                     "marker": "PRIMITIVE_EVAL_SUMMARY: ", "split": "val"}
         return {"script": "isaaclab.sh", "seed": STOCK["eval_seed"], "episodes": STOCK["eval_episodes"],
@@ -717,7 +720,7 @@ class Harness:
         ep = self.eval_protocol(P)
         out_json = ckpt.rsplit("/", 1)[0] + f"/eval_{Path(ckpt).stem}_seed{ep['seed']}_n{ep['episodes']}.json"
         eval_argv = ["bash", str(self.repo / "scripts" / ep["script"]), "eval"]
-        if self.family == "held":
+        if self.synergy:
             eval_argv += ["--primitive", self.primitive,
                           "--reward", f"eureka:{sha[:12]}" if sha else HANDWRITTEN]
         eval_argv += ["--checkpoint", ckpt, "--episodes", str(ep["episodes"]), "--seed", str(ep["seed"]),

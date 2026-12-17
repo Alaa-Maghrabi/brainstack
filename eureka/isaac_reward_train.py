@@ -49,6 +49,12 @@ parameters are redrawn at the val reset. ``--stock-reward`` here trains the env'
 hand-written reference through this trainer and is labelled ``reward: handwritten`` in
 the result: a reference, never Eureka or H3 evidence.
 
+Contact primitives (push, press: ``Isaac-Synergy-{Push,Press}-Franka-v0``, D41, t_b10c0e5c)
+go through the same path as the held-object ones (``prompts.synergy``): the candidate on
+eureka/{push,press}_state.py's state dict, tag ``eureka:<sha256[:12]>``, val = the same
+``rollout`` + ``summarise`` (push scored against the box's start position, press on the
+env's press clock), tie-break ``error_median`` (m for push, N outside the band for press).
+
 Prints ``EUREKA_TRAIN_RESULT: {json}`` and ``EUREKA_TRAIN_OK`` (the run finished; the
 fitness is the result), or ``EUREKA_TRAIN_FAIL: <kind>: <message>`` with
 kind = invalid (the static check refused it) | runtime (it raised, or produced NaN).
@@ -113,9 +119,9 @@ def state_module(primitive: str):
 def reward_labels(primitive: str, sha: str, candidate: bool) -> tuple[str, str | None]:
     """(result["reward"], env_cfg.reward_tag or None = leave the env's own).
 
-    A held-object env's own reward is the hand-written reference (D19): a run on it says
+    A Synergy env's own reward (held or contact) is the hand-written reference (D19): a run on it says
     so and never passes for an Eureka reward; a candidate's tag names its sha256."""
-    if prompts.family(primitive) != "held":
+    if not prompts.synergy(primitive):
         return ("candidate" if candidate else "stock"), None
     if candidate:
         return "candidate", f"eureka:{sha[:12]}"
@@ -173,7 +179,7 @@ def main() -> int:
     import isaaclab_tasks  # noqa: F401
     from isaaclab_tasks.utils import launch_simulation, resolve_task_config
 
-    if prompts.family(primitive) == "held":
+    if prompts.synergy(primitive):
         import primitive_envs  # noqa: F401  (isaaclab/: registers the gym ids; config classes only)
 
     env_cfg, agent_cfg = resolve_task_config(args.task, "rsl_rl_cfg_entry_point")
@@ -213,7 +219,7 @@ def _run(env_cfg, agent_cfg, args, code: str, sha: str, primitive: str = "lift")
     if args.device is not None:
         env_cfg.sim.device = args.device
 
-    held = prompts.family(primitive) == "held"
+    held = prompts.synergy(primitive)  # a Synergy env (held or contact): primitive_eval scores it
     state = state_module(primitive)
     reward_label, reward_tag = reward_labels(primitive, sha, code is not None)
     recorder = None
@@ -339,7 +345,7 @@ def _evaluate_val(env, uenv, runner, val_seed: int, lift_eval) -> dict:
 
 
 def _evaluate_val_held(env, uenv, runner, val_seed: int, primitive: str) -> dict:
-    """primitive_eval.py's protocol (transport / tilt) on every env of the training env,
+    """primitive_eval.py's protocol (transport / tilt / push / press) on every env of the training env,
     after one seeded reset: the scorer ``make isaaclab.prim.eval`` uses, not a copy."""
     import torch
 
