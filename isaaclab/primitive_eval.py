@@ -203,27 +203,184 @@ def tilt_success(state: dict, ref_quat, axis_xy, angle):
     )
 
 
-def error(primitive: str, state: dict, params, ref_quat=None):
-    """The primitive's diagnostic error per env: metres (transport) or radians (tilt).
-    ``params``: (N, 3) target xyz, or (N, 3) ``axis_x, axis_y, angle``."""
+# --------------------------------------------------------------------------- #
+# Push and press (DECISIONS D41): ``primitives.Push`` / ``primitives.Press`` for a batch, the
+# SAME constants. Push reads the object's position when push became active (``ref_pos``, the
+# reset in the push env); press reads ``state["normal_force"]`` (N,) and, because its
+# post-condition has memory (">= 0.5 s without a break"), the per-env ``PressTimer``.
+#
+#   push   NOT held AND |along - distance| <= 20 % of distance AND lateral < 2 cm, along /
+#          lateral = the object's xy movement since ``ref_pos`` along / across (dir_x, dir_y)
+#                                                                         (PLAN.md 4.3 #7)
+#   press  force_min <= normal force <= force_max AND in band for >= 0.5 s without a break
+#          (the first in-band sample counts 0 s); the surface point is NOT part of it
+#                                                                         (PLAN.md 4.3 #11)
+# params: push (N, 3) ``dir_x, dir_y, distance``; press (N, 5) ``point_x, point_y, point_z,
+# force_min, force_max`` (``primitives.PARAMS`` order).
+# --------------------------------------------------------------------------- #
+CONTACT_PRIMITIVES = ("push", "press")
+CONTACT_TASKS = {
+    "push": "Isaac-Synergy-Push-Franka-v0",
+    "press": "Isaac-Synergy-Press-Franka-v0",
+}
+ALL_PRIMITIVES = PRIMITIVES + CONTACT_PRIMITIVES
+ERROR_UNITS = {"transport": "m", "tilt": "rad", "push": "m", "press": "N"}
+PARAM_DIMS = {p: len(primitives.PARAMS[p]) for p in ALL_PRIMITIVES}
+
+
+def push_components(state: dict, params, ref_pos):
+    """(along, lateral) movement (m) of the object in the table plane since ``ref_pos``,
+    along and across ``(dir_x, dir_y)`` (``primitives.Push.components`` per row)."""
+    d = state["obj_pos"] - ref_pos
+    ux, uy = params[..., 0], params[..., 1]
+    along = d[..., 0] * ux + d[..., 1] * uy
+    lateral = ((d[..., 0] - along * ux) ** 2 + (d[..., 1] - along * uy) ** 2) ** 0.5
+    return along, lateral
+
+
+def push_error(state: dict, params, ref_pos):
+    """|along - distance| (m): ``primitives.Push.error``."""
+    along, _ = push_components(state, params, ref_pos)
+    return _abs(along - params[..., 2])
+
+
+def push_success(state: dict, params, ref_pos):
+    along, lateral = push_components(state, params, ref_pos)
+    dist = params[..., 2]
+    return (
+        ~held(state)
+        & (_abs(along - dist) <= primitives.TOL["push_rel"] * dist)
+        & (lateral < primitives.TOL["push_lateral"])
+    )
+
+
+def press_in_band(force, f_lo, f_hi):
+    """(N,) bool: f_lo <= force <= f_hi, both ends inside (``primitives.Press``); NaN is out."""
+    return (force >= f_lo) & (force <= f_hi)
+
+
+def press_error(force, f_lo, f_hi):
+    """Newtons outside the band, 0 inside (``primitives.Press.error``)."""
+    return (f_lo - force) * (force < f_lo) + (force - f_hi) * (force > f_hi)
+
+
+def press_success(force, params, in_band_s):
+    """In band NOW and in band without a break for >= 0.5 s (``in_band_s`` from
+    ``PressTimer.update`` of this very sample)."""
+    return press_in_band(force, params[..., 3], params[..., 4]) & (
+        in_band_s >= primitives.TOL["press_hold_s"] - 1e-9
+    )
+
+
+class PressTimer:
+    """Seconds the normal force has been inside the band WITHOUT A BREAK, one clock per env.
+
+    ``update(force, f_lo, f_hi)`` once per control step (``dt`` apart) -> (N,) ``in_band_s``:
+    the first in-band sample reads 0 s (``primitives.Press``: the time from the first in-band
+    sample to now), a sample outside the band reads -dt and restarts the clock. ``reset(ids)``
+    restarts the clocks of ``ids`` only (None = all): the env calls it for the envs it resets,
+    so one env's new episode never touches another env's clock. numpy or torch."""
+
+    def __init__(self, num_envs: int, dt: float, like=None):
+        if dt <= 0:
+            raise ValueError(f"dt must be > 0 (got {dt})")
+        self.dt = float(dt)
+        self.num_envs = int(num_envs)
+        if like is not None and _is_torch(like):
+            import torch
+
+            self.count = torch.zeros(self.num_envs, dtype=torch.long, device=like.device)
+        else:
+            import numpy as np
+
+            self.count = np.zeros(self.num_envs, dtype=np.int64)
+
+    def reset(self, env_ids=None) -> None:
+        if env_ids is None:
+            self.count[:] = 0
+        else:
+            self.count[env_ids] = 0
+
+    def update(self, force, f_lo, f_hi):
+        ok = press_in_band(force, f_lo, f_hi)
+        if tuple(ok.shape) != (self.num_envs,):
+            raise ValueError(
+                f"force has shape {tuple(ok.shape)}, the timer has {self.num_envs} envs"
+            )
+        ok = ok.long() if _is_torch(ok) else ok.astype("int64")
+        self.count = (self.count + 1) * ok
+        return self.in_band_s
+
+    @property
+    def in_band_s(self):
+        """(N,) seconds in band without a break after the last update; < 0 = out of band
+        (or no update since the reset)."""
+        return (self.count - 1) * self.dt
+
+
+def mask_reset_command(command, just_reset, reset_command):
+    """(N, 7) ``command`` with the rows of ``just_reset`` (N,) replaced by ``reset_command``
+    (the shared observation's "no motion, gripper closed" after a reset). numpy or torch."""
+    if _is_torch(command):
+        import torch
+
+        fill = torch.tensor(reset_command, dtype=command.dtype, device=command.device)
+        return torch.where(just_reset[:, None], fill.expand_as(command), command)
+    import numpy as np
+
+    fill = np.broadcast_to(np.asarray(reset_command, dtype=command.dtype), command.shape)
+    return np.where(np.asarray(just_reset, dtype=bool)[:, None], fill, command)
+
+
+def _press_force(state: dict):
+    if "normal_force" not in state:
+        raise KeyError("press needs state['normal_force']: (N,) newtons from force.normal_force")
+    return state["normal_force"]
+
+
+def error(primitive: str, state: dict, params, ref_quat=None, ref_pos=None):
+    """The primitive's diagnostic error per env, in ``ERROR_UNITS[primitive]``. ``params``:
+    (N, 3) target xyz | (N, 3) ``axis_x, axis_y, angle`` | (N, 3) ``dir_x, dir_y, distance``
+    (needs ``ref_pos``) | (N, 5) press (reads ``state["normal_force"]``)."""
     if primitive == "transport":
         return transport_error(state, params)
     if primitive == "tilt":
         return tilt_error(state, ref_quat, params[..., :2], params[..., 2])
-    raise KeyError(f"no vectorised post-condition for {primitive!r}; one of {PRIMITIVES}")
+    if primitive == "push":
+        if ref_pos is None:
+            raise KeyError("push needs ref_pos: the object's position when push became active")
+        return push_error(state, params, ref_pos)
+    if primitive == "press":
+        return press_error(_press_force(state), params[..., 3], params[..., 4])
+    raise KeyError(f"no vectorised post-condition for {primitive!r}; one of {ALL_PRIMITIVES}")
 
 
 def tolerance(primitive: str) -> float:
-    """The post-condition tolerance in ``error``'s unit."""
+    """The post-condition tolerance: in ``error``'s unit for transport and tilt; push's is
+    RELATIVE (a fraction of the commanded distance) and press's is the hold time (s)."""
     if primitive == "transport":
         return float(primitives.TOL["transport_pos"])
     if primitive == "tilt":
         return math.radians(primitives.TOL["tilt_angle_deg"])
-    raise KeyError(f"no vectorised post-condition for {primitive!r}; one of {PRIMITIVES}")
+    if primitive == "push":
+        return float(primitives.TOL["push_rel"])
+    if primitive == "press":
+        return float(primitives.TOL["press_hold_s"])
+    raise KeyError(f"no vectorised post-condition for {primitive!r}; one of {ALL_PRIMITIVES}")
 
 
-def success(primitive: str, state: dict, params, ref_quat=None):
-    """Post-condition per env, NOW (no memory): held AND error <= tolerance."""
+def success(primitive: str, state: dict, params, ref_quat=None, ref_pos=None, in_band_s=None):
+    """Post-condition per env, NOW. Transport / tilt: held AND error <= tolerance (no memory).
+    Push: ``push_success`` (needs ``ref_pos``). Press: ``press_success`` (needs this step's
+    ``in_band_s`` from the env's ``PressTimer``)."""
+    if primitive == "push":
+        if ref_pos is None:
+            raise KeyError("push needs ref_pos: the object's position when push became active")
+        return push_success(state, params, ref_pos)
+    if primitive == "press":
+        if in_band_s is None:
+            raise KeyError("press needs in_band_s: PressTimer.update(...) of this step")
+        return press_success(_press_force(state), params, in_band_s)
     return held(state) & (error(primitive, state, params, ref_quat) <= tolerance(primitive))
 
 
@@ -270,7 +427,7 @@ def score(
         "early_done": n - len(full),
         "held_final": sum(bool(held_final[i]) for i in full),
         "error_median": _median(errs) if errs else None,
-        "error_unit": "m" if primitive == "transport" else "rad",
+        "error_unit": ERROR_UNITS[primitive],
         "tolerance": tolerance(primitive),
         "held_tol": primitives.HELD_TOL,
     }
@@ -284,8 +441,10 @@ def rollout(uenv, primitive: str, step, sim_state, observer=None) -> dict:
 
     ``step()`` advances every env by one control step with the caller's policy and returns
     the (N,) done flags; ``sim_state(uenv)`` returns the STATE_KEYS tensors
-    (``primitive_mdp.sim_state``). The parameters and the tilt reference are frozen here,
-    at the reset. Returns torch tensors: success, held, error, early, ever (N,), params (N, 3).
+    (``primitive_mdp.sim_state``). The parameters and the tilt / push references are frozen
+    here, at the reset. Returns torch tensors: success, held, error, early, ever (N,), params
+    (N, 3) (press: (N, 5)). Press reads the command term's ``in_band_s`` (its ``PressTimer``,
+    updated by the env inside ``step()``) at every scored step.
     Call under ``torch.inference_mode()`` after training (rsl_rl leaves inference tensors).
     ``observer(state, early)``, if given, is called after every step with the state that was
     just scored and the early flags so far (the off-axis diagnostic); it changes nothing here.
@@ -298,18 +457,25 @@ def rollout(uenv, primitive: str, step, sim_state, observer=None) -> dict:
     params0 = term.command.clone()
     target0 = term.target_w.clone() if primitive == "transport" else None
     ref_quat0 = term.ref_obj_quat_w.clone()
+    ref_pos0 = term.ref_obj_pos_w.clone() if primitive == "push" else None
     horizon = int(uenv.max_episode_length)
     n = uenv.num_envs
     early = torch.zeros(n, dtype=torch.bool, device=uenv.device)
     ever = torch.zeros(n, dtype=torch.bool, device=uenv.device)
     p0 = target0 if primitive == "transport" else params0
+    if primitive in CONTACT_PRIMITIVES:
+        p0 = term.params().clone()  # press: the point in the world frame + the band
+
+    def verdict(state):
+        in_band_s = term.in_band_s if primitive == "press" else None
+        return success(primitive, state, p0, ref_quat0, ref_pos0, in_band_s)
 
     # horizon - 1 steps: the horizon-th step times out and auto-resets, which would
     # overwrite the state that is scored.
     for _ in range(horizon - 1):
         early |= step().bool()
         state = sim_state(uenv)
-        ever |= success(primitive, state, p0, ref_quat0) & ~early
+        ever |= verdict(state) & ~early
         if observer is not None:
             observer(state, early)
     state = sim_state(uenv)
@@ -320,9 +486,9 @@ def rollout(uenv, primitive: str, step, sim_state, observer=None) -> dict:
             "not end early; the post-condition is ill-defined"
         )
     return {
-        "success": success(primitive, state, p0, ref_quat0) & keep,
+        "success": verdict(state) & keep,
         "held": held(state) & keep,
-        "error": error(primitive, state, p0, ref_quat0),
+        "error": error(primitive, state, p0, ref_quat0, ref_pos0),
         "early": early,
         "ever": ever,
         "params": params0,

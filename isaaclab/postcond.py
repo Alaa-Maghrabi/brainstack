@@ -84,26 +84,19 @@ def push_components(state: dict, params: dict, ref: dict):
         raise KeyError(
             "push needs refs['push']['ref_pos']: the object's position when push became active"
         )
-    d = state["obj_pos"] - ref["ref_pos"]
-    ux, uy = params["dir_x"], params["dir_y"]
-    along = d[..., 0] * ux + d[..., 1] * uy
-    lateral = ((d[..., 0] - along * ux) ** 2 + (d[..., 1] - along * uy) ** 2) ** 0.5
-    return along, lateral
+    p = _rows(state["obj_pos"], [params[k] for k in ("dir_x", "dir_y", "distance")])
+    return primitive_eval.push_components(state, p, ref["ref_pos"])
 
 
 def _push(state: dict, params: dict, ref: dict):
-    along, lateral = push_components(state, params, ref)
-    dist = params["distance"]
-    return (
-        ~primitive_eval.held(state)
-        & (abs(along - dist) <= primitives.TOL["push_rel"] * dist)
-        & (lateral < primitives.TOL["push_lateral"])
-    )
+    push_components(state, params, ref)  # names a missing ref_pos
+    p = _rows(state["obj_pos"], [params[k] for k in ("dir_x", "dir_y", "distance")])
+    return primitive_eval.push_success(state, p, ref["ref_pos"])
 
 
 def in_band(force, f_lo, f_hi):
     """(N,) bool: f_lo <= force <= f_hi, both ends inside (`primitives.Press`)."""
-    return (force >= f_lo) & (force <= f_hi)
+    return primitive_eval.press_in_band(force, f_lo, f_hi)
 
 
 def _press(state: dict, params: dict, ref: dict):
