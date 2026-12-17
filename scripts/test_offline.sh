@@ -429,7 +429,9 @@ elif ppi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
         -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro" \
         -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" \
         "$ISAACLAB_IMAGE" /opt/brainstack-tree/isaaclab/test_primitive_push_press_offline.py --require-isaaclab 2>&1)" \
-     && printf '%s\n' "$ppi_out" | grep -qE '^push/press offline: 0 failed, [0-9]+ passed$'; then
+     && printf '%s\n' "$ppi_out" | grep -qE '^push/press offline: 0 failed, [0-9]+ passed(, [0-9]+ skipped)?$'; then
+    # the in-image skips are the wrapper dry-run and the tracking test (scripts/ is not
+    # mounted; the host half above runs both)
     pass "primitive: test_primitive_push_press_offline.py in-image (configs, terms, torch) ok — $(suite_summary "$ppi_out")"
 else
     fail "primitive: test_primitive_push_press_offline.py in-image failed in $ISAACLAB_IMAGE"
