@@ -32,6 +32,10 @@ subtracted), quaternions ``(x, y, z, w)`` (Isaac Lab 3.0's order), the schema
 action ``[dpos (m), drot (rad), gripper 0 open / 1 closed]`` mapped onto the IK-Rel
 action ``[dpos / 0.5, drot / 0.5, -1 close / +1 open]`` (``DifferentialInverseKinematicsActionCfg``
 scale 0.5, ``BinaryJointPositionAction``: negative = close).
+
+:class:`FrankaStampAdapter` is the same protocol on T7's scene (``isaaclab/stamp_env.py``,
+DECISIONS.md D46, D47): a stamp held from the start, restored from a saved
+``start_states.HeldStartState``.
 """
 
 from __future__ import annotations
@@ -41,7 +45,7 @@ from pathlib import Path
 
 import numpy as np
 
-from synergy import start_states
+from synergy import primitives, start_states
 from synergy.primitives import SimState
 
 TASK = "Isaac-Lift-Cube-Franka-IK-Rel-v0"
@@ -258,6 +262,99 @@ class FrankaLiftAdapter:
         self._step_env(action)
         self.t += self.dt
         return self.observe()
+
+
+class FrankaStampAdapter(FrankaLiftAdapter):
+    """T7's scene, one env. The action, its held target and ``contract_action`` are the cube
+    scene's; only the raw scale and the gripper's coding are the stamp env's (``z1`` style: one
+    command in [0, 1], 1 = closed)."""
+
+    def __init__(self, env):
+        import torch
+
+        for module in ("stamp_mdp", "primitive_lab"):   # Kit has booted: the terms can load
+            if not (IK_ACTIONS_DIR / f"{module}.py").is_file():
+                raise RuntimeError(f"{IK_ACTIONS_DIR}/{module}.py is missing (mount isaaclab/ beside synergy/)")
+        if str(IK_ACTIONS_DIR) not in sys.path:
+            sys.path.insert(0, str(IK_ACTIONS_DIR))
+        import primitive_lab
+        import stamp_lab
+        import stamp_mdp
+
+        self.torch, self.env, self.u = torch, env, env.unwrapped
+        self.mdp, self.lab = stamp_mdp, stamp_lab
+        if self.u.num_envs != 1:
+            raise RuntimeError("the stamp adapter drives one env")
+        self.robot, self.obj = self.u.scene["robot"], self.u.scene["object"]
+        self.dev, self.dt = self.u.device, float(self.u.step_dt)
+        self.origin = _t(self.u.scene.env_origins)[0].detach().cpu().numpy().astype(float)
+        self.ik_term = "held"
+        cls = type(self.u.action_manager.get_term("arm_action"))
+        self.ik_term_class = f"{cls.__module__}.{cls.__qualname__}"
+        if self.ik_term_class != IK_TERMS["held"][1]:
+            raise RuntimeError(f"the stamp env's arm term is {self.ik_term_class}, not the held one")
+        self.scale = np.asarray(primitive_lab.ARM_ACTION_SCALE, dtype=np.float32)
+        self.closed, self.t = True, 0.0
+        self.restore_log: list[dict] = []
+
+    def make_start_state(self, seed: int) -> start_states.HeldStartState:
+        return self.mdp.make_start_state(self.u, seed)
+
+    def observe(self) -> SimState:
+        s = {k: (v[0].detach().cpu().numpy().astype(float) if hasattr(v, "detach") else v)
+             for k, v in self.mdp.sim_state(self.u).items()}
+        import force
+
+        # the surface's force on the stamp (normal part): what presses, without the grip
+        contact = force.contact_force(self.u, self.lab.FORCE_SOURCE.sensor_names, True)
+        return SimState(
+            t=self.t, ee_pos=s["ee_pos"] - self.origin, ee_quat=s["ee_quat"],
+            gripper_width=float(s["gripper_width"]), gripper_closed=bool(s["gripper_closed"]),
+            obj_pos=s["obj_pos"] - self.origin, obj_quat=s["obj_quat"],
+            obj_lin_vel=self._np(self.obj.data.root_lin_vel_w), contact_force=self._np(contact),
+            joint_pos=self._np(self.robot.data.joint_pos), joint_vel=self._np(self.robot.data.joint_vel),
+            table_z=start_states.TABLE_Z, object_width=float(s["object_width"]),
+            press_force=float(s["normal_force"]))
+
+    def restore(self, s: start_states.HeldStartState):
+        """Clean reset to the saved start, every quantity read back from PhysX and checked, then
+        the un-logged hold steps that close the fingers; a stamp that is not held after them is
+        not a valid held start."""
+        self.mdp.set_start_states(self.u, [s])
+        self.mdp.clean_reset(self.u)
+        errs = start_states.assert_held_restored(s, self.mdp.read_back(self.u))
+        self.t = 0.0
+        before = self._in_hand(self.mdp.read_back(self.u)["object_pos"])
+        for _ in range(self.lab.SETTLE_STEPS):
+            self._step_env(np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32))
+        out = self.observe()
+        drift = float(np.linalg.norm(self._in_hand(out.obj_pos) - before))
+        if not (primitives.held(out) and drift <= self.lab.HELD_DRIFT_MAX and out.press_force == 0.0):
+            raise start_states.InvalidHeldStart(
+                f"start state {s.id} is not a valid held start: held {primitives.held(out)}, "
+                f"moved {drift * 1000:.2f} mm in the hand, {out.press_force} N on the surface")
+        self.restore_log.append({"start_state_id": s.id, "errors": errs, "in_hand_drift_m": drift, "settled": {
+            "object_pos": out.obj_pos.tolist(), "object_quat": out.obj_quat.tolist(),
+            "gripper_width": out.gripper_width}})
+        return out, {**errs, "in_hand_drift_m": drift}
+
+    def _in_hand(self, obj_pos) -> np.ndarray:
+        """The stamp's position in the TCP frame, from the joints as they are now."""
+        pos, quat = self.u.action_manager.get_term("arm_action")._fresh_frame_pose()
+        return primitives.quat_apply(primitives.quat_conj(self._np(quat)), np.asarray(obj_pos) - self._np(pos))
+
+    def apply_failure(self, event) -> None:
+        raise ValueError("T7 hosts the contact-loss failure only (an action override)")
+
+    def _step_env(self, action: np.ndarray):
+        torch = self.torch
+        a = np.asarray(action, dtype=np.float32)
+        self.closed = bool(a[6] > 0.5)
+        raw = np.concatenate([a[:6] / self.scale, [1.0 if self.closed else 0.0]])
+        with torch.no_grad():
+            _, _, term, trunc, _ = self.env.step(torch.tensor(raw[None], device=self.dev, dtype=torch.float32))
+        if bool(_t(term).any()) or bool(_t(trunc).any()):
+            raise EpisodeAborted("the env terminated / timed out mid-episode (auto-reset would splice episodes)")
 
 
 class EpisodeAborted(RuntimeError):

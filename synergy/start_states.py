@@ -14,6 +14,13 @@ frame). So the start state is never left to the simulator's reset RNG:
    ``assert_restored`` checks it within ``RESTORE_TOL``; a mismatch fails the
    episode instead of being scored.
 
+HELD STARTS (T7, DECISIONS.md D47). :class:`HeldStartState` is the same idea for an
+episode that begins with a tool in the closed gripper: it also holds the fingers and
+their position target, the tool's pose, mass, inertia and friction, the tool's geometry
+and the task's parameters, so that every arm of a paired comparison gets the same start
+AND the same task. The simulator makes it (``isaaclab/stamp_mdp.make_start_state``);
+``held_restore_errors`` / ``HELD_RESTORE_TOL`` check every quantity after every restore.
+
 Positions are env-local (relative to the env origin), metres; quaternions
 ``(x, y, z, w)``.
 """
@@ -92,13 +99,15 @@ def sample_start_state(split: str, seed: int, default_joint_pos, embodiment: str
 class StartStateStore:
     """``<root>/<id>.json``, one file per start state, written once, never edited."""
 
+    state_type = StartState
+
     def __init__(self, root: str | Path):
         self.root = Path(root)
 
     def path(self, state_id: str) -> Path:
         return self.root / f"{state_id}.json"
 
-    def save(self, s: StartState) -> str:
+    def save(self, s) -> str:
         self.root.mkdir(parents=True, exist_ok=True)
         p = self.path(s.id)
         text = s.to_json()
@@ -111,8 +120,8 @@ class StartStateStore:
             tmp.replace(p)
         return s.id
 
-    def load(self, state_id: str) -> StartState:
-        s = StartState.from_json(self.path(state_id).read_text())
+    def load(self, state_id: str):
+        s = self.state_type.from_json(self.path(state_id).read_text())
         if s.id != state_id:
             raise RuntimeError(f"start state file {state_id} hashes to {s.id}: edited after saving")
         return s
@@ -136,3 +145,135 @@ def assert_restored(s: StartState, joint_pos, object_pos, object_quat) -> dict[s
     if bad:
         raise RuntimeError(f"start state {s.id} not restored: {bad} (tol {RESTORE_TOL})")
     return errs
+
+
+# --------------------------------------------------------------------------- #
+# Held starts: the episode begins with a tool in the closed gripper.
+# --------------------------------------------------------------------------- #
+# Read back from the simulator right after the restoring reset, before any physics step.
+# Written before the first GPU run judged by them (DECISIONS.md D47).
+HELD_RESTORE_TOL = {
+    "joint_pos": 1e-5,        # rad (arm), m (each finger: the gripper's opening is in here)
+    "gripper_target": 1e-6,   # m per finger, the position target the fingers squeeze towards
+    "gripper_closed": 0.0,    # the last gripper command is the saved one
+    "object_pos": 1e-5,       # m
+    "object_quat": 1e-5,      # quaternion component
+    "velocity": 1e-6,         # m/s, rad/s: joints and object start at rest
+    "object_mass": 1e-6,      # kg
+    "object_inertia": 1e-5,   # relative to the largest saved entry
+    "object_friction": 1e-6,  # static and dynamic, every collider of the object
+}
+# Spread over repeated restores of ONE state after the un-logged hold steps that close the
+# fingers on the tool (what every arm's episode starts from).
+HELD_SETTLED_TOL = {"object_pos": 2e-4, "object_rot_deg": 0.2, "gripper_width": 1e-4}
+HELD_KEYS = ("joint_pos", "gripper_target", "gripper_closed", "object_pos", "object_quat",
+             "object_mass", "object_inertia", "object_friction")
+
+
+class InvalidHeldStart(RuntimeError):
+    """The state was restored as saved, but the tool does not stay in the hand: not a start."""
+
+
+@dataclass(frozen=True)
+class HeldStartState:
+    seed: int
+    split: str
+    embodiment: str
+    scene: str                           # which scene can restore it ("stamp")
+    variant: str                         # the scene's object variant
+    fingerprint: str                     # bodies, materials, force sensor (the D46 gate's)
+    joint_pos: tuple[float, ...]         # 7 arm joints (rad) + 2 fingers (m)
+    gripper_target: float                # m per finger
+    gripper_closed: bool
+    object_pos: tuple[float, float, float]
+    object_quat: tuple[float, float, float, float]
+    object_mass: float
+    object_inertia: tuple[float, ...]    # 3 x 3, row by row, kg m^2
+    object_friction: float
+    tool: dict                           # geometry a scripted expert needs
+    task: dict                           # primitive -> its parameters, the same for every arm
+
+    to_json = StartState.to_json
+    id = StartState.id
+
+    @classmethod
+    def from_json(cls, text: str) -> "HeldStartState":
+        d = json.loads(text)
+        for k in ("joint_pos", "object_pos", "object_quat", "object_inertia"):
+            d[k] = tuple(d[k])
+        return cls(**d)
+
+    @property
+    def dr(self) -> dict:
+        """The episode metadata's DR record (``splits.sample_dr``'s keys where they apply)."""
+        out = dict.fromkeys(splits.RESERVED_VISUAL)
+        out.update(partition="id", object_instance=f"{self.scene}-{self.variant}",
+                   object_mass=self.object_mass, object_friction=self.object_friction)
+        return out
+
+
+def make_held_start(*, seed: int, readback: dict, embodiment: str = "franka", **fields) -> HeldStartState:
+    """A :class:`HeldStartState` from what the simulator holds right after the reset that drew
+    it (``HELD_KEYS``) + its scene, variant, fingerprint, tool and task."""
+    r = readback
+    friction = np.asarray(r["object_friction"], dtype=float).ravel()
+    if np.ptp(friction) > HELD_RESTORE_TOL["object_friction"]:
+        raise ValueError(f"the object's colliders have different frictions {friction}: one value is saved")
+    return HeldStartState(
+        seed=int(seed), split=splits.split_of(seed), embodiment=embodiment,
+        joint_pos=tuple(_r(v) for v in r["joint_pos"]), gripper_target=_r(r["gripper_target"]),
+        gripper_closed=bool(r["gripper_closed"]), object_pos=tuple(_r(v) for v in r["object_pos"]),
+        object_quat=tuple(_r(v) for v in r["object_quat"]), object_mass=_r(r["object_mass"]),
+        object_inertia=tuple(round(float(v), 13) for v in r["object_inertia"]),   # ~1e-4 kg m^2
+        object_friction=_r(friction[0]), **fields)
+
+
+class HeldStartStore(StartStateStore):
+    state_type = HeldStartState
+
+
+def held_restore_errors(s: HeldStartState, readback: dict) -> dict[str, float]:
+    """Max abs deviation per quantity of ``HELD_RESTORE_TOL``. A missing quantity raises; a
+    non-finite one stays non-finite (and fails the check)."""
+    def gap(key):
+        a, b = np.asarray(readback[key], dtype=float), np.asarray(getattr(s, key), dtype=float)
+        if key != "object_friction" and a.shape != b.shape:
+            raise ValueError(f"{key}: saved shape {b.shape}, read back {a.shape}")
+        return np.abs(a - b)
+
+    q, ref = np.asarray(readback["object_quat"], dtype=float), np.asarray(s.object_quat, dtype=float)
+    out = {k: float(gap(k).max()) for k in HELD_KEYS}
+    out["object_quat"] = float(min(np.abs(q - ref).max(), np.abs(q + ref).max()))
+    out["object_inertia"] /= max(abs(v) for v in s.object_inertia)
+    out["velocity"] = float(np.abs(np.asarray(readback["velocity"], dtype=float)).max())
+    return out
+
+
+def assert_held_restored(s: HeldStartState, readback: dict) -> dict[str, float]:
+    errs = held_restore_errors(s, readback)
+    bad = {k: v for k, v in errs.items() if not v <= HELD_RESTORE_TOL[k]}
+    if bad:
+        raise RuntimeError(f"held start state {s.id} not restored: {bad} (tol {HELD_RESTORE_TOL})")
+    return errs
+
+
+def settled_spread(rows: list[dict]) -> dict[str, float]:
+    """Largest difference between repeated restores of ONE state, in ``HELD_SETTLED_TOL``'s
+    quantities. ``rows``: ``object_pos``, ``object_quat``, ``gripper_width`` after the hold steps.
+    Fewer than two restores compare nothing: that raises."""
+    if len(rows) < 2:
+        raise ValueError(f"{len(rows)} restores of a state: nothing to compare")
+    pos = np.array([r["object_pos"] for r in rows], dtype=float)
+    quat = np.array([r["object_quat"] for r in rows], dtype=float)
+    width = np.array([r["gripper_width"] for r in rows], dtype=float)
+    # chord between unit quaternions (either sign): no arccos near 1
+    chord = np.minimum(np.linalg.norm(quat[:, None] - quat[None], axis=-1),
+                       np.linalg.norm(quat[:, None] + quat[None], axis=-1))
+    return {"object_pos": float(np.linalg.norm(pos[:, None] - pos[None], axis=-1).max()),
+            "object_rot_deg": float(np.degrees(4 * np.arcsin(np.clip(chord / 2, 0, 1))).max()),
+            "gripper_width": float(np.ptp(width))}
+
+
+def settled_problems(spread: dict) -> list[str]:
+    return [f"{k} differs by {spread[k]} between restores, above {tol}"
+            for k, tol in HELD_SETTLED_TOL.items() if not spread[k] <= tol]

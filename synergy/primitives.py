@@ -92,8 +92,9 @@ class SimState:
     ``contact_force`` is the net contact force on the fingertips (N, world frame);
     the press checker reads its +z component (the table normal), UNLESS ``press_force`` is
     set: the normal force (N) on the pressed surface where the load goes through a held tool
-    (T7's stamp), from that task's ``isaaclab/force.PressForceSource``. The grip of the
-    fingers on the tool is in ``contact_force`` and must not count as a press.
+    (T7's stamp), from that task's ``isaaclab/force.PressForceSource``. A net fingertip force
+    would contain the grip on the tool, which must not count as a press; T7's adapter puts the
+    SURFACE's force on the held tool in ``contact_force`` instead (DECISIONS.md D47).
     """
 
     t: float

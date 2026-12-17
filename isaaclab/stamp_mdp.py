@@ -4,6 +4,9 @@
   * `sim_state`         `primitive_eval.STATE_KEYS` with the stamp as the held object, plus
                         `normal_force` + `force_source` from `force.HELD_STAMP_FORCE`
   * episodes            `set_episodes` (one seed per env), the reset event `reset_to_episode`
+  * saved held starts   `make_start_state` (seed -> `start_states.HeldStartState`),
+                        `set_start_states` (one per env, every later reset restores it),
+                        `clean_reset` (use it before EVERY scored episode), `read_back`
   * success             `enable_success` (needs a passing known-load record), `begin_compound`,
                         `track_success` (a termination term that never terminates), `success`,
                         `last_episode`
@@ -20,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from isaaclab.sim import schemas  # noqa: E402
@@ -37,6 +41,7 @@ import primitive_lab as lab  # noqa: E402
 import stamp_lab  # noqa: E402
 from pour_mdp import _joint_ids, _t, tcp_action  # noqa: E402, F401  (robot-only helpers)
 from primitive_mdp import fresh_link_poses, hold_action  # noqa: E402, F401
+from synergy import start_states  # noqa: E402
 
 GRIP_SENSORS = ("grip_left", "grip_right")
 
@@ -143,6 +148,7 @@ def set_episodes(env, first_seed: int) -> None:
     def f32(x):
         return torch.tensor(x, device=env.device, dtype=torch.float32)
 
+    env.stamp_saved = None
     env.stamp_episodes = eps
     env.stamp_start = {
         "joint_pos": f32([e.joint_pos for e in eps]),
@@ -150,6 +156,40 @@ def set_episodes(env, first_seed: int) -> None:
         "mass": f32([e.mass for e in eps]),
     }
     env.stamp_task = f32([(*e.axis_xy, e.angle, *e.band) for e in eps])
+
+
+def set_start_states(env, states) -> None:
+    """Env i restores the saved held start `states[i]` from the next reset on: fingers, stamp pose,
+    mass, inertia and task as they were saved, nothing is drawn again."""
+    p = params_of(env)
+    states = list(states)
+    if len(states) != env.num_envs:
+        raise stamp_lab.StampConfigError(f"{len(states)} start states for {env.num_envs} envs")
+    for s in states:
+        stamp_lab.check_held_start(s, p)
+
+    def f32(x):
+        return torch.tensor(x, device=env.device, dtype=torch.float32)
+
+    env.stamp_saved = {
+        k: f32([getattr(s, k) for s in states])
+        for k in (
+            "joint_pos",
+            "gripper_target",
+            "object_pos",
+            "object_quat",
+            "object_mass",
+            "object_inertia",
+        )
+    }
+    env.stamp_episodes = states
+    tilt, press = ([s.task[k] for s in states] for k in ("tilt", "press"))
+    env.stamp_task = f32(
+        [
+            (t["axis_x"], t["axis_y"], t["angle"], f["force_min"], f["force_max"])
+            for t, f in zip(tilt, press)
+        ]
+    )
 
 
 def task_plan(env) -> dict:
@@ -179,28 +219,38 @@ def reset_to_episode(env, env_ids) -> None:
     n = len(ids)
     robot, obj = env.scene["robot"], env.scene["object"]
     arm, fingers = _joint_ids(env, robot)
-    start = env.stamp_start
+    saved = getattr(env, "stamp_saved", None)
+    start = None if saved is not None else env.stamp_start
 
     q = _t(robot.data.default_joint_pos)[ids].clone()
-    q[:, arm] = start["joint_pos"][ids]
-    q[:, fingers] = p.width / 2 + p.finger_clearance
+    if saved is not None:
+        q[:, arm + fingers] = saved["joint_pos"][ids]
+    else:
+        q[:, arm] = start["joint_pos"][ids]
+        q[:, fingers] = p.width / 2 + p.finger_clearance
     robot.write_joint_position_to_sim_index(position=q, env_ids=ids)
     robot.write_joint_velocity_to_sim_index(velocity=torch.zeros_like(q), env_ids=ids)
     target = q.clone()
-    target[:, fingers] = 0.0
+    target[:, fingers] = 0.0 if saved is None else saved["gripper_target"][ids][:, None]
     robot.set_joint_position_target_index(target=target, env_ids=ids)
 
-    hand = fresh_link_poses(robot)[ids, robot.find_bodies(lab.HAND_BODY)[0][0]]
-    offset = torch.tensor(lab.TCP_OFFSET, device=env.device, dtype=torch.float32).expand(n, 3)
-    pos, quat = combine_frame_transforms(hand[:, :3], hand[:, 3:7], offset)
-    local = torch.zeros(n, 3, device=env.device)
-    local[:, 0], local[:, 2] = start["inhand_xz"][ids, 0], start["inhand_xz"][ids, 1]
-    write_stamp(env, pos + quat_apply(quat, local), quat, ids)
-
     m0, i0 = _spawned(env)
-    mass = start["mass"][ids].to(m0.device)[:, None]
+    if saved is not None:
+        origins = _t(env.scene.env_origins)[ids]
+        write_stamp(env, saved["object_pos"][ids] + origins, saved["object_quat"][ids], ids)
+        mass = saved["object_mass"][ids].to(m0.device)[:, None]
+        inertia = saved["object_inertia"][ids].to(i0.device).reshape(n, 1, 9).expand_as(i0[ids])
+    else:
+        hand = fresh_link_poses(robot)[ids, robot.find_bodies(lab.HAND_BODY)[0][0]]
+        offset = torch.tensor(lab.TCP_OFFSET, device=env.device, dtype=torch.float32).expand(n, 3)
+        pos, quat = combine_frame_transforms(hand[:, :3], hand[:, 3:7], offset)
+        local = torch.zeros(n, 3, device=env.device)
+        local[:, 0], local[:, 2] = start["inhand_xz"][ids, 0], start["inhand_xz"][ids, 1]
+        write_stamp(env, pos + quat_apply(quat, local), quat, ids)
+        mass = start["mass"][ids].to(m0.device)[:, None]
+        inertia = i0[ids] * (mass / m0[ids])[..., None]
     obj.set_masses_index(masses=mass.expand_as(m0[ids]).clone(), env_ids=ids)
-    obj.set_inertias_index(inertias=i0[ids] * (mass / m0[ids])[..., None], env_ids=ids)
+    obj.set_inertias_index(inertias=inertia.clone(), env_ids=ids)
 
     ev = getattr(env, "_stamp_evaluator", None)
     if ev is None and env.cfg.use_committed_record:
@@ -219,6 +269,68 @@ def write_stamp(env, pos_w, quat, ids=None) -> None:
     obj.write_root_velocity_to_sim_index(
         root_velocity=torch.zeros(len(ids), 6, device=env.device), env_ids=ids
     )
+
+
+# -------------------------------------------------------- saved held starts (D47)
+def clean_reset(env):
+    """Reset for ONE scored episode -> (obs, info): reset, one step with the stamp out of the
+    hand, reset.
+
+    A plain reset writes the fingers and the stamp together without a physics step in between, so
+    their contact never breaks and PhysX carries its state into the next episode: on the same
+    1024 starts the stamp then turns in the hand by a median 3.7 to 4.5 deg instead of the 2.2 deg
+    of a process's first rollout, and the more episodes ran before the worse. One step apart
+    brings 2.3 deg back (D47). Overwrites `last_episode`: read it first."""
+    env.reset()
+    obj = env.scene["object"]
+    pos = _t(obj.data.root_pos_w)[:, :3].clone()
+    pos[:, 2] += stamp_lab.CLEAR_LIFT
+    write_stamp(env, pos, _t(obj.data.root_quat_w).clone())
+    env.step(hold_action(env))
+    return env.reset()
+
+
+def make_start_state(env, seed: int) -> start_states.HeldStartState:
+    """The held start of `seed` (one env): its draw, put into the simulator by a reset and read
+    back from PhysX. Not validated here: `franka_adapter.FrankaStampAdapter.restore` does that."""
+    if env.num_envs != 1:
+        raise stamp_lab.StampConfigError("make_start_state reads env 0 of a one-env scene")
+    set_episodes(env, seed)
+    clean_reset(env)
+    fields = stamp_lab.held_fields(env.stamp_episodes[0], params_of(env))
+    return start_states.make_held_start(seed=seed, readback=read_back(env), **fields)
+
+
+def read_back(env, env_id: int = 0) -> dict:
+    """`start_states.HELD_KEYS` + `velocity` of env `env_id`, env-local, from the PhysX views
+    themselves (not from the asset buffers the writes filled)."""
+    import warp as wp
+
+    robot, obj = env.scene["robot"], env.scene["object"]
+    arm, fingers = _joint_ids(env, robot)
+    n = env.num_envs
+
+    def np64(x):
+        return wp.to_torch(x).double().cpu().numpy().reshape(n, -1)[env_id]
+
+    pose = np64(obj.root_view.get_transforms())
+    targets = np64(robot.root_view.get_dof_position_targets())[fingers]
+    if abs(targets[0] - targets[1]) > 1e-7:
+        raise RuntimeError(f"the fingers have different targets {targets}")
+    shapes = wp.to_torch(obj.root_view.get_material_properties()).double().cpu().numpy()
+    return {
+        "joint_pos": np64(robot.root_view.get_dof_positions())[arm + fingers],
+        "gripper_target": float(targets[0]),
+        "gripper_closed": bool(env.action_manager.get_term("gripper_action").closed[env_id]),
+        "object_pos": pose[:3] - _t(env.scene.env_origins)[env_id].double().cpu().numpy(),
+        "object_quat": pose[3:],
+        "object_mass": float(np64(obj.root_view.get_masses())[0]),
+        "object_inertia": np64(obj.root_view.get_inertias()),
+        "object_friction": shapes.reshape(n, -1, 3)[env_id, :, :2],
+        "velocity": np.concatenate(
+            [np64(robot.root_view.get_dof_velocities()), np64(obj.root_view.get_velocities())]
+        ),
+    }
 
 
 # ------------------------------------------------------------------ success

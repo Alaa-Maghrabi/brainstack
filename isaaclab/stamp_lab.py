@@ -38,7 +38,7 @@ import force  # noqa: E402
 import postcond  # noqa: E402
 import primitive_eval  # noqa: E402
 import primitive_lab as lab  # noqa: E402
-from synergy import splits  # noqa: E402
+from synergy import splits, start_states  # noqa: E402
 
 TASK = "Isaac-Synergy-Stamp-Franka-v0"
 COMPOUND = ("press", "tilt")  # the only co-active pair of T7
@@ -188,6 +188,42 @@ def plan(axis_x, axis_y, angle, force_min, force_max, p: StampParams) -> dict:
         },
         "tilt": {"axis_x": axis_x, "axis_y": axis_y, "angle": angle},
     }
+
+
+# ------------------------------------------------------------------ saved held starts (D47)
+SCENE = "stamp"  # `start_states.HeldStartState.scene`
+CLEAR_LIFT = 0.5  # m: the stamp is out of the hand's reach for one step (`stamp_mdp.clean_reset`)
+SETTLE_STEPS = 25  # un-logged hold steps after a restore: the fingers close on the stamp
+HELD_DRIFT_MAX = 0.003  # m the stamp may move in the hand while they do, else the start is invalid
+
+
+def held_fields(ep: Episode, p: StampParams) -> dict:
+    """What a saved held start records next to the simulator's read-back: the scene, the
+    gate's fingerprint, the tool's geometry and the episode's task."""
+    return {
+        "scene": SCENE,
+        "variant": p.name,
+        "fingerprint": p.fingerprint(),
+        "tool": {
+            "foot": p.foot,
+            "length": p.length,
+            "foot_radius": p.foot_radius,
+            "ball_depth": p.ball_depth,
+            "width": p.width,
+        },
+        "task": plan(*ep.axis_xy, ep.angle, *ep.band, p),
+    }
+
+
+def check_held_start(s: start_states.HeldStartState, p: StampParams) -> None:
+    """The scene can restore `s`: same stamp, surface and sensor, a train or val seed."""
+    if check_seed(s.seed) != s.split:
+        raise StampConfigError(f"start state {s.id}: seed {s.seed} is not a {s.split} seed")
+    if (s.scene, s.variant, s.fingerprint) != (SCENE, p.name, p.fingerprint()):
+        raise StampConfigError(
+            f"start state {s.id} is of {s.scene} / {s.variant} / {s.fingerprint}, the env of "
+            f"{SCENE} / {p.name} / {p.fingerprint()}"
+        )
 
 
 # ------------------------------------------------------------------ geometry
