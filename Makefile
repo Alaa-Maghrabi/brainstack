@@ -86,7 +86,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.force.test isaaclab.force.check isaaclab.force.track \
         isaaclab.pour.test isaaclab.pour.track \
         isaaclab.wipe.test isaaclab.wipe.track \
-        isaaclab.stamp.test \
+        isaaclab.stamp.test isaaclab.stamp.prim isaaclab.stamp.prim.test \
         synergy.test synergy.gen synergy.compound synergy.compound.test synergy.track synergy.plan synergy.status synergy.validate \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
@@ -527,6 +527,16 @@ isaaclab.stamp.test: ## Offline T7 stamp checks (no GPU): success needs press an
 		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
 		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_stamp_offline.py --require-isaaclab
+
+isaaclab.stamp.prim: ## Press alone / tilt alone on the held stamp (DECISIONS D49, GPU): MODE=train|eval (PPO teacher with a hand-written reward; val score of a teacher or an executor, Wilson gate 0.85) ARGS="--primitive press|tilt [--checkpoint|--executor /checkpoints/<x>.pt --sha256 HEX]"; MODE=cube|stamp|fit (executor data of both scenes, then one executor per null target) ARGS="--label NAME [--teacher PRIM=PATH[:SHA]]"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/stamp_prim.sh "$(MODE)" $(ARGS)
+
+isaaclab.stamp.prim.test: ## Offline checks of the single-primitive stamp envs and their executors (no GPU): gate, episodes, surface starts (Franka kinematics), press and tilt never co-active, data collection, both fits, wrapper argv — host, then torch + the env configs in the image on the TREE
+	python3 isaaclab/test_stamp_prim_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_stamp_prim_offline.py --require-isaaclab
 
 isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \

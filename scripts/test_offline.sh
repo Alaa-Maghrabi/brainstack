@@ -590,6 +590,29 @@ else
     printf '%s\n' "$sti_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
 fi
 
+# The single-primitive stamp envs (DECISIONS D49, isaaclab/stamp_prim*.py, stamp_exec*.py): the gate,
+# the episodes and surface starts, press and tilt never co-active, wrapper argv (host, numpy); then
+# the env configs, the terms on a fake env, data collection and both executor fits (torch, CPU).
+if sp_out="$(timeout 300 python3 isaaclab/test_stamp_prim_offline.py 2>&1)"; then
+    pass "stamp: test_stamp_prim_offline.py (host) ok — $(suite_summary "$sp_out")"
+else
+    fail "stamp: test_stamp_prim_offline.py (host) failed"
+    printf '%s\n' "$sp_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "stamp: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — single-primitive envs + executors"
+elif spi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro" \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/isaaclab/test_stamp_prim_offline.py --require-isaaclab 2>&1)" \
+     && printf '%s\n' "$spi_out" | grep -qE '^stamp prim offline: 0 failed, [0-9]+ passed'; then
+    # the only in-image skips are the wrapper cases (scripts/ is not mounted)
+    pass "stamp: test_stamp_prim_offline.py in-image (configs, terms, executors) ok — $(suite_summary "$spi_out")"
+else
+    fail "stamp: test_stamp_prim_offline.py in-image failed in $ISAACLAB_IMAGE"
+    printf '%s\n' "$spi_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
+fi
+
 # --------------------------------------------------------------------------- #
 # 3k. compound — the T7 generator family, held start states and compound evaluator (synergy/
 #     compound_eval.py, compound_run.py, held_tool.py): offered for train / val only, press + tilt
