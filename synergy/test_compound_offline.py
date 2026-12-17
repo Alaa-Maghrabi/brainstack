@@ -34,6 +34,7 @@ import stamp_lab  # noqa: E402
 from synergy import compound_eval as ce  # noqa: E402
 from synergy import (  # noqa: E402
     compound_run,
+    failures,
     fake_sim,
     franka_adapter,
     generator,
@@ -170,8 +171,16 @@ class Family(unittest.TestCase):
     def test_contact_loss_fires(self):
         s = held_start(3)
         r = generator.run_episode(FakeStampSim(), s, s.id, "rock_stamp", "contact_loss_press")
-        self.assertGreaterEqual(r.meta["failure_step"], 0)
+        k = r.meta["failure_step"]
+        self.assertGreaterEqual(k, 0)
         self.assertTrue(r.data["failure_injected"].any())
+        # it breaks a contact (D50): the stamp pressed on the surface on the row it fires
+        load = r.data["observation.state"][:, schema.STATE_NAMES.index("contact_force.z")]
+        self.assertGreater(load[k], failures.CONTACT_MIN_N)
+        self.assertEqual(
+            r.meta["failure"]["anchor_step"], int(np.argmax(load >= failures.CONTACT_MIN_N))
+        )
+        self.assertLess(load[k : k + 12].min(), failures.CONTACT_MIN_N)
 
 
 class HeldStarts(unittest.TestCase):

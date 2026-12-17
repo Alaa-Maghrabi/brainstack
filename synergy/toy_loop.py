@@ -325,7 +325,7 @@ def run_loop(mods: Modules, split: str, k: int, family: str, failure_type: str |
         applied, ok = [], False
         for _ in range(CHUNK):
             active = plan.stages[stage_i].active if run.done_chunk is None else ()
-            event = injector.due(step, active)
+            event = injector.due(step, active, s)
             if event is not None and event.kind == "object_offset":
                 scene.apply_failure(event)
             if event is not None and run.failure_chunk is None:

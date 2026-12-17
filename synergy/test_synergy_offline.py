@@ -14,6 +14,7 @@ skip into a failure (the in-image run uses it).
 
 from __future__ import annotations
 
+import dataclasses
 import ast
 import json
 import math
@@ -400,26 +401,126 @@ def test_failure_types_cover_plan_6_5_and_every_family_hook_is_reachable():
             assert any(prim in st for st in spec["stages"]), fam
 
 
-def test_injector_fires_at_activation_plus_offset_and_latches_the_columns():
-    sch = failures.schedule_failure("knock_away", 11)
-    inj = failures.FailureInjector(sch, dt=0.02)
-    fired = None
-    for step in range(200):
-        active = ("lift",) if step >= 10 else ()
-        ev = inj.due(step, active)
-        if ev is not None:
-            fired = step
-    assert fired == 10 + math.ceil(sch.offset_s / 0.02 - 1e-9)
-    assert inj.columns(fired - 1) == (False, 0)
-    assert inj.columns(fired) == (True, failures.FAILURE_CODE["knock_away"])
-    assert inj.columns(199) == (True, failures.FAILURE_CODE["knock_away"])
+def _touch_state(held=False, load=0.0, press_force=None):
+    """A state with the object in / out of the closed hand and ``load`` N on the fingertips."""
+    return primitives.SimState(
+        t=0.0, ee_pos=np.zeros(3), ee_quat=np.array([1.0, 0, 0, 0]), gripper_width=0.048 if held else 0.0,
+        gripper_closed=True, obj_pos=np.zeros(3) if held else np.array([0.3, 0, 0]),
+        obj_quat=np.array([0.0, 0, 0, 1]), obj_lin_vel=np.zeros(3), contact_force=np.array([0.0, 0.0, load]),
+        press_force=press_force)
+
+
+def test_injector_counts_from_the_first_touch_and_latches_the_columns():
+    for ft, prim, touch in (("knock_away", "lift", dict(held=True)), ("contact_loss_press", "press", dict(load=5.0)),
+                            ("contact_loss_press", "press", dict(press_force=5.0))):
+        sch = failures.schedule_failure(ft, 11)
+        inj = failures.FailureInjector(sch, dt=0.02)
+        away, fired = _touch_state(press_force=0.0 if "press_force" in touch else None), None
+        for step in range(300):   # active from 10, touching from 110
+            s = _touch_state(**touch) if step >= 110 else away
+            if inj.due(step, (prim,) if step >= 10 else (), s) is not None:
+                assert fired is None
+                fired = step
+        assert inj.anchor_step == 110 and fired == 110 + math.ceil(sch.offset_s / 0.02 - 1e-9), ft
+        assert inj.columns(fired - 1) == (False, 0)
+        assert inj.columns(fired) == inj.columns(199) == (True, failures.FAILURE_CODE[ft])
+        assert inj.to_meta() == {**sch.to_meta(), "anchor_step": 110}
+
+
+def test_a_failure_never_fires_without_the_touch_it_breaks():
+    for ft, prim, touch in (("slip_tilt", "tilt", dict(held=True)), ("contact_loss_press", "press", dict(load=5.0))):
+        sch = failures.schedule_failure(ft, 3)
+        due = math.ceil(sch.offset_s / 0.02 - 1e-9)
+        # the touch is gone when the offset comes, and back later: it fires on the step it is back
+        inj = failures.FailureInjector(sch, dt=0.02)
+        fired = [k for k in range(60) if inj.due(
+            k, (prim,), _touch_state(**(touch if k < due or k >= due + 7 else {}))) is not None]
+        assert fired == [due + 7], (ft, fired)
+        # never touched: never fires; the wrong touch does not count
+        inj = failures.FailureInjector(sch, dt=0.02)
+        wrong = dict(load=5.0) if "held" in touch else dict(held=True)
+        assert all(inj.due(k, (prim,), _touch_state(**wrong)) is None for k in range(200))
+        assert inj.fired_step == -1 and inj.anchor_step == -1
+    # a load below the threshold (sensor noise) is no contact
+    s = [_touch_state(load=f) for f in (failures.CONTACT_MIN_N - 1e-6, failures.CONTACT_MIN_N)]
+    assert [failures.touching("contact_loss_press", x) for x in s] == [False, True]
+
+
+def test_every_injected_failure_hits_a_held_object_or_a_pressing_hand_on_the_fake():
+    for fam, ft in (("lift", "knock_away"), ("press", "contact_loss_press"),
+                    ("lift_then_transport", "displace_transport"), ("lift_then_tilt", "slip_tilt")):
+        hits = 0
+        for k in range(16):
+            st = start_states.sample_start_state("train", splits.seed_for("train", k), np.zeros(9))
+            scene = fake_sim.RecordingScene()
+            m = generator.run_episode(scene, st, st.id, fam, ft).meta
+            fs, a = m["failure_step"], m["failure"]["anchor_step"]
+            assert m["task_done"], (fam, k)
+            if fs < 0:
+                continue
+            hits += 1
+            before = scene.states[fs]
+            assert primitives.held(before) if ft != "contact_loss_press" else before.contact_force[2] > 1.0, (ft, k)
+            assert failures.ANCHOR[ft] == ("contact" if ft == "contact_loss_press" else "held")
+            lo, hi = failures.WINDOWS[ft]
+            assert lo <= (fs - a) * scene.dt <= hi + scene.dt, (ft, k)
+            # the touch is broken by it (the jerked hand needs a few steps to leave the table)
+            after = scene.failure_states[0][1] if scene.failure_states else scene.states[fs + 3]
+            assert not failures.touching(ft, after), (ft, k)
+        assert hits >= 10, (ft, hits)
+
+
+def test_push_levels_the_hand_and_squares_it_to_the_push_before_going_down():
+    """The stock scene's arm starts with the hand tilted about 45 deg (t_8b23e35f)."""
+    class Tilted(fake_sim.RecordingScene):
+        def restore(self, s):
+            super().restore(s)
+            self.ee_quat = primitives.quat_mul(
+                primitives.quat_from_rotvec(np.array([0.1, math.radians(45), 0.0])), self.ee_quat)
+            self.states = [self.observe()]
+            return self.states[0], {}
+
+    for k in range(12):
+        scene = Tilted()
+        st = start_states.sample_start_state("train", splits.seed_for("train", k), np.zeros(9))
+        r = generator.run_episode(scene, st, st.id, "push")
+        assert r.meta["task_done"], k
+        p = r.meta["plan"]["stages"][0]["params"]["push"]
+        u = np.array([p["dir_x"], p["dir_y"], 0.0])
+        low = [s for s in scene.states if s.ee_pos[2] < 0.06]
+        assert low
+        for s in low:
+            down = primitives.quat_apply(s.ee_quat, np.array([0.0, 0.0, 1.0]))
+            assert -down[2] > math.cos(math.radians(8)), k
+            assert abs(np.dot(primitives.quat_apply(s.ee_quat, np.array([1.0, 0.0, 0.0])), u)) > math.cos(math.radians(8)), k
+
+
+def test_push_hand_takes_the_nearer_of_the_two_square_yaws():
+    for yaw in (-1.0, 0.0, 0.8):
+        q = primitives.quat_mul(primitives.quat_from_rotvec(np.array([0, 0, yaw])), np.array([1.0, 0, 0, 0]))
+        for d in np.linspace(-math.pi, math.pi, 13):
+            got = generator.yaw_of(generator.push_hand_quat(q, d))
+            assert abs(math.sin(got - d)) < 1e-9, (yaw, d)                      # along the push line
+            assert abs((got - yaw + math.pi) % (2 * math.pi) - math.pi) <= math.pi / 2 + 1e-9, (yaw, d)
+
+
+def test_push_steers_against_the_objects_drift():
+    s = dataclasses.replace(_touch_state(), obj_pos=np.array([0.5, 0.0, 0.02]), ee_pos=np.array([0.46, 0.0, 0.02]))
+    e = generator.PrimitiveExpert("push", {"dir_x": 1.0, "dir_y": 0.0, "distance": 0.1}, generator.GraspHelper())
+    e.start(s)
+    e.phase = 2
+    assert abs(e.act(s)[0][1]) < 1e-12
+    for side in (0.008, -0.008):   # drifted to +y: the hand aims less far to +y than the object is
+        moved = dataclasses.replace(s, obj_pos=np.array([0.53, side, 0.02]))
+        aim_y = moved.ee_pos[1] + e.act(moved)[0][1]
+        assert 0 < aim_y / side < 1, side
 
 
 def test_a_primitive_that_ends_before_the_offset_misses_its_window_visibly():
     sch = failures.schedule_failure("slip_tilt", 5)
     inj = failures.FailureInjector(sch, dt=0.02)
     for step in range(100):
-        assert inj.due(step, ("tilt",) if step < 3 else ("tilt",) if step > 50 else ()) is None
+        assert inj.due(step, ("tilt",) if step < 3 or step > 50 else (), _touch_state(held=True)) is None
     assert inj.fired_step == -1 and inj.missed
 
 
@@ -430,7 +531,7 @@ def test_contact_loss_overrides_the_action_for_its_duration_in_schema_units():
     assert a.shape == (7,) and 0 < a[2] <= generator.MAX_STEP_POS and a[6] == 1.0
     inj = failures.FailureInjector(sch, dt=0.02)
     step = 0
-    while inj.due(step, ("press",)) is None:
+    while inj.due(step, ("press",), _touch_state(load=5.0)) is None:
         step += 1
     n = 0
     while inj.override() is not None:
@@ -585,7 +686,7 @@ def _legacy_run(adapter, start, family, failure_type=None, max_steps=600, settle
     for step in range(max_steps):
         st = plan.stages[stage_i]
         active = st.active if done_at is None else ()
-        event = injector.due(step, active)
+        event = injector.due(step, active, s)
         if event is not None and event.kind == "object_offset":
             adapter.apply_failure(event)
             s = adapter.observe()
@@ -829,15 +930,12 @@ def test_episodes_without_a_loss_of_hold_are_unchanged_by_recovery():
                 for c in DATA_COLS:
                     assert np.array_equal(old[c], r.data[c]), (fam, k, failure, c)
                 assert not r.meta["recovery_cap_hit"] and r.meta["recoveries"] == []
-    assert compared == 58 and lost == 2, (compared, lost)
-    # the same episodes against numbers recorded from the code before the change (git 32dae81)
-    pins = {("lift", 0, None): (102, -1, 50.89894943276158), ("lift", 0, "knock_away"): (114, 20, 51.860159849273714),
-            ("push", 1, None): (91, -1, 95.15911582897752),
-            ("press", 0, "contact_loss_press"): (146, 19, 150.87816419497722),
+    assert compared == 52 and lost == 8, (compared, lost)   # D50: 8 of the 8 injected drops hit a held object
+    # the same episodes against numbers recorded from the code before the change (git 32dae81);
+    # push and the injected ones are left out: D50 changed the push expert and the failure timing
+    pins = {("lift", 0, None): (102, -1, 50.89894943276158),
             ("lift_then_transport", 0, None): (118, -1, 68.12983243708004),
-            ("lift_then_transport", 1, "displace_transport"): (119, -1, 72.84363412739913),
-            ("lift_then_tilt", 0, None): (114, -1, 68.3159750500854),
-            ("lift_then_tilt", 1, "slip_tilt"): (116, -1, 74.37693130544358)}
+            ("lift_then_tilt", 0, None): (114, -1, 68.3159750500854)}
     for (fam, k, failure), (steps, fs, abs_sum) in pins.items():
         r = _run("train", k, fam, failure)
         assert (r.meta["steps"], r.meta["failure_step"]) == (steps, fs), (fam, k, failure)
@@ -1342,7 +1440,7 @@ def test_gen_tracker_logs_recovery_counts_and_refuses_what_must_not_be_logged():
                 "recovery_rule": {"hold_loss_steps": 5, "max_recoveries": 3, "min_height": 0.02}}
 
     picks = [(0, "lift", "knock_away"), (3, "lift_then_transport", "displace_transport"),
-             (1, "lift_then_transport", "displace_transport"), (4, "lift_then_tilt", None)]
+             (4, "lift_then_transport", "displace_transport"), (1, "lift_then_tilt", None)]
     s = summary("train", picks)
     trk.check(s, "train")
     argv = trk.track_argv(s, "logs/x.json", "d30", wall_s=90.0, task_id="t_x")

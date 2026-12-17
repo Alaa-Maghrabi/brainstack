@@ -144,7 +144,8 @@ def test_a_lost_object_is_recovered_by_the_corrective_term_and_only_by_it():
     assert not any(tl.CORRECTIVE in t for t in none.terms)
     # stop-and-replan stalls for the re-plan time, then recovers later than superposition
     assert sum(stop.stopped) >= tl.REPLAN_CHUNKS and stop.task_done
-    assert stop.recovered_chunk >= sup.recovered_chunk + tl.REPLAN_CHUNKS
+    # (not always by the whole stall: the hand that stalled is still above the place of the loss)
+    assert stop.recovered_chunk > sup.recovered_chunk + tl.REPLAN_CHUNKS // 2
     assert stop.done_chunk > sup.done_chunk
     first = stop.stopped.index(True)
     assert all(not t for t in stop.terms[first:first + tl.REPLAN_CHUNKS]), "a stalled chunk fuses nothing"

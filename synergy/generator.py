@@ -259,6 +259,9 @@ PRESS_KI = 0.0002        # m of commanded penetration per N of force error per s
 PRESS_MAX_OFFSET = 0.03  # m
 GRASP_ABOVE = 0.08       # m, pre-grasp height above the object centre
 CLOSE_STEPS = 12         # control steps to let the fingers close
+# Push (D50). The stock scene's arm starts with the hand tilted about 45 deg; a push in that
+# pose drags the cube with the palm and runs joint 6 into its limit.
+PUSH_ALIGNED = 0.10      # rad, hand upright and square to the push before it goes down
 
 # Recovery of a lost object (DECISIONS.md D30)
 RECOVERABLE = ("transport", "tilt")   # single-primitive stages after a lift stage (see recoverable())
@@ -279,6 +282,15 @@ def _clip(v: np.ndarray, cap: float) -> np.ndarray:
 def yaw_of(q: np.ndarray) -> float:
     x = primitives.quat_apply(q, np.array([1.0, 0.0, 0.0]))
     return math.atan2(x[1], x[0])
+
+
+def push_hand_quat(ee_quat: np.ndarray, direction: float) -> np.ndarray:
+    """The hand pointing straight down with its x axis along the push line, so that the
+    fingers' flat side pushes and the wide palm (along y) stays off the object. Of the two
+    senses of x (a half turn apart) the one nearer to the hand's present yaw."""
+    down = np.array([1.0, 0.0, 0.0, 0.0])   # x ahead, z down
+    turn = (direction - yaw_of(ee_quat) + math.pi / 2) % math.pi - math.pi / 2
+    return primitives.quat_mul(primitives.quat_from_rotvec(np.array([0.0, 0.0, yaw_of(ee_quat) + turn])), down)
 
 
 def _wrap_quarter(a: float) -> float:
@@ -344,6 +356,8 @@ class PrimitiveExpert:
         self.ref = s
         self.phase = 0
         self.press_off = 0.0
+        if self.prim == "push":
+            self.hand_quat = push_hand_quat(s.ee_quat, math.atan2(self.p["dir_y"], self.p["dir_x"]))
 
     def act(self, s: SimState):
         """-> (dpos | None, drot | None, grip | None): None = no opinion on that part."""
@@ -404,33 +418,36 @@ class PrimitiveExpert:
 
     def _push(self, s):
         u = np.array([self.p["dir_x"], self.p["dir_y"], 0.0])
-        half = start_states.DEXCUBE_HALF * 0.8
+        half = 0.5 * s.object_width
         moved = float(np.dot((s.obj_pos - self.ref.obj_pos), u))
         push_z = self.ref.obj_pos[2]
+        drot = primitives.rotvec_from_quat(primitives.quat_mul(self.hand_quat, primitives.quat_conj(s.ee_quat)))
         if self.phase == 0:   # above the pre-push point
             pre = s.obj_pos - u * (half + 0.04)
             pre[2] = push_z + 0.08
-            if np.linalg.norm(pre - s.ee_pos) < 0.01:
+            if np.linalg.norm(pre - s.ee_pos) < 0.01 and np.linalg.norm(drot) < PUSH_ALIGNED:
                 self.phase = 1
-            return pre - s.ee_pos, None, 1.0
+            return pre - s.ee_pos, drot, 1.0
         if self.phase == 1:   # down behind the object
             pre = s.obj_pos - u * (half + 0.04)
             pre[2] = push_z
             if np.linalg.norm(pre - s.ee_pos) < 0.008:
                 self.phase = 2
-            return pre - s.ee_pos, None, 1.0
+            return pre - s.ee_pos, drot, 1.0
         if self.phase == 2:   # push along u, steering the lateral error out
             if moved >= self.p["distance"]:
                 self.phase = 3
-                return np.zeros(3), None, 1.0
+                return np.zeros(3), drot, 1.0
             lateral = (s.obj_pos - self.ref.obj_pos) - u * moved
             lateral[2] = 0.0
             behind = s.obj_pos - u * (half + 0.012)
             aim = np.array([behind[0], behind[1], push_z]) - s.ee_pos
             # lead the contact point by at most the distance still to go
             lead = min(0.03, self.p["distance"] - moved + 0.005)
-            return aim + u * lead - 0.5 * lateral, None, 1.0
-        return np.array([0.0, 0.0, 0.03]), None, 1.0   # retreat up, object left at rest
+            # the flat fingers carry the object with them, so the hand moves against the drift
+            # (the opposite sign finished 21 of 40 train pushes, this one 39, t_8b23e35f)
+            return aim + u * lead - 0.5 * lateral, drot, 1.0
+        return np.array([0.0, 0.0, 0.03]), drot, 1.0   # retreat up, object left at rest
 
 
 class ScriptedExpert:
@@ -565,7 +582,7 @@ def run_episode(adapter, start, start_state_id: str, family: str,
     done_at = None
     for step in range(max_steps):
         active = cur.active if done_at is None else ()
-        event = injector.due(step, active)
+        event = injector.due(step, active, s)
         if event is not None and event.kind == "object_offset":
             adapter.apply_failure(event)
             s = adapter.observe()
@@ -633,7 +650,7 @@ def run_episode(adapter, start, start_state_id: str, family: str,
         "seed": seed, "start_state_id": start_state_id, "split": split,
         "embodiment": start.embodiment, "dr": start.dr, "prereg_version": prereg_version,
         "task_family": family, "plan": plan.to_meta(),
-        "failure": schedule.to_meta() if schedule else "",
+        "failure": injector.to_meta(),
         "failure_type": failure_type or "none", "failure_step": injector.fired_step,
         "task_done": done_at is not None, "steps": T,
         "schema_version": SCHEMA_VERSION, "git_commit": git_commit,
