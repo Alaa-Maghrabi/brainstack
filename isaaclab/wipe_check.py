@@ -13,7 +13,7 @@ One Kit boot, one env build (`wipe_env.make_env_cfg`, 1 env), then:
      settle    four start-state switches in this process (three other seeds, then back),
                each through `wipe_mdp.settle_start_state`: the env is at the saved state and
                its next step leaves the box where it is. What the settling step itself
-               moved is reported, no verdict
+               moved is reported, no verdict. Every scripted episode below starts through it too
   4. sliding   MEASUREMENT, no verdict: the scripted wipe at several press depths and speeds
                (and twice without the swept object). Normal force, its noise and the friction
                force while the fingertips move along the path, at the physics and env rates
@@ -24,7 +24,8 @@ One Kit boot, one env build (`wipe_env.make_env_cfg`, 1 env), then:
                the env's task-space action: `wipe`, `lift_off` (the fingertips leave the
                surface half way), `too_hard` and `too_light` (a force above / below the
                band). Each logs the PLAN.md 4.9 columns per step (`postcond.EpisodeLog`, press
-               and push) and is scored by the env's own path bookkeeping
+               and push) and is scored by the env's own path bookkeeping. The check fails
+               when a demo's first control step moves the box (`wipe_lab.SETTLE_TOL_POS`)
 
 THE FORCE BAND USED HERE IS A FIXTURE (`--fixture-force-band`), chosen only so that the success
 code can be exercised. It is not the preregistered band and not a proposal for it, and nothing
@@ -309,9 +310,9 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
     )
 
     def episode(depth=None, speed=None, lift_at=None, with_object=True, stop_at=None):
-        """One scripted wipe from the restored start state. Returns (log, traces, plan, obs,
-        the last action)."""
-        obs, _ = env.reset()
+        """One scripted wipe from the settled start state. Returns (log, traces, plan, obs,
+        the last action, what the first control step moved)."""
+        obs, _, _ = wipe_mdp.settle_start_state(env)
         if not with_object:  # park the object on the surface, away from the path
             side = -1.0 if state.path_dir[1] >= 0 else 1.0
             park = torch.tensor(
@@ -334,6 +335,7 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
         refs = {"push": {"ref_pos": _t(obj.data.root_pos_w)[:, :3].clone()}, "press": {}}
         log = postcond.EpisodeLog()
         tr = {}
+        ready, first_step_moved = wipe_mdp.read_back(env), None
         pushing = False
         u = torch.tensor([state.path_dir[0], state.path_dir[1], 0.0], device=dev)
         side_dir = torch.tensor([-state.path_dir[1], state.path_dir[0], 0.0], device=dev)
@@ -351,6 +353,8 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
                 env, tcp_pos, tcp_quat, lab.SCRIPT_MAX_DPOS, lab.SCRIPT_MAX_DROT
             )
             obs, _ = step(action)
+            if t == 0:
+                first_step_moved = _round(wipe_lab.restore_errors(ready, wipe_mdp.read_back(env)))
             s = wipe_mdp.sim_state(env)
             refs["press"] = clock.update(
                 s["normal_force"], plan["press"]["force_min"], plan["press"]["force_max"]
@@ -411,7 +415,8 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
             ):
                 tr.setdefault(k, []).append(float(v))
             tr.setdefault("fn_phys", []).extend(hist[0].flip(0).tolist())  # oldest first
-        return log, {k: np.asarray(v, dtype=np.float64) for k, v in tr.items()}, plan, obs, action
+        tr = {k: np.asarray(v, dtype=np.float64) for k, v in tr.items()}
+        return log, tr, plan, obs, action, first_step_moved
 
     with torch.no_grad():
         # ---- 2. the first reset makes (or loads), saves and restores the start state
@@ -488,10 +493,11 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
         # ---- 4. sliding force: a measurement for the human, no verdict and no band
         traces, sliding = {}, []
         for depth, speed, with_object in SWEEP:
-            _, tr, _, _, _ = episode(depth=depth, speed=speed, with_object=with_object)
+            _, tr, _, _, _, moved = episode(depth=depth, speed=speed, with_object=with_object)
             key = f"slide_{depth * 1000:g}mm_{speed * 100:g}cms" + ("" if with_object else "_bare")
             row = {"depth_m": depth, "speed_m_s": speed, "with_object": with_object, "key": key}
             row.update(slide_stats(tr, sched, state.path_length, speed, decim))
+            row["first_step_moved"] = moved
             sliding.append(row)
             for k, v in tr.items():
                 traces[f"{key}/{k}"] = v
@@ -511,14 +517,14 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
 
         # ---- 5. both reset paths, while the fingers press
         reset = {}
-        _, _, _, obs, _ = episode(stop_at=sched.slide_start)
+        _, _, _, obs, _, _ = episode(stop_at=sched.slide_start)
         before = force_reading(obs)
         obs, _ = env.reset()
         reset["explicit"] = dict(force_reading(obs), force_before_n=before["helper_n"])
         obs, _ = step(hold())
         reset["explicit"]["helper_after_one_step_n"] = force_reading(obs)["helper_n"]
 
-        _, _, _, obs, pressing = episode(stop_at=sched.slide_start)
+        _, _, _, obs, pressing, _ = episode(stop_at=sched.slide_start)
         before = force_reading(obs)
         cells_before = int(wipe_mdp.covered_cells(env)[0])
         env.episode_length_buf[:] = env.max_episode_length  # the next step times out
@@ -535,11 +541,11 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
         reset["auto"]["helper_after_one_step_n"] = force_reading(obs)["helper_n"]
         stats["reset"] = reset
 
-        # ---- 6. the scripted demos, each from the restored start state
+        # ---- 6. the scripted demos, each from the settled start state
         demos, fixtures = {}, []
         pi = [postcond.primitives.VOCAB.index(k) for k in ("press", "push")]
         for name, spec in DEMOS:
-            log, tr, plan, _, _ = episode(depth=spec["depth"], lift_at=spec["lift_at"])
+            log, tr, plan, _, _, moved = episode(depth=spec["depth"], lift_at=spec["lift_at"])
             cols, extras, raw = log.arrays(), log.extras(), log.raw_postcond()
             try:
                 log.validate()
@@ -574,6 +580,7 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
                 if cols["task_done"].any()
                 else None,
                 "steps": len(log),
+                "first_step_moved": moved,
                 "plan": plan,
                 "depth_m": p.press_depth if spec["depth"] is None else spec["depth"],
                 "lift_at": spec["lift_at"],
@@ -692,7 +699,8 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
             f"WIPE_CHECK_DEMO: {name}: in band over {d['covered_cells']}/{wipe_lab.PATH_CELLS} path cells, "
             f"FIXTURE band {list(band)} N (needs {d['required_cells']}) -> success {d['success']} "
             f"(expected {d['expected_success']}); force while sliding min/mean/max "
-            f"{d['force_while_sliding_n']} N; postcond while sliding {d['postcond_while_sliding']}",
+            f"{d['force_while_sliding_n']} N; postcond while sliding {d['postcond_while_sliding']}; "
+            f"the first step moved the box {d['first_step_moved']['object_pos']:.2e} m",
             flush=True,
         )
     print("WIPE_CHECK_NOTE: " + stats["fixture_note"], flush=True)
@@ -734,6 +742,10 @@ def _tracking(stats: dict) -> dict:
     for name in ("settle_step_moved", "moved_after_settle"):
         metrics[f"settle_{name}_object_pos_max"] = max(
             s[name]["object_pos"] for s in stats["settle"]
+        )
+    for part, rows in (("sliding", stats["sliding"]), ("demos", stats["demos"].values())):
+        metrics[f"{part}_first_step_object_pos_max"] = max(
+            r["first_step_moved"]["object_pos"] for r in rows
         )
     for path, r in stats["reset"].items():
         metrics[f"reset_{path}_force_before_n"] = r["force_before_n"]

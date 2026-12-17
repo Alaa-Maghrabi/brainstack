@@ -17,8 +17,8 @@ Host half (wipe_lab.py, postcond.py, numpy):
   * the wipe as primitive parameters, the scripted reference
   * postcond.py: press / push against synergy.primitives' checkers, the press clock, the
     PLAN.md 4.9 column names, schema validation of a press + push episode
-  * `settle_start_state` (reset, one hold step, reset after every start-state change) on a
-    fake env with the measured box jump, and its verdict
+  * `settle_start_state` (reset, one hold step, reset before every scored episode) on a fake
+    env with the measured box jump, its verdict, and that the check's episodes start with it
   * the check's verdict, scripts/wipe_check.sh argv, the Makefile switch, scripts/wipe_track.py
 In-image half (torch, Isaac Lab config classes, no Kit):
   * `WipeEnvCfg` without a force band does not validate; `make_env_cfg` builds the scene of
@@ -29,6 +29,7 @@ In-image half (torch, Isaac Lab config classes, no Kit):
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import subprocess
@@ -580,10 +581,12 @@ class PostConditions(unittest.TestCase):
 
 class FakeWipeEnv:
     """The measured defect, nothing else: the first step after a start state was put in moves
-    the box 0.55 mm; a reset puts the box back; a moving arm (non-zero action) pushes it."""
+    the box 0.55 mm, and so does the first step after a reset that ends an episode in which the
+    arm pushed the box (`t_53777b87`, seed 7); a reset puts the box back; a moving arm (non-zero
+    action) pushes it."""
 
     def __init__(self):
-        self.calls, self.state, self.fresh = [], start(0), True
+        self.calls, self.state, self.fresh, self.pushed = [], start(0), True, False
         self.box = None
 
     def install(self, state):
@@ -592,13 +595,16 @@ class FakeWipeEnv:
 
     def reset(self):
         self.calls.append("reset")
+        self.fresh, self.pushed = self.fresh or self.pushed, False
         self.box = np.array(self.state.object_pos)
         return {"policy": len(self.calls)}, {}
 
     def step(self, action):
         self.calls.append("step")
         self.box = self.box + np.array([5.5e-4 if self.fresh else 4e-7, 0.0, 0.0])
-        self.box[1] += float(np.abs(np.asarray(action)[:6]).sum())
+        push = float(np.abs(np.asarray(action)[:6]).sum())
+        self.box[1] += push
+        self.pushed = self.pushed or push > 0
         self.fresh = False
 
     def read_back(self):
@@ -606,9 +612,10 @@ class FakeWipeEnv:
 
 
 HOLD = np.array([0.0] * 6 + [1.0])
+PUSH = np.array([0.02] + [0.0] * 5 + [1.0])
 
 
-class SettleAfterStartState(unittest.TestCase):
+class SettleBeforeEveryEpisode(unittest.TestCase):
     def moved_by_next_step(self, env) -> float:
         before = env.box.copy()
         env.step(HOLD)
@@ -634,6 +641,43 @@ class SettleAfterStartState(unittest.TestCase):
             self.assertAlmostEqual(moved["object_pos"], 5.5e-4)  # the jump, taken off the record
             np.testing.assert_array_equal(env.box, target.object_pos)  # back at the saved state
             self.assertLess(self.moved_by_next_step(env), wipe_lab.SETTLE_TOL_POS)
+
+    def test_an_episode_that_pushed_the_box_brings_the_jump_back(self):
+        env = FakeWipeEnv()
+        wipe_lab.settle_start_state(env, HOLD)
+        self.assertLess(self.moved_by_next_step(env), wipe_lab.SETTLE_TOL_POS)
+        env.reset()  # the box was left alone: a plain reset is fine (96 of 96 on the GPU)
+        self.assertLess(self.moved_by_next_step(env), wipe_lab.SETTLE_TOL_POS)
+        env.step(PUSH)
+        env.reset()  # same state, settled before: NOT enough after a push
+        self.assertGreater(self.moved_by_next_step(env), wipe_lab.SETTLE_TOL_POS)
+
+    def test_settling_before_every_episode_keeps_it_away(self):
+        env = FakeWipeEnv()
+        for _ in range(4):
+            wipe_lab.settle_start_state(env, HOLD)
+            self.assertLess(self.moved_by_next_step(env), wipe_lab.SETTLE_TOL_POS)
+            env.step(PUSH)
+
+    def test_the_checks_episodes_start_with_it(self):
+        tree = ast.parse(Path(wipe_check.__file__).read_text())
+        (episode,) = (
+            f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name == "episode"
+        )
+        calls = [ast.unparse(c.func) for c in ast.walk(episode) if isinstance(c, ast.Call)]
+        self.assertEqual(calls.count("wipe_mdp.settle_start_state"), 1)
+        self.assertNotIn("env.reset", calls)
+
+    def test_first_step_verdict(self):
+        ok = {"object_pos": 5.1e-7, "object_quat": 9.2e-6, "joint_pos": 0.1}  # the arm may move
+        self.assertEqual(wipe_lab.first_step_problems("x", ok), [])
+        for key, value in (
+            ("object_pos", 6.17e-4), ("object_pos", 1.1e-5), ("object_pos", float("nan")),
+            ("object_pos", None), ("object_quat", 1.1e-4), ("object_quat", float("nan")),
+        ):  # fmt: skip
+            (problem,) = wipe_lab.first_step_problems("x", dict(ok, **{key: value}))
+            self.assertIn(f"x: the first step moved {key}", problem)
+        self.assertEqual(len(wipe_lab.first_step_problems("x", None)), 2)
 
     def test_the_first_reset_of_a_process(self):
         env = FakeWipeEnv()
@@ -675,7 +719,8 @@ class SettleAfterStartState(unittest.TestCase):
 
 def good_stats() -> dict:
     zero = dict.fromkeys(wipe_lab.READBACK_KEYS, 0.0)
-    demo = {"columns_ok": True, "tracker_matches_trace": True, "covered_fraction": 1.0}
+    demo = {"columns_ok": True, "tracker_matches_trace": True, "covered_fraction": 1.0,
+            "first_step_moved": dict(zero, object_pos=5e-7, joint_pos=1e-3)}  # fmt: skip
     reset = {
         "force_before_n": 7.4,
         "helper_n": 0.0,
@@ -744,6 +789,12 @@ class CheckVerdict(unittest.TestCase):
             "no scripted demo failed",
             self.broken(demos__lift_off__success=True, demos__too_hard__success=True),
         )
+        # `t_53777b87`: seed 7's lift_off began with a 0.617 mm jump and the check said OK
+        for moved in ({"object_pos": 6.17e-4, "object_quat": 0.0}, {"object_quat": 0.0}, None):
+            self.assertIn(
+                "demo lift_off: the first step moved object_pos",
+                self.broken(demos__lift_off__first_step_moved=moved),
+            )
         self.assertIn("columns", self.broken(demos__lift_off__columns_ok=False))
         self.assertIn("coverage differs", self.broken(demos__wipe__tracker_matches_trace=False))
         self.assertIn("expected False", self.broken(demos__too_hard__success=True))

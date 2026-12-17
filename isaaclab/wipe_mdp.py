@@ -6,8 +6,8 @@
                 bookkeeping of `wipe_lab.advance`), `tracker`, `covered_cells`,
                 `covered_fraction`, `wipe_success`, `last_episode`
   * start state `make_start_state` (seed -> draw -> forward kinematics -> `WipeStartState`),
-                `set_start_state`, `settle_start_state` (call it after EVERY change of the
-                start state, before scoring), `restore`, `read_back`, and the reset event
+                `set_start_state`, `settle_start_state` (call it before EVERY scored
+                episode), `restore`, `read_back`, and the reset event
                 `reset_to_start_state`: every reset writes the SAME saved state
   * observations `object_pose_b`, `normal_force_obs`, `path_obs`
 
@@ -135,7 +135,8 @@ def wipe_success(env) -> torch.Tensor:
 
 def last_episode(env) -> dict:
     """What the episode ended by the last reset reached: covered fraction and success, (N,).
-    After an auto-reset the running tracker is already back at zero; this is its last value."""
+    After an auto-reset the running tracker is already back at zero; this is its last value.
+    Read it BEFORE `settle_start_state`, whose own resets overwrite it."""
     count = tracker(env)["last_covered"]
     return {
         "covered_fraction": wipe_lab.covered_fraction(count),
@@ -182,7 +183,7 @@ def start_state(env) -> wipe_lab.WipeStartState:
 
 def set_start_state(env, state: wipe_lab.WipeStartState) -> None:
     """The state every following reset restores. Before a SCORED episode use
-    `settle_start_state`: the first step after a change can move the box."""
+    `settle_start_state`: the first step after a plain reset can move the box."""
     if state.variant != env.cfg.variant:
         raise wipe_lab.WipeConfigError(
             f"start state {state.id} is of variant {state.variant!r}, the env of {env.cfg.variant!r}"
@@ -193,11 +194,13 @@ def set_start_state(env, state: wipe_lab.WipeStartState) -> None:
 
 
 def settle_start_state(env, state: wipe_lab.WipeStartState | None = None, measure: bool = False):
-    """Switch every env to `state` (None: keep the env's own, e.g. at a process's first reset)
-    and make it ready for a scored episode: reset, one hold step, reset -> (obs, info, moved).
+    """Make every env ready for ONE scored episode from `state` (None: the env's own): reset,
+    one hold step, reset -> (obs, info, moved).
 
-    For the arm runner: call it after EVERY start-state change and start scoring from the
-    returned observation. `measure` also reports what the hold step moved (env 0)."""
+    For the arm runner: call it before EVERY scored episode, also when the start state stays
+    the same and also after the env reset itself at a time-out, and start scoring from the
+    returned observation. Its two resets overwrite `last_episode`: read the last episode's
+    result first. `measure` also reports what the hold step moved (env 0)."""
     return wipe_lab.settle_start_state(
         env,
         hold_action(env),
