@@ -176,6 +176,18 @@ def test_families_offered_per_split_respect_the_held_out_pairs():
     assert _raises(ValueError, generator.episode_specs, "test_compound", 3, frozenset())
 
 
+def test_the_training_compound_is_offered_for_train_and_val_only():
+    """T7 press + tilt (D46, D47); the rest of it is in synergy/test_compound_offline.py."""
+    pool = generator.COMPOUND_FAMILIES
+    assert set(pool) == {"rock_stamp"} and not set(pool) & set(generator.ALL_FAMILIES)
+    assert generator.family_pairs("rock_stamp") == {("press", "tilt")}
+    for sp in splits.SPLITS:
+        offered = generator.families_for(sp, HELD_OUT, pool)
+        assert offered == (["rock_stamp"] if sp in ("train", "val") else []), (sp, offered)
+        if not offered:
+            assert _raises(ValueError, generator.episode_specs, sp, 1, HELD_OUT, pool=pool)
+
+
 def test_episode_specs_are_deterministic_unique_and_never_cross_splits():
     seen = {}
     for sp in splits.SPLITS:
@@ -2108,7 +2120,8 @@ def test_generate_keeps_the_single_run_path_and_plans_the_manifest_before_kit_bo
 def test_pure_modules_never_import_isaac():
     banned = ("isaacsim", "isaaclab", "isaaclab_tasks", "omni", "carb", "pxr", "torch", "warp")
     for name in ("__init__.py", "primitives.py", "splits.py", "start_states.py", "failures.py",
-                 "schema.py", "generator.py", "fake_sim.py", "dataset_manifest.py", "test_synergy_offline.py"):
+                 "schema.py", "generator.py", "fake_sim.py", "held_tool.py", "dataset_manifest.py",
+                 "test_synergy_offline.py"):
         tree = ast.parse((HERE / name).read_text())
         for node in ast.walk(tree):
             mods = ([a.name for a in node.names] if isinstance(node, ast.Import)

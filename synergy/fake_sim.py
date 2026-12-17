@@ -7,6 +7,9 @@ cube follows the hand rigidly, a released or teleported cube drops to the table,
 the closed fingers push a cube they run into, and pressing the table produces a
 spring normal force. Good enough to exercise the expert, every checker, the
 failure hooks and the schema end to end; it says nothing about Isaac Lab physics.
+
+:class:`FakeStampScene` is the same for T7: a round stamp already in the closed hand, over a
+raised surface, restored from a ``start_states.HeldStartState``.
 """
 
 from __future__ import annotations
@@ -150,3 +153,74 @@ class RecordingScene(FakeFrankaScene):
     def apply_failure(self, event):
         super().apply_failure(event)
         self.failure_states.append((len(self.states) - 1, self.observe()))
+
+
+class FakeStampScene(FakeFrankaScene):
+    """The held-stamp scene: the ball foot stops at the surface and a spring on the commanded
+    penetration makes the load. Slip in the hand is not modelled; opening the hand drops the
+    stamp, which then lies on the surface."""
+
+    stiffness = 3500.0             # N/m, about what the arm gives way on the simulator (D23)
+
+    def __init__(self):
+        super().__init__()
+        self.restore_log: list[dict] = []
+
+    def restore(self, s: start_states.HeldStartState):
+        if getattr(s, "scene", None) != "stamp":
+            raise ValueError("the stamp scene restores held stamp starts only")
+        self.t = 0.0
+        self.joint_pos = np.asarray(s.joint_pos, dtype=float)
+        self.obj_pos, self.obj_quat = np.array(s.object_pos, float), np.array(s.object_quat, float)
+        self.prev_obj = self.obj_pos.copy()
+        self.ee_pos, self.ee_quat = self.obj_pos.copy(), self.obj_quat.copy()
+        self.width, self.closed = 2 * s.joint_pos[7], s.gripper_closed
+        self.obj_width = self.width
+        self.attached, self.force = True, np.zeros(3)
+        self.rel_pos, self.rel_quat = np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0])
+        self.radius, self.depth = s.tool["foot_radius"], s.tool["ball_depth"]
+        self.top = s.task["press"]["point_z"]
+        readback = {k: getattr(s, k) for k in start_states.HELD_KEYS}
+        errs = start_states.assert_held_restored(s, {**readback, "velocity": np.zeros(3)})
+        out = self.observe()
+        self.restore_log.append({"start_state_id": s.id, "errors": errs, "settled": {
+            "object_pos": out.obj_pos, "object_quat": out.obj_quat, "gripper_width": out.gripper_width}})
+        return out, errs
+
+    def observe(self) -> SimState:
+        return SimState(t=self.t, ee_pos=self.ee_pos.copy(), ee_quat=self.ee_quat.copy(),
+                        gripper_width=float(self.width), gripper_closed=self.closed,
+                        obj_pos=self.obj_pos.copy(), obj_quat=self.obj_quat.copy(),
+                        obj_lin_vel=(self.obj_pos - self.prev_obj) / self.dt,
+                        contact_force=self.force.copy(), joint_pos=self.joint_pos.copy(),
+                        joint_vel=np.zeros(9), table_z=start_states.TABLE_Z,
+                        object_width=self.obj_width, press_force=float(self.force[2]))
+
+    def _foot(self, ee_pos) -> float:
+        """Height of the ball foot's lowest point above the surface, held at ``ee_pos``."""
+        down = quat_apply(self.ee_quat, np.array([0.0, 0.0, self.depth]))
+        return ee_pos[2] + down[2] - self.radius - self.top
+
+    def step(self, action) -> SimState:
+        a = np.asarray(action, dtype=float)
+        self.prev_obj = self.obj_pos.copy()
+        self.t += self.dt
+        target = self.ee_pos + a[:3]
+        self.ee_pos = self.ee_pos + TRACKING * a[:3]
+        self.ee_quat = quat_mul(quat_from_rotvec(TRACKING * a[3:6]), self.ee_quat)
+        self.ee_quat /= np.linalg.norm(self.ee_quat)
+        self.closed = bool(a[6] > 0.5)
+        if not self.closed:
+            self.attached, self.width = False, OPEN_WIDTH
+        load = 0.0
+        if self.attached:
+            low = self._foot(self.ee_pos)
+            if low < 0.0:
+                self.ee_pos[2] -= low
+                load = max(0.0, -self.stiffness * self._foot(target))
+            self.obj_pos, self.obj_quat = self.ee_pos.copy(), self.ee_quat.copy()
+        else:
+            self.width = 0.0 if self.closed else OPEN_WIDTH
+            self.obj_pos[2] = self.top + self.radius
+        self.force = np.array([0.0, 0.0, load])
+        return self.observe()

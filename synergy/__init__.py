@@ -8,13 +8,16 @@ Pure modules (numpy + stdlib, importable on the host and in the Isaac Lab image)
     failures     the induced-failure suite (PLAN.md §6.5): types, windows, schedules
     schema       the LeRobot v3 feature set + episode metadata, and the dataset writer
     generator    task families -> plans, the scripted expert, the episode runner
+    held_tool    the scripted expert of the held-stamp compound (T7)
+    compound_eval  paired evaluation of one training compound (train / val only)
     fake_sim     a kinematic stand-in for the Franka scene (offline tests only)
 
 Torch (the Isaac Lab image; CPU is enough): ``executor/``, the Pilot B executor core
 (flow matching, F1 / F2 / F3 fusion, DAgger; PLAN.md §4.5). The package itself imports
 without torch.
 
-Isaac-only (Kit python, needs a GPU): ``franka_adapter.py`` and ``generate.py``.
+Isaac-only (Kit python, needs a GPU): ``franka_adapter.py``, ``generate.py`` and
+``compound_run.py``.
 """
 
 # v0.2 (DECISIONS.md D30): a lost object in a transport / tilt stage that follows a lift is

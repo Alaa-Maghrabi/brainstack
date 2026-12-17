@@ -35,6 +35,11 @@ post-condition holds, the interrupted stage starts again with its original
 parameters, a fresh checker and a fresh reference. Lift is never active on the same
 step as the interrupted primitive. At most ``MAX_RECOVERIES`` per episode; one more
 qualifying loss ends the episode there (task_done False, kept).
+
+TRAINING COMPOUND (DECISIONS.md D46, D47). ``COMPOUND_FAMILIES`` holds T7, "rock a held
+stamp": press alone brings the held stamp into contact, then press + tilt are co-active.
+It runs on another scene from a held start (``start_states.HeldStartState``), is offered
+for train and val only, and is never part of the cube scene's default families.
 """
 
 from __future__ import annotations
@@ -44,7 +49,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from synergy import SCHEMA_VERSION, failures, primitives, schema, splits, start_states
+from synergy import SCHEMA_VERSION, failures, held_tool, primitives, schema, splits, start_states
 from synergy.primitives import SimState
 
 # ---------------------------------------------------------------- families
@@ -85,16 +90,40 @@ SEQUENCE_FAMILIES: dict[str, dict] = {
 }
 ALL_FAMILIES: dict[str, dict] = {**FAMILIES, **SEQUENCE_FAMILIES}
 assert len(ALL_FAMILIES) == len(FAMILIES) + len(SEQUENCE_FAMILIES)
+# Training compounds (D18, D46): a co-active pair that is NOT held out, for choosing the
+# fusion operator on val. NOT in ALL_FAMILIES: they need their own scene and start states,
+# so the cube scene's datasets and manifests must not pick them up. ``splits``: the only
+# splits they exist in (a training compound has no calib or test episode).
+#   rock_stamp   T7. The stamp is in the gripper from the start (a saved, validated held
+#                start; grasping it is not part of the task); press alone reaches contact.
+COMPOUND_FAMILIES: dict[str, dict] = {
+    "rock_stamp": {"stages": [("press",), ("press", "tilt")], "failure": "contact_loss_press",
+                   "splits": ("train", "val"), "scene": "stamp"},
+}
+
+
+def family_spec(name: str) -> dict:
+    """The family's entry, training compounds included."""
+    for pool in (ALL_FAMILIES, COMPOUND_FAMILIES):
+        if name in pool:
+            return pool[name]
+    raise KeyError(f"unknown family {name!r}")
 
 
 def family_pairs(name: str) -> set[tuple[str, str]]:
-    return splits.coactive_pairs(ALL_FAMILIES[name]["stages"])
+    return splits.coactive_pairs(family_spec(name)["stages"])
+
+
+def check_family_split(name: str, split: str) -> None:
+    allowed = family_spec(name).get("splits", splits.SPLITS)
+    if split not in allowed:
+        raise splits.SplitLeakError(f"family {name!r} exists in {allowed} only, not in {split!r}")
 
 
 def family_failures(name: str) -> tuple[str, ...]:
     """The failure hooks a family can host (empty: none). The first one is the
     family's ``failure``, the only one ``episode_specs`` ever picks."""
-    spec = ALL_FAMILIES[name]
+    spec = family_spec(name)
     if "failures" in spec:
         return tuple(spec["failures"])
     return (spec["failure"],) if spec["failure"] else ()
@@ -102,9 +131,10 @@ def family_failures(name: str) -> tuple[str, ...]:
 
 def families_for(split: str, held_out_pairs, pool: dict | None = None) -> list[str]:
     """The families of ``pool`` (default: the eight sample ``FAMILIES``) the held-out-pair
-    rule allows in ``split``."""
+    rule (and the family's own ``splits``, if it names any) allows in ``split``."""
     held = set(held_out_pairs)
     pool = FAMILIES if pool is None else pool
+    pool = [f for f in pool if split in pool[f].get("splits", splits.SPLITS)]
     if split == "test_compound":
         return [f for f in pool if family_pairs(f) & held]
     return [f for f in pool if not family_pairs(f) & held]
@@ -136,9 +166,30 @@ def _unit(angle: float) -> tuple[float, float]:
     return math.cos(angle), math.sin(angle)
 
 
-def make_plan(family: str, seed: int, start: start_states.StartState) -> Plan:
+def _compound_plan(family: str, seed: int, start: start_states.HeldStartState) -> Plan:
+    """A training compound's plan: the parameters SAVED in its held start state, so that the
+    generator and every arm of a paired evaluation get the same task."""
+    spec = family_spec(family)
+    if getattr(start, "scene", None) != spec["scene"] or start.seed != seed:
+        raise ValueError(f"{family} needs a saved held start of the {spec['scene']!r} scene made from seed {seed}")
+    check_family_split(family, splits.split_of(seed))
+    stages = []
+    for names in spec["stages"]:
+        for p in names:
+            primitives.validate_params(p, start.task[p])
+        stages.append(Stage(params={p: dict(start.task[p]) for p in names},
+                            weights={p: 1.0 / len(names) for p in names}))
+    press, tilt = start.task["press"], start.task["tilt"]
+    push = f"press the held {spec['scene']} on the surface with {press['force_min']:.0f}-{press['force_max']:.0f} N"
+    return Plan(family=family, stages=stages, instruction=(
+        f"{push}, then keep pressing while tilting it by {math.degrees(tilt['angle']):.0f} degrees"))
+
+
+def make_plan(family: str, seed: int, start) -> Plan:
     """Parameters for every stage, from the seed (``rng_for(seed, "plan")``) and the
     start state. Positions are env-local."""
+    if family in COMPOUND_FAMILIES:
+        return _compound_plan(family, seed, start)
     if family not in ALL_FAMILIES:
         raise KeyError(f"unknown family {family!r}")
     rng = splits.rng_for(seed, "plan")
@@ -453,10 +504,17 @@ def recovery_height(carry_z: float, obj_z: float) -> tuple[float, bool]:
     return h, False
 
 
-def run_episode(adapter, start: start_states.StartState, start_state_id: str, family: str,
+def default_expert(family: str, start, dt: float):
+    """The scripted expert that drives ``family``."""
+    if family in COMPOUND_FAMILIES:
+        return held_tool.HeldToolExpert(start.tool, dt)
+    return ScriptedExpert()
+
+
+def run_episode(adapter, start, start_state_id: str, family: str,
                 failure_type: str | None = None, max_steps: int = 600, settle_steps: int = 10,
                 prereg_version: str = "none", git_commit: str = "unknown",
-                expert: ScriptedExpert | None = None, hold_loss_steps: int = HOLD_LOSS_STEPS,
+                expert=None, hold_loss_steps: int = HOLD_LOSS_STEPS,
                 max_recoveries: int = MAX_RECOVERIES) -> EpisodeResult:
     """One labelled episode. ``adapter`` provides ``dt``, ``restore(start) -> (SimState,
     errors)``, ``step(action) -> SimState`` and ``apply_failure(event)``.
@@ -471,7 +529,7 @@ def run_episode(adapter, start: start_states.StartState, start_state_id: str, fa
     if schedule is not None and not any(schedule.primitive in st.params for st in plan.stages):
         raise ValueError(f"{failure_type} needs {schedule.primitive}, which {family} never activates")
     injector = failures.FailureInjector(schedule, adapter.dt)
-    expert = expert or ScriptedExpert()
+    expert = expert or default_expert(family, start, adapter.dt)
 
     s, errs = adapter.restore(start)
     stage_i = 0
@@ -590,11 +648,11 @@ def run_episode(adapter, start: start_states.StartState, start_state_id: str, fa
 
 
 def episode_specs(split: str, n: int, held_out_pairs, failure_fraction: float = 0.5,
-                  first: int = 0) -> list[dict]:
+                  first: int = 0, pool: dict | None = None) -> list[dict]:
     """Deterministic (seed, family, failure) for the first ``n`` episodes of a split:
     families round-robin over those the split allows; every other episode (by
-    ``failure_fraction``) gets its family's failure hook."""
-    fams = families_for(split, held_out_pairs)
+    ``failure_fraction``) gets its family's failure hook. ``pool``: as ``families_for``."""
+    fams = families_for(split, held_out_pairs, pool)
     if not fams:
         raise ValueError(f"no family is allowed in {split} under held-out pairs {sorted(held_out_pairs)}")
     out = []
@@ -602,6 +660,7 @@ def episode_specs(split: str, n: int, held_out_pairs, failure_fraction: float = 
         seed = splits.seed_for(split, k)
         fam = fams[k % len(fams)]
         rng = splits.rng_for(seed, "failure_pick")
-        ft = FAMILIES[fam]["failure"] if (FAMILIES[fam]["failure"] and rng.random() < failure_fraction) else None
+        hook = family_spec(fam)["failure"]
+        ft = hook if (hook and rng.random() < failure_fraction) else None
         out.append({"seed": seed, "family": fam, "failure_type": ft})
     return out
