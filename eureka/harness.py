@@ -848,12 +848,15 @@ class Harness:
 
 def render_md(rep: dict) -> str:
     acc = rep["accounting"]
+    # A report written before D40 has no llm_wall_hours_run: render it as it was written
+    # (server and LLM wall-time lines are D40's), so a recorded report.md stays reproducible.
+    d40 = "llm_wall_hours_run" in acc
     L = [f"# Eureka run `{rep['run']}` — {rep['primitive']} ({rep['task']})", "",
          f"- LLM: `{rep['llm']['provider']}` model `{rep['llm']['model']}` (tag `llm={rep['llm']['llm_tag']}`)"
-         + (f", server `{rep['llm'].get('base_url')}`" if rep['llm'].get('base_url') else ""),
+         + (f", server `{rep['llm'].get('base_url')}`" if d40 and rep['llm'].get('base_url') else ""),
          *([LAB_MODEL_NOTE] if rep['llm']['provider'] == "lab" else []),
-         f"- LLM generation wall time (another machine, not GPU-hours here): "
-         f"{acc.get('llm_wall_hours_run', 0.0)} h",
+         *([f"- LLM generation wall time (another machine, not GPU-hours here): "
+            f"{acc['llm_wall_hours_run']} h"] if d40 else []),
          f"- rounds used: {rep['rounds_used']}/{rep['rounds_planned']}; fitness = val split only "
          f"(seed {rep['val_seed']}); prereg={rep['prereg']}",
          f"- GPU-hours this run: {acc['gpu_hours_run']} (by phase {acc['gpu_hours_by_phase']}); "

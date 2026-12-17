@@ -2231,6 +2231,26 @@ def test_contact_fixture_rewards_run_through_the_recorder_with_per_term_series()
         assert reward_code.extract(replies[4].read_text()) is None
 
 
+def test_a_report_written_before_d40_renders_as_it_was_written():
+    # notebooks/recorded/eureka/runs/lift-r2/report.md was rendered before D40: no server or
+    # LLM wall-time line, though its llm block has a base_url (nb 04 compares byte for byte)
+    rec = HERE.parent / "notebooks" / "recorded" / "eureka" / "runs" / "lift-r2"
+    if not (rec / "report.md").is_file():
+        raise Skip("notebooks/recorded is not mounted here")
+    old = json.loads((rec / "report.json").read_text())
+    assert "llm_wall_hours_run" not in old["accounting"] and old["llm"]["base_url"]
+    acc = dict(old["accounting"])
+    acc["gpu_hours_by_phase"] = {ph: acc["gpu_hours_by_phase"][ph] for ph in accounting.PHASES}
+    md = harness.render_md(dict(old, accounting=acc))
+    assert md == (rec / "report.md").read_text()
+    assert "server `" not in md and "LLM generation wall time" not in md
+    # a D40 report (accounting has llm_wall_hours_run) gets both lines
+    new = dict(old, accounting=dict(acc, llm_wall_hours_run=0.25))
+    md = harness.render_md(new)
+    assert f"server `{old['llm']['base_url']}`" in md
+    assert "- LLM generation wall time (another machine, not GPU-hours here): 0.25 h" in md
+
+
 def test_contact_success_now_is_the_val_scorers_own_post_condition():
     torch = _torch()
     from eureka import press_state, push_state
