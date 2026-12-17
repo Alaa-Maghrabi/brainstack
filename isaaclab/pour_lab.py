@@ -19,6 +19,8 @@ What is decided and tested here without Kit:
     F3 / sequencing / single are paired (PLAN.md 3 rule 2)
   * the pour's primitive parameters (`pour_plan`: transport target, tilt axis and angle) and the
     time-indexed scripted reference (`reference`) that `pour_check.py` tracks
+  * the containment hold of the scene check (`ContainmentHold`, `evaluate_containment`):
+    no bead leaves the held cup or goes too far into a wall, judged on positions
   * the GPU check's verdict (`evaluate_check`)
 
 Frames: positions are env-local (relative to the env origin, = the robot root frame; the table
@@ -713,6 +715,169 @@ def reference(
 
 
 # --------------------------------------------------------------------------- #
+# The containment hold: the beads stay in the held cup (scene check only)
+# --------------------------------------------------------------------------- #
+# Written down BEFORE the first run that is judged by them (DECISIONS.md D43). They judge the
+# SCENE (does the cup hold its beads while the arm holds still?), never a pour: the success
+# function above does not use them.
+CONTAIN_HOLD_STEPS = 550  # control steps (11 s): as long as one scripted pour
+CONTAIN_WALL_SHARE = 0.5  # a bead surface at most half a wall thickness past an inner face
+REST_WINDOW = 25  # control steps (0.5 s) over which "at rest" is judged
+REST_MOVE = 0.001  # m a resting bead may move, in the cup's frame, within that window
+
+
+def contain_wall_tol(p: PourSceneParams) -> float:
+    """Deepest accepted reading of a bead's surface past an inner face of the cup (m)."""
+    return CONTAIN_WALL_SHARE * p.cup_wall
+
+
+def cup_local(bead_pos, cup_pos, cup_quat):
+    """(..., B, 3) bead centres in the cup's frame."""
+    return _rotate_inv(cup_quat[..., None, :], bead_pos - cup_pos[..., None, :])
+
+
+def cup_face_depths(local, p: PourSceneParams) -> dict:
+    """{face: (..., B)}: how far each bead's SURFACE is past that inner face of the cup (m,
+    negative = clear of it). `wall_k` is the wall at angle 2 pi k / sides (`vessel_parts`),
+    `wall_0` the spout."""
+    out = {"floor": -p.cup_height / 2 + p.cup_floor - local[..., 2] + p.bead_radius}
+    for k in range(p.cup_sides):
+        yaw = 2 * math.pi * k / p.cup_sides
+        along = local[..., 0] * math.cos(yaw) + local[..., 1] * math.sin(yaw) - p.cup_inner_radius
+        if k == 0 and p.cup_spout_angle:
+            s, c = math.sin(p.cup_spout_angle), math.cos(p.cup_spout_angle)
+            along = along * c - (local[..., 2] + p.cup_height / 2) * s
+        out[f"wall_{k}"] = along + p.bead_radius
+    return out
+
+
+class ContainmentHold:
+    """What the beads did in the held cup, one `add` per control step (numpy, one env).
+
+    Everything is judged on POSITIONS. The speeds PhysX reports in the held cup overstate the
+    motion, so they are only logged beside the speeds the positions give."""
+
+    def __init__(self, p: PourSceneParams, num_beads: int, dt: float):
+        self.p, self.num_beads, self.dt = p, int(num_beads), float(dt)
+        self.local, self.cup, self.held = [], [], []
+        self.bead_speed, self.cup_speed = [], []
+        self.resets = 0
+
+    def add(
+        self, bead_pos, cup_pos, cup_quat, held, bead_speed=None, cup_speed=None, reset=False
+    ) -> None:
+        bead_pos = np.asarray(bead_pos, dtype=float)
+        if bead_pos.shape != (self.num_beads, 3):
+            raise ValueError(f"bead_pos {bead_pos.shape}, expected {(self.num_beads, 3)}")
+        cup_pos = np.asarray(cup_pos, dtype=float)
+        self.local.append(cup_local(bead_pos, cup_pos, np.asarray(cup_quat, dtype=float)))
+        self.cup.append(cup_pos)
+        self.held.append(bool(held))
+        self.resets += bool(reset)
+        nan = float("nan")
+        self.bead_speed.append(
+            np.full(self.num_beads, nan) if bead_speed is None else np.asarray(bead_speed)
+        )
+        self.cup_speed.append(nan if cup_speed is None else float(cup_speed))
+
+    def arrays(self) -> dict:
+        return {
+            "bead_local": np.asarray(self.local),
+            "cup_pos": np.asarray(self.cup),
+            "reported_bead_speed": np.asarray(self.bead_speed, dtype=float),
+            "reported_cup_speed": np.asarray(self.cup_speed, dtype=float),
+        }
+
+    def summary(self) -> dict:
+        a = self.arrays()
+        local = a["bead_local"]  # (T, B, 3)
+        faces = cup_face_depths(local, self.p)
+        names = list(faces)
+        depth = np.stack([faces[k] for k in names], axis=-1)  # (T, B, F)
+        # out of the cup: the bead's CENTRE is past an inner face or above the rim
+        out = (depth > self.p.bead_radius).any(-1) | (local[..., 2] > self.p.cup_height / 2)
+
+        def where(t, b, f) -> dict:
+            return {
+                "step": int(t) + 1,
+                "bead": int(b),
+                "face": names[int(f)],
+                "depth_m": round(float(depth[t, b, f]), 6),
+                "local_m": [round(float(v), 5) for v in local[t, b]],
+            }
+
+        worst = np.unravel_index(np.argmax(depth), depth.shape)  # a NaN is the argmax
+        tol = contain_wall_tol(self.p)
+        deep = np.argwhere(~(depth <= tol))
+        first = np.argwhere(out)
+        # at rest: the span of each bead's positions in the cup frame over the last window
+        tail = local[-(REST_WINDOW + 1) :]
+        span = np.linalg.norm(tail.max(0) - tail.min(0), axis=-1)
+        n = max(len(tail) - 1, 1)
+        step_speed = np.linalg.norm(np.diff(tail, axis=0), axis=-1) / self.dt
+        cup_speed = (
+            np.linalg.norm(np.diff(a["cup_pos"][-(REST_WINDOW + 1) :], axis=0), axis=-1) / self.dt
+        )
+        return {
+            "steps": len(local),
+            "num_beads": self.num_beads,
+            "held_steps": int(sum(self.held)),
+            "resets": self.resets,
+            "beads_left": int(out.any(0).sum()),
+            "beads_out_last": int(out[-1].sum()),
+            "first_left": where(*first[0], np.argmax(depth[tuple(first[0])]))
+            if len(first)
+            else None,
+            "wall_tol_m": tol,
+            "wall_depth_m_max": float(depth[worst]),
+            "wall_worst": where(*worst),
+            "wall_over_tol": [where(*i) for i in deep[:10]],
+            "wall_over_tol_count": len(deep),
+            "wall_depth_m_max_after_0p5s": float(depth[REST_WINDOW:].max())
+            if len(depth) > REST_WINDOW
+            else None,
+            # information, no verdict
+            "rest_window_steps": n,
+            "rest_move_m": REST_MOVE,
+            "beads_at_rest": int((span <= REST_MOVE).sum()),
+            "bead_span_m_max": float(span.max()),
+            "moved_bead_speed_mean": float(step_speed.mean()) if len(tail) > 1 else None,
+            "moved_cup_speed_mean": float(cup_speed.mean()) if len(tail) > 1 else None,
+            "reported_bead_speed_mean": float(a["reported_bead_speed"][-n:].mean()),
+            "reported_cup_speed_mean": float(a["reported_cup_speed"][-n:].mean()),
+        }
+
+
+def evaluate_containment(c: dict | None, p: PourSceneParams) -> list[str]:
+    """Failed criteria of a containment hold (`ContainmentHold.summary`); empty = pass. The
+    tolerances are this module's, not the ones written in `c`."""
+    if not c:
+        return ["no containment hold"]
+    problems = []
+    steps = c.get("steps") or 0
+    if steps < CONTAIN_HOLD_STEPS:
+        problems.append(f"containment hold: {steps} steps, needs {CONTAIN_HOLD_STEPS}")
+    if c.get("resets") != 0:
+        problems.append(f"containment hold: {c.get('resets')} resets during the hold")
+    if c.get("held_steps") != steps:
+        problems.append(
+            f"containment hold: the cup was held for {c.get('held_steps')}/{steps} steps"
+        )
+    if not (c.get("num_beads") or 0) >= 1:
+        problems.append("containment hold: no beads")
+    if c.get("beads_left") != 0:
+        problems.append(
+            f"containment hold: {c.get('beads_left')} bead(s) left the cup, first {c.get('first_left')}"
+        )
+    depth, tol = c.get("wall_depth_m_max"), contain_wall_tol(p)
+    if depth is None or not depth <= tol:  # a NaN fails too
+        problems.append(
+            f"containment hold: a bead {depth} m into a wall, above {tol} ({c.get('wall_worst')})"
+        )
+    return problems
+
+
+# --------------------------------------------------------------------------- #
 # The GPU check's verdict (pour_check.py)
 # --------------------------------------------------------------------------- #
 def evaluate_check(stats: dict) -> list[str]:
@@ -744,6 +909,9 @@ def evaluate_check(stats: dict) -> list[str]:
         problems.append("the start state loaded from the store is not the one saved")
     if not stats.get("beads_in_cup_at_start", False):
         problems.append("a bead starts outside the cup")
+    problems += evaluate_containment(
+        stats.get("containment"), variant(stats.get("variant", DEFAULT_VARIANT))
+    )
     demos = stats.get("demos") or {}
     if not any(d.get("success") for d in demos.values()):
         problems.append("no scripted demo succeeded")

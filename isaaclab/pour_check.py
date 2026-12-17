@@ -10,7 +10,11 @@ One Kit boot, one env build (`pour_env.make_env_cfg`, 1 env), then:
                 id, and restores it; the state is read back from PhysX (saved vs read back)
   3. restore    the state is loaded from the store by id and restored again: the two
                 read-backs must agree within 1e-5 (bead positions, cup, bowl, joints)
-  4. demos      three SCRIPTED, time-indexed episodes from that same restored state, tracked
+  4. contain    the arm holds still for 11 s (`pour_lab.CONTAIN_HOLD_STEPS`): FAILS when a
+                bead leaves the cup, goes further into a wall than
+                `pour_lab.contain_wall_tol` at any control step, or the cup is not held.
+                Judged on positions; "at rest" is a position change too (no verdict)
+  5. demos      three SCRIPTED, time-indexed episodes from that same restored state, tracked
                 through the env's task-space action: `pour` (transport over the bowl, tilt),
                 `miss` (the same pour, beside the bowl), `no_tilt` (transport only). Each logs
                 the PLAN.md 4.9 columns per step (`postcond.EpisodeLog`) and is scored by
@@ -144,8 +148,9 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
 
     def step(action):
         nonlocal finite
-        obs, _, _, _, _ = env.step(action)
+        obs, _, terminated, truncated, _ = env.step(action)
         finite = finite and bool(torch.isfinite(obs["policy"]).all())
+        return bool((terminated | truncated).any())
 
     def hold():
         a = torch.zeros(n, lab.ACTION_DIM, device=dev)
@@ -240,9 +245,31 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
             "beads_in_bowl": int(pour_mdp.bead_counts(env)[0]),
         }
 
-        # ---- 4. the scripted demos, each from the restored start state
+        # ---- 4. containment: a long hold with a verdict, judged on positions
+        traces = {}
+        env.reset()
+        watch = pour_lab.ContainmentHold(p, state.num_beads, env.step_dt)
+        for _ in range(pour_lab.CONTAIN_HOLD_STEPS):
+            ended = step(hold())
+            back = pour_mdp.read_back(env)
+            watch.add(
+                back["bead_pos"],
+                back["cup_pos"],
+                back["cup_quat"],
+                held=primitive_eval.held(pour_mdp.sim_state(env))[0],
+                bead_speed=pour_mdp.bead_state(env)["bead_speed"][0, : state.num_beads]
+                .cpu()
+                .numpy(),
+                cup_speed=torch.linalg.norm(_t(cup.data.root_lin_vel_w)[0]),
+                reset=ended,
+            )
+        stats["containment"] = watch.summary()
+        for k, v in watch.arrays().items():
+            traces[f"containment/{k}"] = v
+
+        # ---- 5. the scripted demos, each from the restored start state
         sched = pour_lab.PourSchedule()
-        demos, traces, fixtures = {}, {}, []
+        demos, fixtures = {}, []
         worst = dict.fromkeys(pour_lab.READBACK_KEYS, 0.0)
         for name, spec in DEMOS:
             env.reset()
@@ -412,6 +439,15 @@ def _run(env_cfg, args, stats: dict, t0: float) -> int:
         f"POUR_CHECK_START: seed {args.seed} -> start state {state_id} ({state.num_beads} beads); restore errors {restore}",
         flush=True,
     )
+    c = stats["containment"]
+    print(
+        f"POUR_CHECK_CONTAIN: {c['steps']} steps: {c['beads_left']}/{c['num_beads']} beads left the cup; "
+        f"deepest wall reading {c['wall_depth_m_max'] * 1e3:.3f} mm (tolerance "
+        f"{c['wall_tol_m'] * 1e3:g}) at {c['wall_worst']}; at rest by position change "
+        f"{c['beads_at_rest']}/{c['num_beads']}; cup speed reported {c['reported_cup_speed_mean']:.4f}, "
+        f"from positions {c['moved_cup_speed_mean']:.4f} m/s",
+        flush=True,
+    )
     for name, d in demos.items():
         print(
             f"POUR_CHECK_DEMO: {name}: {d['beads_in_bowl']}/{d['num_beads']} beads in the bowl, "
@@ -453,6 +489,15 @@ def _tracking(stats: dict) -> dict:
         metrics[f"restore_{key}_bead_pos"] = restore[key]["bead_pos"]
     metrics["restore_remade_from_seed_same_id"] = int(restore["remade_from_seed_same_id"])
     metrics["hold_bead_drift_m_max"] = stats["hold"]["bead_drift_m_max"]
+    c = stats["containment"]
+    params["contain_hold_steps"] = c["steps"]
+    params["contain_wall_tol_m"] = c["wall_tol_m"]
+    for key in (
+        "beads_left", "held_steps", "wall_depth_m_max", "wall_depth_m_max_after_0p5s",
+        "beads_at_rest", "bead_span_m_max", "moved_bead_speed_mean", "moved_cup_speed_mean",
+        "reported_bead_speed_mean", "reported_cup_speed_mean",
+    ):  # fmt: skip
+        metrics[f"contain_{key}"] = c[key]
     for name, d in stats["demos"].items():
         metrics[f"fixture_{name}_success"] = int(d["success"])
         metrics[f"fixture_{name}_beads_in_bowl"] = d["beads_in_bowl"]

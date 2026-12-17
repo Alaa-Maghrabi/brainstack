@@ -17,6 +17,8 @@ Host half (pour_lab.py, postcond.py, numpy):
     the cup and bowl geometry
   * postcond.py: transport / tilt against synergy.primitives' checkers, the PLAN.md 4.9
     column names, masking by the active set, the task_done latch, schema validation
+  * the containment hold: a bead out of the cup, a bead too far into each wall, a short or
+    interrupted hold and a dropped cup each fail; at rest = position change
   * the check's verdict, scripts/pour_check.sh argv, the Makefile switch, scripts/pour_track.py
 In-image half (torch, Isaac Lab config classes, no Kit):
   * `PourEnvCfg` without a bead fraction does not validate; `make_env_cfg` builds the scene of
@@ -659,6 +661,139 @@ class PostConditions(unittest.TestCase):
         self.assertEqual(len(log), 0)
 
 
+def contain_run(steps=pour_lab.CONTAIN_HOLD_STEPS, edit=None, held=None, quat=IDENT, **kw) -> dict:
+    """Summary of a hold in which 9 beads lie on the cup's floor; `edit(local, t)` moves them
+    (cup frame), `held(t)` says whether the cup is in the hand."""
+    rest = np.array([[0.013 * i, 0.013 * j, 0.0] for i in (-1, 0, 1) for j in (-1, 0, 1)])
+    rest[:, 2] = -P.cup_height / 2 + P.cup_floor + P.bead_radius
+    cup = np.array([0.45, -0.02, 0.22])
+    watch = pour_lab.ContainmentHold(P, len(rest), 0.02)
+    for t in range(steps):
+        local = rest.copy()
+        if edit is not None:
+            edit(local, t)
+        world = cup + np.stack([primitives.quat_apply(quat, v) for v in local])
+        watch.add(world, cup, quat, held=True if held is None else held(t), **kw)
+    return watch.summary()
+
+
+def contain_problems(**kw) -> str:
+    return "; ".join(pour_lab.evaluate_containment(contain_run(**kw), P))
+
+
+class Containment(unittest.TestCase):
+    """The long hold of the scene check: every way it must fail."""
+
+    TOL = pour_lab.contain_wall_tol(P)
+
+    def test_the_committed_numbers(self):
+        self.assertEqual(self.TOL, 0.002)  # half of the 4 mm wall (D43)
+        self.assertEqual(pour_lab.CONTAIN_HOLD_STEPS, 550)
+        self.assertGreaterEqual(pour_lab.CONTAIN_HOLD_STEPS, pour_lab.PourSchedule().total)
+        # shorter than the episode: the env never resets itself during the hold
+        self.assertLess(pour_lab.CONTAIN_HOLD_STEPS * 0.02, P.episode_s)
+        self.assertEqual((pour_lab.REST_WINDOW, pour_lab.REST_MOVE), (25, 0.001))
+
+    def test_beads_at_rest_in_the_cup_pass(self):
+        for quat in (IDENT, np.array([1.0, 0.0, 0.0, 0.0]), np.array([0.0, 0.0, 0.6, 0.8])):
+            c = contain_run(quat=quat)
+            self.assertEqual(pour_lab.evaluate_containment(c, P), [])
+            self.assertEqual((c["beads_left"], c["beads_at_rest"]), (0, 9))
+            self.assertAlmostEqual(c["wall_depth_m_max"], 0.0, places=9)  # touching the floor
+
+    def test_the_start_lattice_is_inside(self):
+        for seed in range(40):
+            s = start(seed)
+            local = pour_lab.cup_local(
+                np.array(s.bead_pos), np.array(s.cup_pos), np.array(s.cup_quat)
+            )
+            depth = np.stack(list(pour_lab.cup_face_depths(local, P).values()))
+            self.assertLess(depth.max(), 0.0)
+            self.assertLess(local[:, 2].max(), P.cup_height / 2)
+
+    def test_every_face_on_both_sides_of_the_tolerance(self):
+        a = P.cup_spout_angle
+        r, ri, h = P.bead_radius, P.cup_inner_radius, P.cup_height
+        mid = np.array([ri, 0.0, -h / 2]) + 0.03 * np.array([math.sin(a), 0.0, math.cos(a)])
+        touching = {  # (a centre whose surface touches the face, the way out of the cup)
+            "floor": ((0.0, 0.0, -h / 2 + P.cup_floor + r), (0.0, 0.0, -1.0)),
+            "wall_0": (
+                mid - r * np.array([math.cos(a), 0, -math.sin(a)]),
+                (math.cos(a), 0.0, -math.sin(a)),
+            ),
+            "wall_1": ((0.0, ri - r, 0.0), (0.0, 1.0, 0.0)),
+            "wall_2": ((-(ri - r), 0.0, 0.0), (-1.0, 0.0, 0.0)),
+            "wall_3": ((0.0, -(ri - r), 0.0), (0.0, -1.0, 0.0)),
+        }
+        for face, (pos, way) in touching.items():
+            for depth, bad in ((self.TOL - 1e-5, False), (self.TOL + 1e-5, True), (0.0032, True)):
+
+                def edit(local, t, pos=pos, way=way, depth=depth):
+                    if t == 1:  # ONE control step, right after the start
+                        local[4] = np.asarray(pos) + depth * np.asarray(way)
+
+                c = contain_run(edit=edit)
+                found = "; ".join(pour_lab.evaluate_containment(c, P))
+                self.assertEqual("into a wall" in found, bad, (face, depth))
+                self.assertEqual(c["beads_left"], 0)
+                self.assertEqual((c["wall_worst"]["face"], c["wall_worst"]["step"], c["wall_worst"]["bead"]), (face, 2, 4))  # fmt: skip
+                self.assertAlmostEqual(c["wall_depth_m_max"], depth, places=8)
+                self.assertEqual(c["wall_over_tol_count"], int(bad))
+
+    def test_a_bead_that_leaves_fails_even_for_one_step(self):
+        def over_the_rim(local, t):
+            if t == 300:
+                local[2, 2] = P.cup_height / 2 + 1e-4
+
+        c = contain_run(edit=over_the_rim)
+        self.assertIn("1 bead(s) left", "; ".join(pour_lab.evaluate_containment(c, P)))
+        self.assertEqual((c["first_left"]["step"], c["first_left"]["bead"]), (301, 2))
+        self.assertEqual(c["beads_out_last"], 0)  # it came back, and it still fails
+
+        def just_below(local, t):
+            local[2] = (0.0, 0.0, P.cup_height / 2 - 1e-4)
+
+        self.assertEqual(contain_problems(edit=just_below), "")
+
+        def on_the_table(local, t):
+            if t >= 400:
+                local[:2] = ((0.10, 0.0, -0.2), (0.0, 0.10, -0.2))
+
+        self.assertIn("2 bead(s) left", contain_problems(edit=on_the_table))
+
+    def test_a_short_hold_a_reset_a_dropped_cup_or_nan_fails(self):
+        self.assertIn("549 steps, needs 550", contain_problems(steps=549))
+        self.assertIn("held for 549/550", contain_problems(held=lambda t: t != 7))
+        self.assertIn("550 resets", contain_problems(reset=True))
+
+        def nan(local, t):
+            if t == 9:
+                local[0] = np.nan
+
+        self.assertIn("into a wall", contain_problems(edit=nan))
+        self.assertEqual(pour_lab.evaluate_containment(None, P), ["no containment hold"])
+
+    def test_the_tolerance_is_the_module_s_not_the_file_s(self):
+        c = dict(contain_run(), wall_depth_m_max=0.0025, wall_tol_m=1.0)
+        self.assertIn("above 0.002", "; ".join(pour_lab.evaluate_containment(c, P)))
+
+    def test_at_rest_is_a_position_change_not_a_reported_speed(self):
+        # PhysX says 0.3 m/s and nothing moves: at rest
+        c = contain_run(bead_speed=np.full(9, 0.3), cup_speed=0.05)
+        self.assertEqual(c["beads_at_rest"], 9)
+        self.assertAlmostEqual(c["reported_bead_speed_mean"], 0.3)
+        self.assertAlmostEqual(c["reported_cup_speed_mean"], 0.05)
+        self.assertEqual(c["moved_cup_speed_mean"], 0.0)
+
+        # PhysX says 0 and one bead creeps 2 mm in the last half second: not at rest
+        def creep(local, t):
+            local[4, 0] += 0.002 * max(t - (pour_lab.CONTAIN_HOLD_STEPS - 26), 0) / 25
+
+        c = contain_run(edit=creep, bead_speed=np.zeros(9))
+        self.assertEqual(c["beads_at_rest"], 8)
+        self.assertEqual(pour_lab.evaluate_containment(c, P), [])  # information, no verdict
+
+
 def good_stats() -> dict:
     zero = dict.fromkeys(pour_lab.READBACK_KEYS, 0.0)
     demo = {"columns_ok": True, "beads_in_bowl": 14, "num_beads": 14}
@@ -666,6 +801,7 @@ def good_stats() -> dict:
         "device": "cuda:0", "num_envs": 1, "action_dim": 7, "arm_action": "TcpDeltaPoseAction", "ik_relative": True,
         "finite": True, "threshold_required": True, "fixture": True, "fixture_bead_fraction": 0.5,
         "beads_in_cup_at_start": True,
+        "containment": contain_run(),
         "restore": {"saved_vs_readback": dict(zero, bead_pos=2e-8), "between_restores": zero, "after_episode": zero, "id_roundtrip": True},
         "demos": {
             "pour": dict(demo, success=True, expected_success=True),
@@ -701,6 +837,9 @@ class CheckVerdict(unittest.TestCase):
         self.assertIn("after_episode", self.broken(restore__after_episode__cup_pos=float("nan")))
         self.assertIn("not the one saved", self.broken(restore__id_roundtrip=False))
         self.assertIn("outside the cup", self.broken(beads_in_cup_at_start=False))
+        self.assertIn("left the cup", self.broken(containment__beads_left=1))
+        self.assertIn("into a wall", self.broken(containment__wall_depth_m_max=0.0032))
+        self.assertIn("no containment hold", self.broken(containment=None))
         self.assertIn("no scripted demo succeeded", self.broken(demos__pour__success=False))
         self.assertIn(
             "no scripted demo failed",
