@@ -15,6 +15,8 @@ upstream in `<run>/params/{agent,env}.yaml`.
 hand-written reward: the reference (default) or `handwritten-v2` (`primitive_lab.REWARD_V2`).
 
 The training seed must belong to the `train` block of synergy/splits.py (default 42).
+Any of the four gym ids of `primitive_lab.ALL_TASKS` may be trained; push and press
+(D41) have the reference reward only.
 """
 
 from __future__ import annotations
@@ -50,8 +52,8 @@ def cli_value(argv: list[str], flag: str) -> str | None:
 def check_argv(argv: list[str]) -> str | None:
     """None when the run may start, else why not."""
     task = cli_value(argv, "--task")
-    if task not in lab.TASKS.values():
-        return f"--task must be one of {sorted(lab.TASKS.values())}, got {task!r}"
+    if task not in lab.ALL_TASKS.values():
+        return f"--task must be one of {sorted(lab.ALL_TASKS.values())}, got {task!r}"
     seed = cli_value(argv, "--seed")
     if seed is not None:
         try:
@@ -63,9 +65,14 @@ def check_argv(argv: list[str]) -> str | None:
     reward = cli_value(argv, "--reward")
     if reward is not None and reward not in lab.REWARD_TAGS:
         return f"--reward must be one of {list(lab.REWARD_TAGS)}, got {reward!r}"
-    primitive = {v: k for k, v in lab.TASKS.items()}[task]
+    primitive = {v: k for k, v in lab.ALL_TASKS.items()}[task]
     if reward in lab.REWARD_V2_SPECS and primitive not in lab.REWARD_V2_SPECS[reward]:
-        return f"--reward {reward} has no {primitive} variant (DECISIONS.md D37: tilt only)"
+        why = (
+            "push and press have the reference only, D41"
+            if primitive in lab.CONTACT_TASKS
+            else ("DECISIONS.md D37: tilt only")
+        )
+        return f"--reward {reward} has no {primitive} variant ({why})"
     return None
 
 

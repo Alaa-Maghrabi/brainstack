@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Log a tracked PPO run on a Synergy primitive env to MLflow `synergy/w1/franka-<primitive>-ref`.
 
-    python3 scripts/primitive_track.py --primitive transport|tilt
+    python3 scripts/primitive_track.py --primitive transport|tilt|push|press
                                        [--train-log logs/primitive_train_<p>.log]
                                        [--eval-log logs/primitive_eval_<p>.log]
                                        [--task-id t_x] [--store TEXT] [--print]
@@ -16,6 +16,8 @@ or H3 evidence). Artifacts: the eval summary, the checkpoint and the run's param
 Refuses (exit 2) a pair of logs that is not ONE finished run: no PRIMITIVE_TRAIN_OK /
 PRIMITIVE_EVAL_OK, an eval of another checkpoint, another primitive, a split other than
 val, a reward other than handwritten. `--print` prints the argv instead of running it.
+A press run also carries tag `force_evidence=t_99625caa` and param `force_signal` (the
+validated `force.normal_force` sample its post-condition reads, DECISIONS D23 / D41).
 
     python3 scripts/primitive_track.py --primitive transport|tilt --off-axis
                                        [--eval-log logs/primitive_offaxis_<p>.log] [--task-id t_x]
@@ -53,7 +55,12 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-PRIMITIVES = ("transport", "tilt")
+PRIMITIVES = ("transport", "tilt", "push", "press")
+OFF_AXIS_PRIMITIVES = ("transport", "tilt")  # the diagnostic measures a HELD object
+# Press is scored on the validated contact-force signal (DECISIONS D23, D41): its tracked run
+# names the helper and links the independent verification (t_99625caa).
+PRESS_FORCE_HELPER = 'force.normal_force(reduce="last", require_filtered=True), two finger sensors filtered against the slab'
+PRESS_FORCE_EVIDENCE = "t_99625caa"
 REWARD = "handwritten"  # the reference (v1); the other hand-written tags are v2 teachers
 HOLD_STILL = "hold-still"  # primitive_eval.HOLD_STILL
 NO_REWARD = "none"  # primitive_eval.NO_REWARD
@@ -238,6 +245,8 @@ def track_argv(
     )
     if task_id:
         tags["task_id"] = task_id
+    if primitive == "press":
+        tags["force_evidence"] = PRESS_FORCE_EVIDENCE
     wall = train["wall_s"] + ev["wall_s"]
     metrics = dict(ev["tracking"]["metrics"])
     metrics.update(
@@ -268,6 +277,8 @@ def track_argv(
     }
     if store:
         params["checkpoint_store"] = store
+    if primitive == "press":
+        params["force_signal"] = PRESS_FORCE_HELPER
     spec = reward_spec(repo, primitive, reward)
     if spec is not None:
         params["reward_added_to_reference"] = spec
@@ -441,6 +452,12 @@ def main(argv=None) -> int:
         help="log the hold-still baseline of the diagnostic (logs/primitive_holdstill_<p>.log)",
     )
     a = ap.parse_args(argv)
+    if (a.off_axis or a.hold_still) and a.primitive not in OFF_AXIS_PRIMITIVES:
+        print(
+            f"primitive track: refused — the off-axis diagnostic is for {OFF_AXIS_PRIMITIVES} only",
+            file=sys.stderr,
+        )
+        return 2
     if a.off_axis or a.hold_still:
         tag = "holdstill" if a.hold_still else "offaxis"
         log = Path(a.eval_log or REPO / "logs" / f"primitive_{tag}_{a.primitive}.log")

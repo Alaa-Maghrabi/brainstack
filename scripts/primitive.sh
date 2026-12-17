@@ -44,6 +44,10 @@
 #   scripts/primitive.sh train ... --reward handwritten-v2
 #       trains on the v2 hand-written reward (isaaclab/primitive_reward_v2.py) instead of the
 #       reference; score its checkpoint with eval ... --reward handwritten-v2.
+#   --primitive push|press (D41): the unheld-object envs. check = reset + step at the env
+#       count, the parameter / randomisation ranges, invalid resets, a do-nothing rollout
+#       that must not score (PRIMITIVE_CHECK_OK); train / eval as above with the reference
+#       reward only; --off-axis / --hold-still are refused (they measure a held object).
 #
 # Runs from the TREE (isaaclab/, isaac/ and synergy/ bind-mounted read-only): no image
 # rebuild after an edit. Seeds of a test split are refused (exit 2).
@@ -57,14 +61,14 @@ cd "$repo_root"
 IMAGE="${ISAACLAB_IMAGE:-brainstack-isaaclab:latest}"
 NAS_CHECKPOINTS="${NAS_CHECKPOINTS:-/mnt/nas/checkpoints/brainstack}"
 
-usage() { sed -n '2,45p' "$0"; }
+usage() { sed -n '2,49p' "$0"; }
 
 mode="${1:-}"
 [[ $# -gt 0 ]] && shift
 case "$mode" in
     check|train|eval) ;;
     -h|--help) usage; exit 0 ;;
-    *) echo "usage: scripts/primitive.sh check|train|eval --primitive transport|tilt [options] (got '${mode}')" >&2; exit 2 ;;
+    *) echo "usage: scripts/primitive.sh check|train|eval --primitive transport|tilt|push|press [options] (got '${mode}')" >&2; exit 2 ;;
 esac
 
 PRIMITIVE=""
@@ -141,8 +145,13 @@ done
 case "$PRIMITIVE" in
     transport) TASK="Isaac-Synergy-Transport-Franka-v0" ;;
     tilt)      TASK="Isaac-Synergy-Tilt-Franka-v0" ;;
-    *) echo "--primitive must be transport or tilt (got '$PRIMITIVE'); make ... PRIM=transport" >&2; exit 2 ;;
+    push)      TASK="Isaac-Synergy-Push-Franka-v0" ;;
+    press)     TASK="Isaac-Synergy-Press-Franka-v0" ;;
+    *) echo "--primitive must be transport, tilt, push or press (got '$PRIMITIVE'); make ... PRIM=transport" >&2; exit 2 ;;
 esac
+if [[ $PRIMITIVE == push || $PRIMITIVE == press ]] && [[ $OFF_AXIS -eq 1 || $HOLD_STILL -eq 1 ]]; then
+    echo "--off-axis / --hold-still measure a held object: transport and tilt only (got $PRIMITIVE)" >&2; exit 2
+fi
 if [[ -z "$SEED" ]]; then
     if [[ $mode == eval ]]; then SEED=1000000; else SEED=0; fi
 fi

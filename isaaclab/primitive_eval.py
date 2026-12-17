@@ -50,6 +50,11 @@ arm term swapped for the one the Synergy task generator drove until D39 (``syner
 ``select_ik_term(..., "corrected")`` = ``ik_actions.TcpDifferentialIKAction``, Isaac Lab's
 relative mode: the delta is added to the pose MEASURED each step, no held target, D34(b)).
 The built term's class is checked exactly; the summary's ``off_axis_run.arm_term`` names it.
+
+PUSH and PRESS (D41, t_b10c0e5c): the CLI also scores ``Isaac-Synergy-{Push,Press}-Franka-v0``
+checkpoints with the same protocol (``rollout`` scores push against the object's start position
+and press with the env's own press clock). ``--off-axis`` / ``--hold-still`` are refused there:
+they measure the motion of a HELD object.
 """
 
 from __future__ import annotations
@@ -982,6 +987,13 @@ def check_policy_args(args) -> str | None:
     the diagnostic), else why not."""
     if arm_term(args) not in ARM_TERMS:
         return f"--arm-term must be one of {ARM_TERMS}, got {arm_term(args)!r}"
+    if getattr(args, "task", None) in CONTACT_TASKS.values() and (
+        is_hold_still(args) or args.off_axis
+    ):
+        return (
+            "--off-axis / --hold-still measure a held object's motion: transport and tilt only "
+            f"(got {args.task})"
+        )
     if not is_hold_still(args):
         if arm_term(args) != "primitive":
             return "--arm-term generator is for the hold-still baseline only (no policy was trained on it)"
@@ -1162,7 +1174,9 @@ def _parse():
     from isaaclab_tasks.utils import add_launcher_args, setup_preset_cli
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--task", required=True, choices=sorted(TASKS.values()))
+    parser.add_argument(
+        "--task", required=True, choices=sorted({**TASKS, **CONTACT_TASKS}.values())
+    )
     parser.add_argument("--checkpoint", default=None)
     parser.add_argument(
         "--hold-still",

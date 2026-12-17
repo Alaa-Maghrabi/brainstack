@@ -406,8 +406,8 @@ isaaclab.z1.test: ## Offline Z1 + gripper Isaac Lab checks (no GPU): URDF facts,
 isaaclab.z1.reach: ## Z1 + gripper diff-IK reach check (GPU): scripted reach to random TCP targets (2 cm / 10 deg), jaw open/close, limits, collision — ARGS="[--num-envs 32] [--rounds 2] [--seed 0] [--label NAME] [--log --task-id t_x]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/z1_reach.sh $(ARGS)
 
-# Synergy primitive envs (Pilot A): Franka transport / tilt of a held object, task-space action.
-# PRIM=transport|tilt. They run from the TREE (no image rebuild after an edit).
+# Synergy primitive envs (Pilot A): Franka transport / tilt of a held object, push / press of an
+# unheld one (D41), task-space action. PRIM=transport|tilt|push|press. They run from the TREE (no image rebuild after an edit).
 PRIM ?= transport
 
 # Franka IK check: the stock differential-IK term against the corrected one (isaaclab/ik_*.py,
@@ -461,16 +461,16 @@ isaaclab.exec.eval: ## The distilled executor alone on one primitive (GPU), val 
 isaaclab.exec.track: ## Pair the executor's and the teachers' per-episode val files and log ONE MLflow run under synergy/w3/franka-executor (host + scripts/track.sh) — ARGS="--distill <dir>/distill.json --student-transport <json> --student-tilt <json> --teacher-transport <json> --teacher-tilt <json> --wall-s N [--dry-run]"
 	python3 isaaclab/executor_track.py $(ARGS)
 
-isaaclab.prim.check: ## Primitive env check (GPU): object held after the reset (>= 95 %), parameters + DR vary, scripted controller reaches them, released object fails — PRIM=transport|tilt ARGS="[--num-envs 4096] [--seed 0] [--label NAME]"
+isaaclab.prim.check: ## Primitive env check (GPU): object held after the reset (>= 95 %), parameters + DR vary, scripted controller reaches them, released object fails — PRIM=transport|tilt|push|press ARGS="[--num-envs 4096] [--seed 0] [--label NAME]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/primitive.sh check --primitive "$(PRIM)" $(ARGS)
 
-isaaclab.prim.train: ## PPO on a primitive env (GPU), hand-written reference reward (reward=handwritten), log std — PRIM=transport|tilt ARGS="[--num_envs 4096] [--max_iterations 1500] [--seed 42] [--reward handwritten-v2]" (v2 = the reference reward plus one hold term, isaaclab/primitive_reward_v2.py)
+isaaclab.prim.train: ## PPO on a primitive env (GPU), hand-written reference reward (reward=handwritten), log std — PRIM=transport|tilt|push|press ARGS="[--num_envs 4096] [--max_iterations 1500] [--seed 42] [--reward handwritten-v2]" (v2 = the reference reward plus one hold term, isaaclab/primitive_reward_v2.py)
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/primitive.sh train --primitive "$(PRIM)" $(ARGS)
 
-isaaclab.prim.eval: ## Score a primitive checkpoint on val (GPU): seed block 1,000,000, last step before the time-out, Wilson 95% CI — PRIM=transport|tilt ARGS="--checkpoint /checkpoints/isaaclab/runs/.../model_N.pt [--episodes 4096] [--seed 1000000] [--reward handwritten] [--off-axis]"; the hold-still baseline of the off-axis diagnostic (no checkpoint, zero arm action, gripper closed): ARGS="--hold-still"
+isaaclab.prim.eval: ## Score a primitive checkpoint on val (GPU): seed block 1,000,000, last step before the time-out, Wilson 95% CI — PRIM=transport|tilt|push|press ARGS="--checkpoint /checkpoints/isaaclab/runs/.../model_N.pt [--episodes 4096] [--seed 1000000] [--reward handwritten] [--off-axis]"; the hold-still baseline of the off-axis diagnostic (no checkpoint, zero arm action, gripper closed): ARGS="--hold-still"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/primitive.sh eval --primitive "$(PRIM)" $(ARGS)
 
-isaaclab.prim.track: ## Log one finished primitive train + val-eval pair (logs/primitive_{train,eval}_<PRIM>.log) to MLflow synergy/w1/franka-<PRIM>-ref: reward=handwritten, git commit, seed, split, prereg, env steps, GPU-hours, Wilson CI, checkpoint artifacts — PRIM=transport|tilt ARGS="[--task-id t_x] [--store TEXT] [--print]"; a handwritten-v2 teacher goes to franka-<PRIM>-ref-v2; ARGS="--off-axis" / "--hold-still" log a diagnostic run / its hold-still baseline to franka-<PRIM>-offaxis
+isaaclab.prim.track: ## Log one finished primitive train + val-eval pair (logs/primitive_{train,eval}_<PRIM>.log) to MLflow synergy/w1/franka-<PRIM>-ref: reward=handwritten, git commit, seed, split, prereg, env steps, GPU-hours, Wilson CI, checkpoint artifacts — PRIM=transport|tilt|push|press ARGS="[--task-id t_x] [--store TEXT] [--print]"; a handwritten-v2 teacher goes to franka-<PRIM>-ref-v2; ARGS="--off-axis" / "--hold-still" log a diagnostic run / its hold-still baseline to franka-<PRIM>-offaxis
 	@python3 scripts/primitive_track.py --primitive "$(PRIM)" $(ARGS)
 
 isaaclab.prim.limits: ## Check an off-axis summary against the v2 teachers' pass limits (DECISIONS D33; no GPU): PRIMITIVE_LIMITS_PASS / _FAIL per limit, with the reference teacher and the hold-still baseline beside each number — PRIM=transport|tilt ARGS="--summary offaxis_*.json [--baseline offaxis_holdstill_*.json] [--v1 offaxis_*.json]"; the baseline alone against half of each limit: ARGS="--baseline-only --baseline offaxis_holdstill_*.json" (PRIMITIVE_BASELINE_OK / _STOP)

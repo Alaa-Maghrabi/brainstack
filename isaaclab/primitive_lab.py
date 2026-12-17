@@ -243,6 +243,133 @@ def press_band_problems() -> list[str]:
     return problems
 
 
+# ------------------------------------------- the push / press GPU check (t_b10c0e5c)
+# `primitive_check.py` on a contact env: reset at the training env count, settle with zero
+# action, a do-nothing episode. A reset is INVALID when it breaks the env's own start rules:
+# the object held or the post-condition already true at the reset, the object within
+# START_TCP_CLEARANCE of the TCP (xy) or outside its xy box, a press point within
+# PRESS_OBJECT_CLEARANCE of the object, a press force read right after the reset, or the
+# object not resting after the settle steps (ended early, more than REST_Z_TOL off its
+# surface height or moved more than REST_XY_TOL in the table plane under a zero action).
+REST_Z_TOL = 0.01  # m, |object z - (surface top + its half height)| after the settle steps
+REST_XY_TOL = 0.01  # m, object xy movement during the settle steps
+MAX_INVALID_RESET_RATE = 0.02  # the release check's tolerance, applied to invalid resets
+# command components that are constant by design (press: the point's z = the slab's top)
+CONSTANT_PARAMS = {"push": (), "press": (2,)}
+CONTACT_CHECK_INVALID = (
+    "held_at_reset",
+    "success_at_reset",
+    "tcp_too_close",
+    "object_outside_box",
+    "point_too_close",
+    "force_at_reset",
+    "early_during_settle",
+    "not_resting",
+    "moved_during_settle",
+)
+
+
+def contact_param_ranges(primitive: str) -> dict:
+    """The configured range of each command component of a push / press env (name -> (lo, hi)),
+    the bounds `evaluate_contact_check` holds the measured min / max to."""
+    if primitive == "push":
+        return {
+            "dir_x": (-1.0, 1.0),
+            "dir_y": (-1.0, 1.0),
+            "distance": PUSH_DISTANCE_RANGE,
+        }
+    if primitive == "press":
+        f_lo = PRESS_FORCE_MIN_RANGE
+        return {
+            "point_x": PRESS_POINT_RANGES[0],
+            "point_y": PRESS_POINT_RANGES[1],
+            "point_z": (PRESS_SURFACE_TOP, PRESS_SURFACE_TOP),
+            "force_min": f_lo,
+            "force_max": (f_lo[0] + PRESS_BAND_WIDTH_RANGE[0], f_lo[1] + PRESS_BAND_WIDTH_RANGE[1]),
+        }
+    raise KeyError(f"{primitive!r} is not a contact primitive {sorted(CONTACT_TASKS)}")
+
+
+def evaluate_contact_check(
+    stats: dict,
+    max_invalid: float = MAX_INVALID_RESET_RATE,
+    max_do_nothing: float = MAX_RELEASE_RATE,
+    range_tol: float = 1e-4,
+) -> list[str]:
+    """Failed criteria of a push / press `primitive_check.py` run (empty = pass). Keys: device,
+    num_envs, primitive, action_dim, arm_action, ik_relative, gripper_action, reward_tag,
+    finite, param_names, param_std, param_min, param_max, param_unique, size_std, start_std,
+    mass_std, friction_std (+ surface_friction_std for press), invalid (name -> count),
+    invalid_any, do_nothing_successes, steps (env steps taken)."""
+    problems = []
+    n = int(stats.get("num_envs") or 0)
+    primitive = stats.get("primitive")
+    if primitive not in CONTACT_TASKS:
+        return [f"primitive {primitive!r} is not push or press"]
+    if not str(stats.get("device", "")).startswith("cuda"):
+        problems.append(f"env device {stats.get('device')!r} is not a GPU")
+    if n <= 0:
+        return problems + ["no envs"]
+    if stats.get("action_dim") != ACTION_DIM:
+        problems.append(f"action dim {stats.get('action_dim')}, expected {ACTION_DIM}")
+    if "DeltaPose" not in str(stats.get("arm_action")):
+        problems.append(f"arm action {stats.get('arm_action')!r} is not the held-target delta pose")
+    if stats.get("ik_relative") is not True:
+        problems.append("the IK controller is not in relative (delta-pose) mode")
+    if "Gripper" not in str(stats.get("gripper_action")):
+        problems.append(f"gripper action {stats.get('gripper_action')!r} is not the [0, 1] command")
+    if stats.get("reward_tag") != REWARD_TAG:
+        problems.append(f"reward tag {stats.get('reward_tag')!r}, expected {REWARD_TAG!r}")
+    if not stats.get("finite", False):
+        problems.append("non-finite observation or reward")
+    if not stats.get("steps"):
+        problems.append("no env step was taken")
+    names = list(stats.get("param_names") or [])
+    ranges = contact_param_ranges(primitive)
+    if names != list(ranges):
+        problems.append(f"command components {names}, expected {list(ranges)}")
+    else:
+        std, lo, hi = (stats.get(k) or [] for k in ("param_std", "param_min", "param_max"))
+        if not (len(std) == len(lo) == len(hi) == len(names)):
+            problems.append("param_std / param_min / param_max do not match the command components")
+        else:
+            for i, name in enumerate(names):
+                r_lo, r_hi = ranges[name]
+                if i not in CONSTANT_PARAMS[primitive] and std[i] <= 1e-4:
+                    problems.append(f"command {name} does not vary across envs (std {std[i]})")
+                if lo[i] < r_lo - range_tol or hi[i] > r_hi + range_tol:
+                    problems.append(
+                        f"command {name} spans {lo[i]}..{hi[i]}, outside {r_lo}..{r_hi}"
+                    )
+    for key in ("size_std", "start_std"):
+        v = stats.get(key)
+        if not v or min(v) <= 1e-4:
+            problems.append(f"{key} {v}: a component does not vary across envs")
+    friction = ("mass_std", "friction_std") + (
+        ("surface_friction_std",) if primitive == "press" else ()
+    )
+    for key in friction:
+        v = stats.get(key)
+        if v is None or v <= 1e-4:
+            problems.append(f"{key} {v}: does not vary across envs")
+    if n >= 16 and (stats.get("param_unique") or 0) < n // 2:
+        problems.append(f"only {stats.get('param_unique')} distinct parameter draws in {n} envs")
+    invalid = stats.get("invalid") or {}
+    missing = [k for k in CONTACT_CHECK_INVALID if k not in invalid]
+    if missing:
+        problems.append(f"invalid-reset counts missing: {missing}")
+    for key in ("held_at_reset", "success_at_reset"):
+        if invalid.get(key):
+            problems.append(f"{key} {invalid[key]}/{n}: must be 0")
+    v = stats.get("invalid_any")
+    if v is None or v / n > max_invalid:
+        problems.append(f"invalid resets {v}/{n} > {max_invalid}")
+    v = stats.get("do_nothing_successes")
+    if v is None or v / n > max_do_nothing:
+        problems.append(f"a do-nothing episode scored {v}/{n} > {max_do_nothing}")
+    return problems
+
+
 def evaluate_check(
     stats: dict,
     min_held: float = MIN_HELD_RATE,
