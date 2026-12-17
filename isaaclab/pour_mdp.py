@@ -41,7 +41,7 @@ from isaaclab.utils.math import (  # noqa: E402
 
 import pour_lab  # noqa: E402
 import primitive_lab as lab  # noqa: E402
-from primitive_mdp import fresh_link_poses  # noqa: E402
+from primitive_mdp import fresh_link_poses, lead_compensated_delta  # noqa: E402
 
 
 def _t(x):
@@ -383,7 +383,9 @@ def tcp_action(
 ) -> torch.Tensor:
     """(N, 7) RAW actions of a proportional task-space controller towards the env-local TCP
     pose (`tcp_pos` (N, 3), `tcp_quat` (N, 4)): the pose error, capped, through the env's own
-    delta-pose action. Not a policy: the scene check tracks its scripted reference with it."""
+    delta-pose action. Not a policy: the scene check tracks its scripted reference with it.
+    The step is taken from the MEASURED pose (`lead_compensated_delta`): added to the held
+    target of D34 as it is, the error would integrate and the arm overshoot."""
     ee = env.scene["ee_frame"]
     pos = _t(ee.data.target_pos_w)[:, 0, :] - _t(env.scene.env_origins)
     quat = _t(ee.data.target_quat_w)[:, 0, :]
@@ -394,6 +396,11 @@ def tcp_action(
     drot = drot * torch.clamp(
         max_drot / torch.clamp(torch.linalg.norm(drot, dim=-1, keepdim=True), min=1e-9), max=1.0
     )
+    arm = env.action_manager.get_term("arm_action")
+    held = arm.hold_state()
+    delta = lead_compensated_delta(
+        torch.cat([dpos, drot], dim=-1), held["pos"], held["quat"], pos, quat, held["anchor"]
+    )
     scale = torch.tensor(lab.ARM_ACTION_SCALE, device=env.device, dtype=torch.float32)
     grip = torch.full((env.num_envs, 1), float(gripper), device=env.device)
-    return torch.cat([torch.cat([dpos, drot], dim=-1) / scale, grip], dim=-1)
+    return torch.cat([delta / scale, grip], dim=-1)

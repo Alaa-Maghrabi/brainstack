@@ -1046,6 +1046,32 @@ class EnvConfig(unittest.TestCase):
         self.assertEqual(list(spec.kwargs), ["env_cfg_entry_point"])
 
 
+@unittest.skipUnless(HAVE_ISAACLAB and HAVE_TORCH, "needs Isaac Lab + torch (runs in the image)")
+class SettleInTheEnvTerms(unittest.TestCase):
+    """`wipe_mdp.settle_start_state`, the function the arm runner calls, on the fake env."""
+
+    def test_it_switches_holds_still_one_step_and_resets(self):
+        import types
+
+        import wipe_mdp
+
+        env = FakeWipeEnv()
+        env.num_envs, env.device = 2, "cpu"
+        env.cfg = types.SimpleNamespace(variant=P.name)
+        seen = []
+        fake_step = env.step
+        env.step = lambda action: (seen.append(action.clone()), fake_step(action[0].numpy()))
+        target = start(1)
+        wipe_mdp.settle_start_state(env, target)
+        self.assertIs(env.wipe_start, target)
+        self.assertEqual(env.calls, ["reset", "step", "reset"])
+        self.assertTrue(torch.equal(seen[0], torch.tensor([[0.0] * 6 + [1.0]] * 2)))
+        env.calls.clear()
+        wipe_mdp.settle_start_state(env)  # the process's first reset: the env's own state
+        self.assertIs(env.wipe_start, target)
+        self.assertEqual(env.calls, ["reset", "step", "reset"])
+
+
 if __name__ == "__main__":
     if REQUIRE_ISAACLAB and not (HAVE_ISAACLAB and HAVE_TORCH):
         print("wipe offline: FAIL — --require-isaaclab but isaaclab / torch is not importable")

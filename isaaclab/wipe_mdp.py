@@ -29,9 +29,9 @@ import torch  # noqa: E402
 from isaaclab.utils.math import subtract_frame_transforms  # noqa: E402
 
 import force  # noqa: E402
-import primitive_lab as lab  # noqa: E402
 import wipe_lab  # noqa: E402
 from pour_mdp import _joint_ids, _t, tcp_action, tcp_pose_at  # noqa: E402, F401  (robot-only helpers)
+from primitive_mdp import hold_action  # noqa: E402
 
 
 # -------------------------------------------------------------------- state
@@ -190,13 +190,6 @@ def set_start_state(env, state: wipe_lab.WipeStartState) -> None:
     if state.path_length < wipe_lab.MIN_PATH_LENGTH - 1e-9:
         raise wipe_lab.WipeConfigError(f"start state {state.id}: path below 20 cm")
     env.wipe_start = state
-
-
-def hold_action(env) -> torch.Tensor:
-    """(N, 7) zero delta pose, gripper closed: the arm holds still."""
-    a = torch.zeros(env.num_envs, lab.ACTION_DIM, device=env.device)
-    a[:, 6] = 1.0
-    return a
 
 
 def settle_start_state(env, state: wipe_lab.WipeStartState | None = None, measure: bool = False):

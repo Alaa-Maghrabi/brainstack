@@ -1096,6 +1096,99 @@ class EnvConfig(unittest.TestCase):
         self.assertEqual(list(spec.kwargs), ["env_cfg_entry_point"])
 
 
+@unittest.skipUnless(HAVE_ISAACLAB and HAVE_TORCH, "needs Isaac Lab + torch (runs in the image)")
+class ScriptedControllerOnTheHeldTarget(unittest.TestCase):
+    """`pour_mdp.tcp_action` (pour and wipe checks) through the real `TcpDeltaPoseAction` and
+    Isaac Lab's own controller, on an arm that covers 30 % of the way to its target per step."""
+
+    ORIGIN = np.array([2.5, -5.0, 0.0])
+
+    def setUp(self):
+        import types
+
+        import pour_mdp
+        from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
+        from primitive_mdp import TcpDeltaPoseAction
+
+        self.mdp = pour_mdp
+        term = TcpDeltaPoseAction.__new__(TcpDeltaPoseAction)  # no simulator behind it
+        term._raw_actions, term._processed_actions = torch.zeros(1, 6), torch.zeros(1, 6)
+        term._scale = torch.tensor(lab.ARM_ACTION_SCALE)
+        term._max_delta = torch.tensor(lab.ARM_MAX_DELTA).expand(1, 6)
+        cfg = DifferentialIKControllerCfg(
+            command_type="pose", use_relative_mode=True, ik_method="dls"
+        )
+        term._ik_controller = DifferentialIKController(cfg, 1, "cpu")
+        term._init_hold(1, "cpu")
+        self.pos, self.quat = np.array([0.45, 0.0, 0.30]), np.array(TCP_DOWN)
+
+        def f32(x):
+            return torch.tensor(x, dtype=torch.float32)[None]
+
+        term._fresh_frame_pose = lambda: (f32(self.pos), f32(self.quat))
+        self.term, data = term, types.SimpleNamespace()
+        self.env = types.SimpleNamespace(
+            num_envs=1,
+            device="cpu",
+            action_manager=types.SimpleNamespace(get_term=lambda name: term),
+            scene=types.SimpleNamespace(env_origins=f32(self.ORIGIN)),
+        )
+        scene = {"ee_frame": types.SimpleNamespace(data=data)}
+        self.env.scene = type("Scene", (dict,), {"env_origins": f32(self.ORIGIN)})(scene)
+
+        def measure():
+            data.target_pos_w = f32(self.pos + self.ORIGIN)[:, None]
+            data.target_quat_w = f32(self.quat)[:, None]
+
+        self.measure = measure
+
+    def step(self, goal_pos, goal_quat):
+        self.measure()
+        action = self.mdp.tcp_action(
+            self.env,
+            torch.tensor(goal_pos, dtype=torch.float32)[None],
+            torch.tensor(goal_quat, dtype=torch.float32)[None],
+            lab.SCRIPT_MAX_DPOS,
+            lab.SCRIPT_MAX_DROT,
+        )
+        self.assertEqual(float(action[0, 6]), 1.0)
+        self.term.process_actions(action[:, :6])
+        held = self.term.hold_state()
+        target, turn = held["pos"][0].double().numpy(), held["quat"][0].double().numpy()
+        left = primitives.quat_mul(turn, self.quat * np.array([-1.0, -1.0, -1.0, 1.0]))
+        left = left if left[3] >= 0 else -left
+        angle = 2 * math.atan2(np.linalg.norm(left[:3]), left[3])
+        rotvec = left[:3] / max(np.linalg.norm(left[:3]), 1e-12) * angle
+        self.pos = self.pos + 0.3 * (target - self.pos)
+        self.quat = primitives.quat_mul(primitives.quat_from_rotvec(0.3 * rotvec), self.quat)
+        return target
+
+    def test_it_reaches_the_goal_without_overshoot(self):
+        start_pos = self.pos.copy()
+        goal = start_pos + np.array([0.02, 0.0, -0.04])
+        goal_quat = primitives.quat_mul(
+            primitives.quat_from_rotvec(np.array([0.0, 0.2, 0.0])), np.array(TCP_DOWN)
+        )
+        lowest, furthest = 1.0, -1.0
+        for _ in range(200):
+            target = self.step(goal, goal_quat)
+            lowest, furthest = min(lowest, self.pos[2]), max(furthest, self.pos[0])
+            # the held target never winds up past the goal
+            self.assertGreater(target[2], goal[2] - 1e-4)
+        self.assertGreater(lowest, goal[2] - 1e-4)  # a press 1 mm too deep is newtons
+        self.assertLess(furthest, goal[0] + 1e-4)
+        np.testing.assert_allclose(self.pos, goal, atol=1e-4)
+        self.assertGreater(abs(float(self.quat @ goal_quat)), 1 - 1e-6)
+
+    def test_a_step_is_the_measured_pose_plus_the_capped_error(self):
+        far = self.pos + np.array([0.30, 0.0, 0.0])
+        self.step(far, TCP_DOWN)
+        for _ in range(5):
+            measured = self.pos.copy()
+            target = self.step(far, TCP_DOWN)
+            np.testing.assert_allclose(target - measured, [lab.SCRIPT_MAX_DPOS, 0, 0], atol=1e-5)
+
+
 if __name__ == "__main__":
     if REQUIRE_ISAACLAB and not (HAVE_ISAACLAB and HAVE_TORCH):
         print("pour offline: FAIL — --require-isaaclab but isaaclab / torch is not importable")
