@@ -19,7 +19,8 @@ under the column names of PLAN.md 4.9 (`synergy/schema.py`):
     `arrays()` passes `schema.validate_episode_arrays`.
 
 `state` is a dict of per-env rows in ONE frame (`primitive_eval.STATE_KEYS`; press also reads
-`normal_force`, (N,) newtons from `force.normal_force`); `plan` is
+`normal_force`, (N,) newtons from the task's `force.PressForceSource`: the fingertips for wipe
+and the press env, the held stamp for T7); `plan` is
 `{primitive: {param name: value}}` with `primitives.PARAMS` names; `refs` holds what a checker
 measures from:
 

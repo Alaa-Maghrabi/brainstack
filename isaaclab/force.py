@@ -39,6 +39,8 @@ Limits of the sensor that decide where it must sit (isaaclab/README.md "Contact 
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 GRAVITY = 9.81  # m/s^2, Isaac Lab's default; the check reads the sim's own value
 
 # ---------------------------------------------------------------- the check scene
@@ -312,6 +314,43 @@ def normal_force_obs(
 ):
     """(N, 1): `normal_force` as an Isaac Lab observation / reward-state term."""
     return normal_force(env, surface_normal, sensor_names, reduce)[:, None]
+
+
+# --------------------------------------------------------------------------- #
+# the press force of a task: ONE interface for every press post-condition (DECISIONS D46)
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class PressForceSource:
+    """Where a task's press force comes from. The press post-condition (`postcond` "press",
+    `primitive_eval.press_success`) reads `state["normal_force"]`, (N,) newtons along the
+    surface's outward normal, and does not know which body carries the load. A task whose
+    press goes through a held tool names that tool's sensor here and calls `fill`:
+
+        state = force.HELD_STAMP_FORCE.fill(state, env)     # normal_force + force_source
+
+    Rules: the sensor sits on the body that TOUCHES the surface and is filtered against the
+    surface (`require_filtered` is always on), so what the fingers do to the tool is never
+    counted; a new source needs a known-load check before a success reads it. The host-side
+    twin is `synergy.primitives.SimState.press_force`."""
+
+    name: str
+    sensor_names: tuple[str, ...]
+    surface_normal: tuple[float, float, float] = SURFACE_NORMAL
+    reduce: str = "last"
+
+    def read(self, env):
+        """(N,) newtons; 0 for an env reset and not stepped since (`just_reset`)."""
+        return normal_force(
+            env, self.surface_normal, self.sensor_names, self.reduce, require_filtered=True
+        )
+
+    def fill(self, state: dict, env) -> dict:
+        """`state` with `normal_force` read from this source and `force_source` = its name."""
+        return {**state, "normal_force": self.read(env), "force_source": self.name}
+
+
+FINGERTIP_FORCE = PressForceSource("fingertips", PRESS_SENSORS)  # press env, wipe (D23)
+HELD_STAMP_FORCE = PressForceSource("held_stamp", ("contact_stamp",))  # T7 (stamp_*.py)
 
 
 # --------------------------------------------------------------------------- #

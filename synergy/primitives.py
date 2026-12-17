@@ -90,7 +90,10 @@ class SimState:
     """One privileged-state snapshot, world frame, taken after a control step.
 
     ``contact_force`` is the net contact force on the fingertips (N, world frame);
-    the press checker reads its +z component (the table normal).
+    the press checker reads its +z component (the table normal), UNLESS ``press_force`` is
+    set: the normal force (N) on the pressed surface where the load goes through a held tool
+    (T7's stamp), from that task's ``isaaclab/force.PressForceSource``. The grip of the
+    fingers on the tool is in ``contact_force`` and must not count as a press.
     """
 
     t: float
@@ -106,6 +109,7 @@ class SimState:
     joint_vel: np.ndarray = field(default_factory=lambda: np.zeros(9))
     table_z: float = 0.0               # table surface height, world frame
     object_width: float = 0.048        # m, object extent across the fingers (DexCube @0.8)
+    press_force: float | None = None   # N, load through a held tool (None: fingertips press)
 
 
 def held(s: SimState) -> bool:
@@ -300,7 +304,8 @@ class Push(Checker):
 
 
 class Press(Checker):
-    """Normal force (+z, the table normal) on the fingertips inside
+    """Normal force (+z, the table normal) on the fingertips, or through the held tool
+    (``SimState.press_force``), inside
     ``[force_min, force_max]`` continuously for >= 0.5 s. The surface point is the
     expert's target; the §4.3 post-condition is the force band only."""
 
@@ -315,7 +320,7 @@ class Press(Checker):
         self.in_band_since = None
 
     def normal_force(self, s) -> float:
-        return float(s.contact_force[2])
+        return float(s.contact_force[2] if s.press_force is None else s.press_force)
 
     def _check(self, s):
         f = self.normal_force(s)
