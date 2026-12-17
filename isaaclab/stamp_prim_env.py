@@ -120,20 +120,40 @@ class PressRewardsCfg:
     )
 
 
+@configclass
+class PressRewardsV2Cfg:
+    """Hand-written, `reward=handwritten-stamp-v2` (D49, D19). `stamp-v1` let the policy lay the
+    stamp on its side and chatter at the band's edges. Every task term is now scaled by how upright
+    the stamp still is, and the force is also drawn to the middle of the band. No term is negative
+    but the two small motion costs, so letting go of the stamp never pays."""
+
+    holding = _rew("holding", 1.0)
+    upright = _rew("upright", 2.0)
+    approach = _rew("upright_approach", 1.0, std=0.10)
+    approach_fine = _rew("upright_approach", 1.0, std=0.02)
+    band = _rew("upright_band", 4.0, std=5.0)
+    band_fine = _rew("upright_band", 4.0, std=1.0)
+    band_centre = _rew("upright_band_centre", 2.0, std=2.0)
+    post_condition = _rew("upright_post_condition", 4.0)
+    action_rate = RewTerm(func="primitive_mdp:arm_action_rate_l2", weight=-1.0e-3)
+    joint_vel = RewTerm(
+        func=mdp.joint_vel_l2, weight=-1.0e-4, params={"asset_cfg": SceneEntityCfg("robot")}
+    )
+
+
 # Tilt: the terms and weights of the kept tilt teacher (`handwritten-v2b`, D35), unchanged.
 REWARD_CFGS = {
-    "press": {"handwritten-stamp-v1": PressRewardsCfg},
+    "press": {"handwritten-stamp-v1": PressRewardsCfg, "handwritten-stamp-v2": PressRewardsV2Cfg},
     "tilt": {"handwritten-stamp-v1": primitive_envs.TiltRewardsV2bCfg},
 }
-_reward_tag = plab.REWARD_TAGS[0]
+_reward_tag = {p: tags[0] for p, tags in plab.REWARD_TAGS.items()}
 
 
-def select_reward(tag: str) -> None:
-    """The hand-written reward of the env configs built AFTER this call."""
-    global _reward_tag
-    if tag not in plab.REWARD_TAGS:
-        raise KeyError(f"no hand-written stamp reward {tag!r}; one of {plab.REWARD_TAGS}")
-    _reward_tag = tag
+def select_reward(primitive: str, tag: str) -> None:
+    """The hand-written reward of the primitive's env configs built AFTER this call."""
+    if tag not in plab.REWARD_TAGS[primitive]:
+        raise KeyError(f"no {primitive} reward {tag!r}; one of {plab.REWARD_TAGS[primitive]}")
+    _reward_tag[primitive] = tag
 
 
 @configclass
@@ -141,7 +161,7 @@ class StampPrimEnvCfg(stamp_env.StampEnvCfg):
     """Abstract: a subclass sets `primitive`, the observation and the reward."""
 
     primitive: str = MISSING
-    reward_tag: str = plab.REWARD_TAGS[0]
+    reward_tag: str = MISSING
     bank_size: int = plab.TRAIN_BANK
     """0: env i is the episode of seed `first_seed + i`; else a random one of this many seeds."""
 
@@ -156,6 +176,8 @@ class StampPrimEnvCfg(stamp_env.StampEnvCfg):
         for name in UNUSED_SENSORS:
             setattr(self.scene, name, None)
         self.episode_length_s = lab.EPISODE_S
+        # a buffer size, not physics: 4096 envs overflowed the scene's 16 * 1024 by 1 to 6 pairs
+        self.sim.physics.gpu_total_aggregate_pairs_capacity = 64 * 1024
         self.commands = CommandsCfg()
         self.events = EventsCfg()
         self.terminations = TerminationsCfg()
@@ -164,23 +186,25 @@ class StampPrimEnvCfg(stamp_env.StampEnvCfg):
 @configclass
 class StampPressEnvCfg(StampPrimEnvCfg):
     primitive: str = "press"
+    reward_tag: str = plab.REWARD_TAGS["press"][0]
 
     def __post_init__(self):
         super().__post_init__()
         self.observations = PressObservationsCfg()
-        self.reward_tag = _reward_tag
-        self.rewards = REWARD_CFGS["press"][_reward_tag]()
+        self.reward_tag = _reward_tag["press"]
+        self.rewards = REWARD_CFGS["press"][self.reward_tag]()
 
 
 @configclass
 class StampTiltEnvCfg(StampPrimEnvCfg):
     primitive: str = "tilt"
+    reward_tag: str = plab.REWARD_TAGS["tilt"][0]
 
     def __post_init__(self):
         super().__post_init__()
         self.observations = TiltObservationsCfg()
-        self.reward_tag = _reward_tag
-        self.rewards = REWARD_CFGS["tilt"][_reward_tag]()
+        self.reward_tag = _reward_tag["tilt"]
+        self.rewards = REWARD_CFGS["tilt"][self.reward_tag]()
 
 
 def score_cfg(env_cfg, first_seed: int, episodes: int):

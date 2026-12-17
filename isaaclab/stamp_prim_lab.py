@@ -35,7 +35,11 @@ TASKS = {
     "tilt": "Isaac-Synergy-StampTilt-Franka-v0",
 }
 MIXED = "mixed"  # data collection: the even envs press, the odd ones tilt, each alone
-REWARD_TAGS = ("handwritten-stamp-v1",)  # D49(e), D19: never Eureka or H3 evidence
+# D49(e), D19: hand-written, never Eureka or H3 evidence. The first tag is the default.
+REWARD_TAGS = {
+    "press": ("handwritten-stamp-v1", "handwritten-stamp-v2"),
+    "tilt": ("handwritten-stamp-v1",),
+}
 
 # The existing teachers of D49(c), trained without a stamp (isaaclab/README.md's sha256 rows).
 ZERO_SHOT_SHA256 = {

@@ -25,6 +25,10 @@ from synergy import splits  # noqa: E402
 TRAIN_SEED = 42
 
 
+def primitive_of(task: str) -> str:
+    return next(p for p, t in plab.TASKS.items() if t == task)
+
+
 def check_argv(argv: list[str]) -> str | None:
     """None when the run may start, else why not."""
     task = cli_value(argv, "--task")
@@ -38,8 +42,9 @@ def check_argv(argv: list[str]) -> str | None:
     if split != "train":
         return f"--seed {seed} belongs to {split!r}: training uses the train block"
     reward = cli_value(argv, "--reward")
-    if reward is not None and reward not in plab.REWARD_TAGS:
-        return f"--reward must be one of {list(plab.REWARD_TAGS)}, got {reward!r}"
+    tags = plab.REWARD_TAGS[primitive_of(task)]
+    if reward is not None and reward not in tags:
+        return f"--reward must be one of {list(tags)}, got {reward!r}"
     return None
 
 
@@ -48,11 +53,12 @@ def main() -> int:
     if problem:
         print(f"STAMP_PRIM_TRAIN_FAIL: {problem}", flush=True)
         return 2
-    reward = cli_value(sys.argv[1:], "--reward") or plab.REWARD_TAGS[0]
+    primitive = primitive_of(cli_value(sys.argv[1:], "--task"))
+    reward = cli_value(sys.argv[1:], "--reward") or plab.REWARD_TAGS[primitive][0]
     sys.argv[1:] = strip_flag(sys.argv[1:], "--reward")
     import stamp_prim_env  # registers the gym ids before upstream resolves --task
 
-    stamp_prim_env.select_reward(reward)
+    stamp_prim_env.select_reward(primitive, reward)
     print(f"STAMP_PRIM_TRAIN: reward={reward} task={cli_value(sys.argv, '--task')}", flush=True)
     sys.path.insert(0, str(UPSTREAM.parent))  # upstream imports its sibling cli_args.py
     sys.argv[0] = str(UPSTREAM)

@@ -270,3 +270,31 @@ def stamp_rotation(env, std: float) -> torch.Tensor:
     """tanh(|stamp rotation since the start| / std): a press is not a tilt."""
     rv = primitive_eval.tilt_rotvec(stamp_mdp.sim_state(env), term_of(env).ref_obj_quat_w)
     return torch.tanh(torch.linalg.norm(rv, dim=-1) / std)
+
+
+# `stamp-v2` (D49): the same terms, worth less the more the stamp has turned since the start
+def upright(env) -> torch.Tensor:
+    """While held: 1 for a stamp that has not turned, falling on a wide (1 rad, so that a stamp
+    lying on its side still has a slope back) and a fine scale (0.25 rad)."""
+    rv = primitive_eval.tilt_rotvec(stamp_mdp.sim_state(env), term_of(env).ref_obj_quat_w)
+    turn = torch.linalg.norm(rv, dim=-1)
+    return holding(env) * (1 - 0.5 * torch.tanh(turn) - 0.5 * torch.tanh(turn / 0.25))
+
+
+def upright_approach(env, std: float) -> torch.Tensor:
+    return upright(env) * foot_approach(env, std)
+
+
+def upright_band(env, std: float) -> torch.Tensor:
+    return upright(env) * press_band(env, std)
+
+
+def upright_band_centre(env, std: float) -> torch.Tensor:
+    """While the held stamp touches: 1 - tanh(|force - middle of the band| / std)."""
+    f, cmd = prim_state(env)["normal_force"], term_of(env).press_cmd
+    off = torch.abs(f - 0.5 * (cmd[:, 3] + cmd[:, 4]))
+    return upright(env) * (f > force.CONTACT_THRESHOLD).float() * (1 - torch.tanh(off / std))
+
+
+def upright_post_condition(env) -> torch.Tensor:
+    return upright(env) * post_condition(env)

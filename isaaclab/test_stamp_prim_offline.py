@@ -321,6 +321,27 @@ class TermsTest(unittest.TestCase):
                 ok = term.success_now(pmdp.prim_state(env))
             self.assertEqual(ok.tolist(), term.is_tilt.tolist())
 
+    def test_v2_pays_for_an_upright_stamp_in_the_middle_of_the_band(self):
+        from isaaclab.utils.math import quat_from_angle_axis, quat_mul
+
+        env, term, state, pmdp, patch = _env("press")
+        term._resample_command(torch.arange(4))
+        lo, hi = term.press_cmd[:, 3], term.press_cmd[:, 4]
+        state["normal_force"] = torch.stack([(lo + hi)[0] / 2, lo[1], (lo + hi)[2] / 2, 0 * lo[3]])
+        turn = torch.tensor([0.0, 0.0, 1.7, 0.0])
+        axis = torch.tensor([[1.0, 0.0, 0.0]]).repeat(4, 1)
+        state["obj_quat"] = quat_mul(quat_from_angle_axis(turn, axis), term.ref_obj_quat_w)
+        with patch:
+            up, centre = pmdp.upright(env), pmdp.upright_band_centre(env, 2.0)
+            self.assertAlmostEqual(float(up[0]), 1.0, places=3)
+            self.assertLess(float(up[2]), 0.05)
+            self.assertAlmostEqual(float(centre[0]), 1.0, places=3)
+            self.assertLess(float(centre[1]), 0.5)  # at the edge
+            self.assertEqual(float(centre[3]), 0.0)  # no contact
+            self.assertLess(float(pmdp.upright_band(env, 5.0)[2]), 0.05)
+            state["ee_pos"][0, 2] += 0.2  # let go
+            self.assertEqual(float(pmdp.upright(env)[0]), 0.0)
+
     def test_the_foot_is_below_the_hand(self):
         env, term, state, pmdp, _ = _env("press", 2)
         foot = pmdp.foot_w(env)
@@ -362,7 +383,9 @@ class ConfigTest(unittest.TestCase):
 
         tree = ast.parse((HERE / "stamp_prim_mdp.py").read_text())
         have = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
-        for cfg in (pe.StampPressEnvCfg(), pe.StampTiltEnvCfg()):
+        v2 = pe.StampPressEnvCfg()
+        v2.rewards = pe.PressRewardsV2Cfg()
+        for cfg in (pe.StampPressEnvCfg(), pe.StampTiltEnvCfg(), v2):
             found = []
 
             def walk(x):
@@ -388,7 +411,15 @@ class ConfigTest(unittest.TestCase):
         cfg = pe.collect_cfg(pe.StampTiltEnvCfg(), 32, 0)
         self.assertEqual((cfg.primitive, cfg.terminations.object_released), (plab.MIXED, None))
         with self.assertRaises(KeyError):
-            pe.select_reward("eureka")
+            pe.select_reward("press", "eureka")
+        with self.assertRaises(KeyError):
+            pe.select_reward("tilt", "handwritten-stamp-v2")
+        try:
+            pe.select_reward("press", "handwritten-stamp-v2")
+            self.assertIsInstance(pe.StampPressEnvCfg().rewards, pe.PressRewardsV2Cfg)
+            self.assertEqual(pe.StampTiltEnvCfg().reward_tag, "handwritten-stamp-v1")
+        finally:
+            pe.select_reward("press", "handwritten-stamp-v1")
 
 
 class _Scene:
