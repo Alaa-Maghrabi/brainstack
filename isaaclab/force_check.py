@@ -106,6 +106,37 @@ def _t(x):
     return x.torch if hasattr(x, "torch") else x
 
 
+def press_action(env, goal_pos, goal_quat, cap: float, dz=None):
+    """Raw (N, 7) action of a proportional task-space controller towards the env-local TCP pose
+    (`goal_pos` (N, 3), `goal_quat` (N, 4)), gripper closed; `dz` (N,) overrides the z offset.
+    The step is taken from the MEASURED pose (`lead_compensated_delta`, as `pour_mdp.tcp_action`
+    since D44): added to the held target of D34 as it is, the error would integrate and the arm
+    would press ever deeper."""
+    import torch
+    from isaaclab.utils.math import compute_pose_error
+
+    import primitive_lab as lab
+    from primitive_mdp import lead_compensated_delta
+
+    ee = env.scene["ee_frame"]
+    pos = _t(ee.data.target_pos_w)[:, 0, :] - _t(env.scene.env_origins)
+    quat = _t(ee.data.target_quat_w)[:, 0, :]
+    dpos, drot = compute_pose_error(pos, quat, goal_pos, goal_quat)
+    dpos = dpos * torch.clamp(
+        cap / torch.clamp(torch.linalg.norm(dpos, dim=-1, keepdim=True), min=1e-9), max=1.0
+    )
+    drot = torch.clamp(drot, -MAX_DROT, MAX_DROT)
+    if dz is not None:
+        dpos[:, 2] = dz
+    held = env.action_manager.get_term("arm_action").hold_state()
+    delta = lead_compensated_delta(
+        torch.cat([dpos, drot], dim=-1), held["pos"], held["quat"], pos, quat, held["anchor"]
+    )
+    scale = torch.tensor(lab.ARM_ACTION_SCALE, device=env.device, dtype=torch.float32)
+    grip = torch.ones(env.num_envs, 1, device=env.device)
+    return torch.cat([delta / scale, grip], dim=-1)
+
+
 def _agg(values, digits: int = 4) -> dict:
     import numpy as np
 
@@ -121,7 +152,6 @@ def _run(env_cfg, args, t0: float) -> int:
     import numpy as np
     import torch
     from isaaclab.envs import ManagerBasedRLEnv
-    from isaaclab.utils.math import compute_pose_error
 
     import primitive_lab as lab
 
@@ -141,7 +171,6 @@ def _run(env_cfg, args, t0: float) -> int:
     gravity = abs(float(env_cfg.sim.gravity[2]))
     w_env = round(force.WINDOW_S / env_dt)
     w_phys = w_env * decim
-    scale = torch.tensor(lab.ARM_ACTION_SCALE, device=dev, dtype=torch.float32)
     down = torch.tensor(TOOL_DOWN_XYZW, device=dev, dtype=torch.float32).expand(n, 4)
     press_xy = torch.tensor(force.PRESS_XY, device=dev, dtype=torch.float32)
     finger_names = list(sensors["contact_fingers_net"].body_names)
@@ -151,19 +180,9 @@ def _run(env_cfg, args, t0: float) -> int:
         return _t(ee.data.target_pos_w)[:, 0, :] - origins, _t(ee.data.target_quat_w)[:, 0, :]
 
     def action(target_z, cap: float, dz=None):
-        """Raw (N, 7) action of a proportional task-space controller: TCP over the press
-        point at `target_z`, tool down, gripper closed. `dz` overrides the z offset."""
-        pos, quat = tcp()
+        """`press_action` with the TCP over the press point at `target_z`, tool down."""
         target = torch.cat([press_xy.expand(n, 2), target_z[:, None]], dim=-1)
-        dpos, drot = compute_pose_error(pos, quat, target, down)
-        dpos = dpos * torch.clamp(
-            cap / torch.clamp(torch.linalg.norm(dpos, dim=-1, keepdim=True), min=1e-9), max=1.0
-        )
-        drot = torch.clamp(drot, -MAX_DROT, MAX_DROT)
-        if dz is not None:
-            dpos[:, 2] = dz
-        grip = torch.ones(n, 1, device=dev)
-        return torch.cat([torch.cat([dpos, drot], dim=-1) / scale, grip], dim=-1)
+        return press_action(env, target, down, cap, dz)
 
     def hist(name: str):
         """(N, T, 3) force on the sensor's bodies, OLDEST physics step first."""

@@ -23,6 +23,8 @@ In-image half (torch, Isaac Lab config classes, no Kit):
   * the same `normal_force` cases on torch tensors
   * `force_env.ForceCheckEnvCfg`: the sensors of `SENSOR_LAYOUT`, history = decimation, no
     lazy sensor update, contact reporting on the robot, a kinematic plate, the task-space action
+  * the check's scripted controller through the real held-target action term: it reaches the
+    goal without winding the target up, and `dz` is an offset from the measured height
 """
 
 from __future__ import annotations
@@ -727,6 +729,79 @@ class SceneConfig(unittest.TestCase):
             self.cfg.actions.gripper_action.class_type, "primitive_mdp:GripperCommandAction"
         )
         self.assertEqual(self.cfg.observations.policy.normal_force.func, "force:normal_force_obs")
+
+
+@unittest.skipUnless(HAVE_ISAACLAB and HAVE_TORCH, "needs Isaac Lab + torch (runs in the image)")
+class PressActionOnTheHeldTarget(unittest.TestCase):
+    """`force_check.press_action` through the real `TcpDeltaPoseAction` and Isaac Lab's own
+    controller, on an arm that covers 30 % of the way to its target per step."""
+
+    def setUp(self):
+        import primitive_lab as lab
+        from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
+        from primitive_mdp import TcpDeltaPoseAction
+
+        self.origin = torch.tensor([[2.5, -5.0, 0.0]])
+        self.down = torch.tensor([force_check.TOOL_DOWN_XYZW])
+        term = TcpDeltaPoseAction.__new__(TcpDeltaPoseAction)  # no simulator behind it
+        term._raw_actions, term._processed_actions = torch.zeros(1, 6), torch.zeros(1, 6)
+        term._scale = torch.tensor(lab.ARM_ACTION_SCALE)
+        term._max_delta = torch.tensor(lab.ARM_MAX_DELTA).expand(1, 6)
+        cfg = DifferentialIKControllerCfg(
+            command_type="pose", use_relative_mode=True, ik_method="dls"
+        )
+        term._ik_controller = DifferentialIKController(cfg, 1, "cpu")
+        term._init_hold(1, "cpu")
+        self.pos, self.quat = torch.tensor([[0.45, 0.0, 0.30]]), self.down.clone()
+        term._fresh_frame_pose = lambda: (self.pos, self.quat)
+        self.term, self.data = term, SimpleNamespace()
+        scene = type("Scene", (dict,), {"env_origins": self.origin})
+        self.env = SimpleNamespace(
+            num_envs=1,
+            device="cpu",
+            scene=scene(ee_frame=SimpleNamespace(data=self.data)),
+            action_manager=SimpleNamespace(get_term=lambda name: term),
+        )
+
+    def step(self, goal, quat=None, dz=None):
+        from isaaclab.utils.math import compute_pose_error, quat_from_angle_axis, quat_mul
+
+        self.data.target_pos_w = (self.pos + self.origin)[:, None]
+        self.data.target_quat_w = self.quat[:, None]
+        quat = self.down if quat is None else quat
+        act = force_check.press_action(self.env, goal, quat, force_check.APPROACH_CAP, dz)
+        self.assertEqual((tuple(act.shape), float(act[0, 6])), ((1, 7), 1.0))
+        self.term.process_actions(act[:, :6])
+        held = self.term.hold_state()
+        _, left = compute_pose_error(self.pos, self.quat, held["pos"], held["quat"])
+        angle = torch.linalg.norm(left, dim=-1)
+        axis = left / torch.clamp(angle, min=1e-9)[:, None]
+        self.pos = self.pos + 0.3 * (held["pos"] - self.pos)
+        self.quat = quat_mul(quat_from_angle_axis(0.3 * angle, axis), self.quat)
+        return held["pos"].clone()
+
+    def test_it_reaches_the_press_depth_without_winding_up(self):
+        from isaaclab.utils.math import compute_pose_error, quat_from_angle_axis, quat_mul
+
+        goal = self.pos + torch.tensor([[0.02, 0.0, -0.04]])
+        turn = quat_from_angle_axis(torch.tensor([0.2]), torch.tensor([[0.0, 1.0, 0.0]]))
+        quat = quat_mul(turn, self.down)
+        for _ in range(200):
+            target = self.step(goal, quat)
+            self.assertGreater(float(target[0, 2]), float(goal[0, 2]) - 1e-4)
+            self.assertGreater(float(self.pos[0, 2]), float(goal[0, 2]) - 1e-4)
+        dpos, drot = compute_pose_error(self.pos, self.quat, goal, quat)
+        self.assertLess(float(dpos.abs().max()), 1e-4)
+        self.assertLess(float(drot.abs().max()), 1e-3)
+
+    def test_each_step_starts_at_the_measured_pose(self):
+        far = self.pos + torch.tensor([[0.30, 0.0, 0.0]])
+        for dz in (None, None, -0.002, -0.002, -0.002, 0.0):
+            measured = self.pos.clone()
+            height = None if dz is None else torch.tensor([dz])
+            step = (self.step(far, dz=height) - measured)[0].tolist()
+            want = [force_check.APPROACH_CAP, 0.0, dz or 0.0]
+            np.testing.assert_allclose(step, want, atol=1e-5)
 
 
 if __name__ == "__main__":
