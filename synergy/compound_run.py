@@ -16,6 +16,9 @@ In this order (DECISIONS.md D47):
   5. restores    every saved state was restored in 1 to 4 after different episodes; all of
                  them must agree within ``start_states.HELD_RESTORE_TOL`` / ``HELD_SETTLED_TOL``
 
+``--starts-only`` does step 1, restores every state 3 times in changing orders and writes
+``starts.json`` (the ids) instead of steps 2 to 4: no episode is generated and no arm runs.
+
 This runs no policy and no fusion operator and ranks nothing: the scripted arms exist to show
 that the scene, the saved starts and the rows work. A policy is evaluated by calling
 ``compound_eval.evaluate`` with its factory on the starts saved here.
@@ -135,6 +138,61 @@ def generate(
     }
 
 
+def save_starts(adapter, out: dict, split: str, n: int, first: int, log=print):
+    """``--starts-only``: `n` saved starts of the split, each restored ``MIN_RESTORES`` times, and
+    no arm at all -> (summary, problems). The restores go over the states in a different order each
+    time, so that every state is restored after different ones. A state that a restore refuses is
+    listed, left out of the ids, and replaced from the next seeds (D49): that is decided before any
+    arm has acted on it."""
+    compound_eval.check_split(split)
+    if n < 2:
+        raise ValueError("at least 2 starts: one state cannot show that another one is left alone")
+    store = start_states.HeldStartStore(out["starts"])
+    t0 = time.time()
+    good, rejected, next_seed = [], [], first
+    while len(good) < n and next_seed < first + 2 * n:
+        want = min(n - len(good), first + 2 * n - next_seed)
+        ids = []
+        while len(ids) < want and next_seed < first + 2 * n:
+            made, bad = make_starts(adapter, store, split, 1, next_seed, log)
+            tried = len(made) + len(bad)
+            next_seed += tried
+            ids += made
+            rejected += bad
+        for turn in range(compound_eval.MIN_RESTORES):
+            for sid in ids[::-1] if turn % 2 else ids[turn:] + ids[:turn]:
+                if any(r.get("start_state_id") == sid for r in rejected):
+                    continue
+                start = store.load(sid)
+                try:
+                    adapter.restore(start)
+                except (start_states.SettledElsewhere, start_states.InvalidHeldStart) as exc:
+                    rejected.append({"seed": start.seed, "start_state_id": sid, "why": str(exc)})
+                    log(f"  restore {sid}: REJECTED {exc}")
+        refused = {r.get("start_state_id") for r in rejected}
+        good += [sid for sid in ids if sid not in refused]
+    summary = {"split": split, "start_state_ids": good, "starts_rejected": rejected}
+    out["rows"].mkdir(parents=True, exist_ok=True)
+    with open(out["rows"] / "restores.jsonl", "x") as f:
+        f.writelines(json.dumps(e) + "\n" for e in adapter.restore_log)
+    restores = compound_eval.restore_summary(
+        [e for e in adapter.restore_log if e["start_state_id"] in set(good)]
+    )
+    summary["restores"] = {
+        "tolerance": {**start_states.HELD_RESTORE_TOL},
+        "settled_tolerance": {**start_states.HELD_SETTLED_TOL},
+        "per_state": restores,
+        "tries": dict(sorted(Counter(e.get("tries", 1) for e in adapter.restore_log).items())),
+    }
+    summary["rollout_wall_s"] = round(time.time() - t0, 1)
+    problems = compound_eval.evaluate_restores(restores, good)
+    if len(good) < n:
+        problems.append(f"only {len(good)} of {n} held starts are valid")
+    with open(out["rows"] / "starts.json", "x") as f:
+        f.write(json.dumps({"split": split, "start_state_ids": good}, indent=1) + "\n")
+    return summary, problems
+
+
 def run(
     adapter, out: dict, split: str, n: int, first: int, fraction: float, provenance: dict, log=print
 ):
@@ -201,6 +259,7 @@ def _parse():
         "--first", type=int, default=0, help="number of the first seed in the split's block"
     )
     p.add_argument("--failure-fraction", type=float, default=0.5)
+    p.add_argument("--starts-only", action="store_true", help="save and restore starts, no arm")
     p.add_argument("--datasets-root", default="/data")
     p.add_argument("--git-commit", default="unknown")
     add_launcher_args(p)
@@ -247,10 +306,16 @@ def _run(cfg, args, out) -> int:
     env = ManagerBasedRLEnv(cfg=cfg)
     adapter = franka_adapter.FrankaStampAdapter(env)
     provenance = {"git_commit": args.git_commit, "device": str(env.device), "policy": POLICY_NAME}
-    summary, problems = run(
-        adapter, out, args.split, args.starts, args.first, args.failure_fraction, provenance,
-        log=lambda m: print(m, flush=True),
-    )  # fmt: skip
+
+    def log(m):
+        print(m, flush=True)
+
+    if args.starts_only:
+        summary, problems = save_starts(adapter, out, args.split, args.starts, args.first, log)
+    else:
+        summary, problems = run(
+            adapter, out, args.split, args.starts, args.first, args.failure_fraction, provenance, log
+        )  # fmt: skip
     summary = {
         **provenance,
         "ik_term_class": adapter.ik_term_class,

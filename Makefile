@@ -553,7 +553,7 @@ synergy.test: ## Offline Synergy task generator + statistics (no GPU): splits/le
 synergy.gen: ## Synergy Phase 0 sample dataset for ONE split on the Franka (GPU) — ARGS="--split train [--episodes 8] [--name p0sample] [--overwrite]"; sharded, both object sizes, resumable: ARGS="--split train --manifest --episodes 200 --name pilotc [--first K] [--shard-size 50] [--families a,b] [--max-shards N]" (same command again = resume)
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy.sh gen $(ARGS)
 
-synergy.compound: ## T7 training compound (press + tilt with a held stamp), one env (GPU): saved held starts, generator episodes, paired SCRIPTED arms, repeated restores; train and val only, compares no operator — ARGS="--split train --name TAG [--starts 8] [--first 0] [--failure-fraction 0.5]"
+synergy.compound: ## T7 training compound (press + tilt with a held stamp), one env (GPU): saved held starts, generator episodes, paired SCRIPTED arms, repeated restores; train and val only, compares no operator — ARGS="--split train --name TAG [--starts 8] [--first 0] [--failure-fraction 0.5] [--starts-only]" (--starts-only: save and restore the starts, no episode, no arm)
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy_compound.sh $(ARGS)
 
 synergy.compound.test: ## Offline checks of the T7 family, held start states and compound evaluator (no GPU): train / val only, press + tilt the only pair, every restored quantity, calib / test refused, fixture rows -> stats.py, wrapper argv — host, then with pyarrow in the Isaac Lab image on the TREE

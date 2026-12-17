@@ -7,7 +7,9 @@
 #   robolab-job start compound --gpu --dir <repo> -- make synergy.compound ARGS="--split train --name check"
 #
 #   scripts/synergy_compound.sh --split train|val --name TAG [--starts 8] [--first 0]
-#                               [--failure-fraction 0.5] [--timeout SEC] [--dry-run]
+#                               [--failure-fraction 0.5] [--starts-only] [--timeout SEC] [--dry-run]
+#       --starts-only: save the starts and restore each 3 times, no episode and no arm;
+#       the ids go to synergy/compound/<TAG>_<S>/starts.json.
 #       Writes $NAS_DATASETS/synergy/compound/<TAG>_<S>/{{rows,repeat,restores}.jsonl,summary.json}, the
 #       dataset $NAS_DATASETS/lerobot/brainstack/synergy_franka_stamp_<TAG>_<S>/ and the start states
 #       $NAS_DATASETS/synergy/start_states/franka_stamp/. An existing <TAG> is refused.
@@ -25,7 +27,7 @@ cd "$repo_root"
 IMAGE="${ISAACLAB_IMAGE:-brainstack-isaaclab:latest}"
 NAS_DATASETS="${NAS_DATASETS:-/mnt/nas/datasets/brainstack}"
 
-usage() { sed -n '2,18p' "$0"; }
+usage() { sed -n '2,20p' "$0"; }
 
 SPLIT=""
 NAME=""
@@ -34,6 +36,7 @@ FIRST=0
 FRACTION=0.5
 TIMEOUT="${SYNERGY_COMPOUND_TIMEOUT:-3600}"
 DRY_RUN=0
+STARTS_ONLY=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --split)    SPLIT="${2:-}"; shift 2 ;;
@@ -42,6 +45,7 @@ while [[ $# -gt 0 ]]; do
         --first)    FIRST="${2:-}"; shift 2 ;;
         --failure-fraction) FRACTION="${2:-}"; shift 2 ;;
         --timeout)  TIMEOUT="${2:-}"; shift 2 ;;
+        --starts-only) STARTS_ONLY=(--starts-only); shift ;;
         --dry-run)  DRY_RUN=1; shift ;;
         -h|--help)  usage; exit 0 ;;
         *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -83,7 +87,8 @@ args=(run --rm --platform linux/amd64 --gpus all --shm-size 16g --name "$name"
 for c in "${caches[@]}"; do args+=(-v "$c"); done
 args+=("$IMAGE" "$TREE/synergy/compound_run.py" --headless
        --split "$SPLIT" --name "$NAME" --starts "$STARTS" --first "$FIRST"
-       --failure-fraction "$FRACTION" --git-commit "$commit" --datasets-root /data)
+       --failure-fraction "$FRACTION" --git-commit "$commit" --datasets-root /data
+       ${STARTS_ONLY[@]+"${STARTS_ONLY[@]}"})
 marker="COMPOUND_OK"
 echo "synergy compound: split=$SPLIT name=$NAME starts=$STARTS first=$FIRST commit=$commit"
 echo "                  rows -> $NAS_DATASETS/synergy/compound/${NAME}_${SPLIT}/"

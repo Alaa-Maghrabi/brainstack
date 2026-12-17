@@ -506,6 +506,40 @@ class Runner(unittest.TestCase):
                 compound_run.make_starts(sim, store, "train", 3, log=lambda m: None)[0], []
             )
 
+    def test_starts_only_saves_and_restores_and_runs_no_arm(self):
+        class Sim(FakeStampSim):
+            """Seed 1 is never held; seed 3 settles elsewhere from its third restore on."""
+
+            bad_seeds = (splits.seed_for("val", 1),)
+            seen: dict = {}
+
+            def step(self, action):
+                raise AssertionError("an arm acted")
+
+            def restore(self, s):
+                self.seen[s.seed] = self.seen.get(s.seed, 0) + 1
+                if s.seed == splits.seed_for("val", 3) and self.seen[s.seed] > 2:
+                    raise start_states.SettledElsewhere(s.id)
+                return super().restore(s)
+
+        with tempfile.TemporaryDirectory() as d:
+            out = compound_run.paths(d, "fixture", "val")
+            summary, problems = compound_run.save_starts(
+                Sim(), out, "val", 4, 0, log=lambda m: None
+            )
+            self.assertEqual(problems, [])
+            store = start_states.HeldStartStore(out["starts"])
+            ids = json.loads((out["rows"] / "starts.json").read_text())["start_state_ids"]
+            self.assertEqual(ids, summary["start_state_ids"])
+            numbers = [store.load(i).seed - splits.seed_for("val", 0) for i in ids]
+            self.assertEqual(numbers, [0, 2, 4, 5])
+            self.assertEqual(
+                {v["restores"] for v in summary["restores"]["per_state"].values()}, {4})  # fmt: skip
+            self.assertEqual(len(summary["starts_rejected"]), 2)
+            self.assertFalse(out["dataset"].exists())
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(splits.SplitLeakError):
+            compound_run.save_starts(Sim(), compound_run.paths(d, "x", "calib"), "calib", 4, 0)
+
     @unittest.skipUnless(HAVE_PYARROW, "needs pyarrow (the Isaac Lab image)")
     def test_the_whole_run_on_the_fake(self):
         for split in ("train", "val"):
@@ -544,6 +578,9 @@ class Wrapper(unittest.TestCase):
                 "isaaclab:ro",
             ):
                 self.assertIn(part, r.stdout)
+            self.assertNotIn("--starts-only", r.stdout)
+        only = self.sh("--dry-run", "--split", "val", "--name", "t", "--starts-only")
+        self.assertIn("--starts-only", only.stdout)
 
     def test_refusals(self):
         ok = ("--split", "train", "--name", "t")
