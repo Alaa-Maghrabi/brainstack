@@ -87,7 +87,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.pour.test isaaclab.pour.track \
         isaaclab.wipe.test isaaclab.wipe.track \
         isaaclab.stamp.test isaaclab.stamp.prim isaaclab.stamp.prim.test \
-        synergy.test synergy.gen synergy.compound synergy.compound.test synergy.track synergy.plan synergy.status synergy.validate \
+        synergy.test synergy.gen synergy.compound synergy.compound.test synergy.policy synergy.track synergy.plan synergy.status synergy.validate \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
         notebooks.run notebooks.strip notebooks.strip.check notebooks.gitfilter notebooks.shell \
@@ -565,6 +565,9 @@ synergy.gen: ## Synergy Phase 0 sample dataset for ONE split on the Franka (GPU)
 
 synergy.compound: ## T7 training compound (press + tilt with a held stamp), one env (GPU): saved held starts, generator episodes, paired SCRIPTED arms, repeated restores; train and val only, compares no operator — ARGS="--split train --name TAG [--starts 8] [--first 0] [--failure-fraction 0.5] [--starts-only]" (--starts-only: save and restore the starts, no episode, no arm)
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy_compound.sh $(ARGS)
+
+synergy.policy: ## A distilled executor on saved T7 starts, one env (GPU): every arm from the same restored start, rows for a later comparison, no success count printed; train and val only — ARGS="--split train|val --starts TAG --name TAG --executor /checkpoints/<x>/executor.pt --sha256 HEX [--arms F1,F2,F3,sequencing,press_only,tilt_only] [--first 0] [--limit N]" (TAG of --starts: a synergy.compound --starts-only run)
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/synergy_policy.sh $(ARGS)
 
 synergy.compound.test: ## Offline checks of the T7 family, held start states and compound evaluator (no GPU): train / val only, press + tilt the only pair, every restored quantity, calib / test refused, fixture rows -> stats.py, wrapper argv — host, then with pyarrow in the Isaac Lab image on the TREE
 	python3 synergy/test_compound_offline.py

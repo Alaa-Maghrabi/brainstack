@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,11 +54,16 @@ try:
     HAVE_PYARROW = True
 except ImportError:
     HAVE_PYARROW = False
+try:
+    import torch
+except ImportError:
+    torch = None
 
 HELD = splits.load_compound_split()["held_out_pairs"]
 PARAMS = stamp_lab.variant()
 PROVENANCE = {"git_commit": "fixture", "device": "fake", "policy": "scripted"}
 WRAPPER = REPO / "scripts" / "synergy_compound.sh"
+POLICY_WRAPPER = REPO / "scripts" / "synergy_policy.sh"
 
 
 def held_start(seed: int = 0, **edit) -> start_states.HeldStartState:
@@ -595,6 +601,136 @@ class Wrapper(unittest.TestCase):
             ["make", "-n", "synergy.compound"], capture_output=True, text=True, cwd=REPO
         )
         self.assertIn("scripts/synergy_compound.sh", r.stdout)
+
+
+def tiny_net(seed=0, **kw):
+    from synergy.executor import model, observation
+
+    torch.manual_seed(seed)
+    return model.ExecutorNet(model.ExecutorConfig(obs_dim=observation.OBS_DIM, **kw)).eval()
+
+
+SIZE, BOUND = (0.048, 0.048, 0.09), (0.15,) * 3 + (0.6,) * 3
+
+
+@unittest.skipUnless(torch is not None, "needs torch (the Isaac Lab image)")
+class Executor(unittest.TestCase):
+    def policy(self, operator=None, net=None, **kw):
+        from synergy import executor_policy
+
+        return executor_policy.ExecutorPolicy(net or tiny_net(), operator, 0, SIZE, BOUND, **kw)
+
+    def stage(self, *names):
+        return ce._stage(names, held_start(0).task)
+
+    def test_every_arm_gives_rows_on_the_fake(self):
+        from synergy import compound_policy_run as cpr
+        from synergy import executor_policy
+
+        arms = cpr.parse_arms(cpr.DEFAULT_ARMS)
+        with tempfile.TemporaryDirectory() as d:
+            made = compound_run.paths(d, "s", "train")
+            compound_run.save_starts(FakeStampSim(), made, "train", 2, 0, log=lambda m: None)
+            out = cpr.paths(d, "s", "exec", "train")
+            ids = cpr.load_ids(out["ids"], "train", 0, 2)
+            policies = executor_policy.factories(tiny_net(), arms, SIZE, BOUND)
+            lines = []
+            summary = cpr.run(FakeStampSim(), out, ids, "train", policies, PROVENANCE, lines.append)
+            rows = ce.read_rows(out["rows"] / "rows.jsonl")
+            self.assertEqual((summary["rows"], len(rows)), (12, 12))
+            self.assertEqual({r["policy_kind"] for r in rows}, {"executor"})
+            self.assertNotIn("success", json.dumps(summary) + " ".join(lines))
+            with self.assertRaises(ValueError):
+                cpr.load_ids(out["ids"], "val")
+            with self.assertRaises(splits.SplitLeakError):
+                cpr.load_ids(out["ids"], "test_compound")
+        for bad in ("scripted", "F4", "F1,F1"):
+            with self.assertRaises(ValueError):
+                cpr.parse_arms(bad)
+
+    def test_the_observation_is_the_training_one(self):
+        from synergy.executor import observation
+
+        s = FakeStampSim().restore(held_start(0))[0]
+        p = self.policy()
+        p.start_stage(self.stage("press"), s)
+        parts = {k: v[0] for k, v in observation.split(p.observe(s)).items()}
+        np.testing.assert_allclose(parts["obj_size"], SIZE, atol=1e-6)
+        np.testing.assert_allclose(parts["obj_disp"], 0, atol=1e-6)
+        np.testing.assert_allclose(parts["last_command"], observation.RESET_COMMAND)
+        self.assertEqual(float(parts["force_valid"][0]), 1.0)
+        a = p.act(s)
+        moved = replace(s, obj_pos=s.obj_pos + [0.01, 0, 0], contact_force=np.array([0, 0, 7.0]))
+        parts = {k: v[0] for k, v in observation.split(p.observe(moved)).items()}
+        np.testing.assert_allclose(parts["obj_disp"], [0.01, 0, 0], atol=1e-6)
+        np.testing.assert_allclose(parts["contact_force"], [0, 0, 7.0])
+        np.testing.assert_allclose(parts["last_command"], a, atol=1e-6)
+        p.start_stage(self.stage("tilt"), moved)  # a new stage: new reference, same last command
+        parts = {k: v[0] for k, v in observation.split(p.observe(moved)).items()}
+        np.testing.assert_allclose(parts["obj_disp"], 0, atol=1e-6)
+        np.testing.assert_allclose(parts["last_command"], a, atol=1e-6)
+
+    def test_chunks_operators_and_weights(self):
+        from synergy.executor import fusion, sample
+
+        s = FakeStampSim().restore(held_start(0))[0]
+        net = tiny_net()
+        for op in ce.OPERATORS:
+            p = self.policy(op, net)
+            with unittest.mock.patch.object(sample, "sample", wraps=sample.sample) as alone, \
+                    unittest.mock.patch.object(fusion, "fuse", wraps=fusion.fuse) as fused:  # fmt: skip
+                p.start_stage(self.stage("press"), s)
+                [p.act(s) for _ in range(17)]
+                self.assertEqual((alone.call_count, fused.call_count), (2, 0))
+                p.start_stage(self.stage("press", "tilt"), s)
+                p.act(s)  # the old chunk is dropped
+                self.assertEqual(fused.call_count, 1)
+                self.assertEqual(fused.call_args.args[1:4:2], (op, ("tilt", "press")))
+                self.assertEqual(list(fused.call_args.args[5]), [0.5, 0.5])
+            own = self.policy(op, net, weights={"press": 0.25, "tilt": 0.75})
+            own.start_stage(self.stage("press", "tilt"), s)
+            self.assertEqual(dict(zip(own.names, own.w)), {"press": 0.25, "tilt": 0.75})
+        with self.assertRaises(ValueError):
+            self.policy(None, net).start_stage(self.stage("press", "tilt"), s)
+        with self.assertRaises(ValueError):
+            self.policy("scripted", net)
+        with self.assertRaises(RuntimeError):
+            self.policy(None, net).act(s)
+
+    def test_the_arms_of_a_start_draw_the_same_noise_and_stay_in_the_bound(self):
+        s = FakeStampSim().restore(held_start(0))[0]
+        net = tiny_net()
+        acts = []
+        for op in (None, "F1", "F2"):
+            p = self.policy(op, net)
+            p.start_stage(self.stage("press"), s)
+            acts.append([p.act(s) for _ in range(20)])
+        np.testing.assert_array_equal(acts[0], acts[1])
+        np.testing.assert_array_equal(acts[0], acts[2])
+        p = self.policy(None, net)
+        p.start_stage(self.stage("press"), s)
+        p.chunk, p.pos = np.array([[9, -9, 0, 9, 0, -9, 0.6]] * 2, np.float32), 0
+        np.testing.assert_allclose(p.act(s), [0.15, -0.15, 0, 0.6, 0, -0.6, 1.0], atol=1e-6)
+
+
+@unittest.skipUnless(POLICY_WRAPPER.is_file(), "scripts/ is not mounted")
+class PolicyWrapper(unittest.TestCase):
+    OK = ("--split", "train", "--starts", "s", "--name", "n",
+          "--executor", "/checkpoints/e.pt", "--sha256", "a" * 64)  # fmt: skip
+
+    def sh(self, *argv):
+        return subprocess.run(
+            ["bash", str(POLICY_WRAPPER), "--dry-run", *argv], capture_output=True, text=True
+        )
+
+    def test_dry_run_and_refusals(self):
+        r = self.sh(*self.OK, "--limit", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("compound_policy_run.py", "--limit 2", "/checkpoints:ro"):
+            self.assertIn(part, r.stdout)
+        for extra in (("--split", "test_compound"), ("--split", "calib"), ("--sha256", "x"),
+                      ("--executor", "e.pt"), ("--limit", "0"), ("--nope",)):  # fmt: skip
+            self.assertEqual(self.sh(*self.OK, *extra).returncode, 2, extra)
 
 
 class Hygiene(unittest.TestCase):
