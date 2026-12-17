@@ -86,6 +86,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.force.test isaaclab.force.check isaaclab.force.track \
         isaaclab.pour.test isaaclab.pour.track \
         isaaclab.wipe.test isaaclab.wipe.track \
+        isaaclab.stamp.test \
         synergy.test synergy.gen synergy.track synergy.plan synergy.status synergy.validate \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
@@ -374,11 +375,13 @@ isaaclab.build: ## Build Isaac Lab v3.0.0-beta2.patch1 FROM brainstack-isaac (si
 		-t $(REGISTRY)/mag/brainstack-isaaclab:latest \
 		isaaclab/
 
-isaaclab.check: ## Isaac Lab check (GPU), headless. Default: the stock Franka lift imports, resets and steps — ARGS="[--num-envs N] [--steps N] [--task ID]". TASK=pour: the Pilot B pour scene at batch 1 (start state saved + restored within 1e-5, scripted pour / miss / no-tilt demos, PLAN.md 4.9 columns; the bead fraction is a FIXTURE) — ARGS="[--seed 0] [--start-state-id ID] [--fixture-bead-fraction 0.5] [--label NAME]". TASK=wipe: the Pilot B wipe scene at batch 1 (start state saved + restored within 1e-5, sliding-force measurement, force 0 after both reset paths, scripted wipe / lift-off / too-hard / too-light demos, PLAN.md 4.9 columns; the force band is a FIXTURE) — ARGS="[--seed 0] [--start-state-id ID] [--fixture-force-band LO,HI] [--label NAME]"
+isaaclab.check: ## Isaac Lab check (GPU), headless. Default: the stock Franka lift imports, resets and steps — ARGS="[--num-envs N] [--steps N] [--task ID]". TASK=pour: the Pilot B pour scene at batch 1 (start state saved + restored within 1e-5, scripted pour / miss / no-tilt demos, PLAN.md 4.9 columns; the bead fraction is a FIXTURE) — ARGS="[--seed 0] [--start-state-id ID] [--fixture-bead-fraction 0.5] [--label NAME]". TASK=wipe: the Pilot B wipe scene at batch 1 (start state saved + restored within 1e-5, sliding-force measurement, force 0 after both reset paths, scripted wipe / lift-off / too-hard / too-light demos, PLAN.md 4.9 columns; the force band is a FIXTURE) — ARGS="[--seed 0] [--start-state-id ID] [--fixture-force-band LO,HI] [--label NAME]". TASK=stamp: the T7 stamp scene (held stamp against known loads, tilt-range sweep, scripted press + tilt demos) — ARGS="[--variant flat|round] [--phase all|demos] [--seed 0] [--num-envs 1024] [--label NAME]"
 ifeq ($(TASK),pour)
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/pour_check.sh $(ARGS)
 else ifeq ($(TASK),wipe)
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/wipe_check.sh $(ARGS)
+else ifeq ($(TASK),stamp)
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/stamp_check.sh $(ARGS)
 else
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/isaaclab.sh check $(ARGS)
 endif
@@ -515,6 +518,15 @@ isaaclab.wipe.test: ## Offline wipe checks (no GPU): success function on hand-bu
 
 isaaclab.wipe.track: ## Log one finished wipe scene check (logs/wipe_check_<label>.log) to MLflow synergy/w1/wipe-scene-check: git commit, seed, start-state id, restore errors, reset readings, sliding-force measurements, demo outcomes at the FIXTURE band (tag result=no), summary + trace artifacts — ARGS="[--label check] [--task-id t_x] [--print]"
 	@python3 scripts/wipe_track.py $(ARGS)
+
+# T7 stamp scene (isaaclab/stamp*.py): press + tilt, a TRAINING compound. The GPU check is
+# `make isaaclab.check TASK=stamp`.
+isaaclab.stamp.test: ## Offline T7 stamp checks (no GPU): success needs press and tilt together (force-only, tilt-only, dropped, interrupted fail), the known-load gate, geometry, range rule, seeds, wrapper argv — host, then torch + the Isaac Lab scene config in the image on the TREE
+	python3 isaaclab/test_stamp_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_stamp_offline.py --require-isaaclab
 
 isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
