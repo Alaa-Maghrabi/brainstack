@@ -274,20 +274,26 @@ def write_stamp(env, pos_w, quat, ids=None) -> None:
 # -------------------------------------------------------- saved held starts (D47)
 def clean_reset(env):
     """Reset for ONE scored episode -> (obs, info): reset, one step with the stamp out of the
-    hand, reset.
+    hand, one step with it beside the LEFT finger only, reset. Overwrites `last_episode`: read it
+    first. PhysX keeps finger-stamp contact state that no view shows; the two steps fix it (D47):
 
-    A plain reset writes the fingers and the stamp together without a physics step in between, so
-    their contact never breaks and PhysX carries its state into the next episode: on the same
-    1024 starts the stamp then turns in the hand by a median 3.7 to 4.5 deg instead of the 2.2 deg
-    of a process's first rollout, and the more episodes ran before the worse. One step apart
-    brings 2.3 deg back (D47). Overwrites `last_episode`: read it first."""
-    env.reset()
+      * out of the hand: a plain reset writes the fingers and the stamp together, so their contact
+        never breaks and is carried into the next episode, where the stamp then slips more
+      * beside one finger: the two contacts are then always made in the same order. Otherwise the
+        same read-back state settles in one of two places 0.6 mm apart, depending on what ran
+        before"""
+    out = env.reset()
     obj = env.scene["object"]
-    pos = _t(obj.data.root_pos_w)[:, :3].clone()
-    pos[:, 2] += stamp_lab.CLEAR_LIFT
-    write_stamp(env, pos, _t(obj.data.root_quat_w).clone())
-    env.step(hold_action(env))
-    return env.reset()
+    for world_z, stamp_y in ((stamp_lab.CLEAR_LIFT, 0.0), (0.0, stamp_lab.ONE_FINGER)):
+        quat = _t(obj.data.root_quat_w).clone()
+        side = torch.zeros(env.num_envs, 3, device=env.device)
+        side[:, 1] = stamp_y
+        pos = _t(obj.data.root_pos_w)[:, :3] + quat_apply(quat, side)
+        pos[:, 2] += world_z
+        write_stamp(env, pos, quat)
+        env.step(hold_action(env))
+        out = env.reset()
+    return out
 
 
 def make_start_state(env, seed: int) -> start_states.HeldStartState:
@@ -295,9 +301,7 @@ def make_start_state(env, seed: int) -> start_states.HeldStartState:
     fingers CLOSED on the stamp by hold steps, then read back from PhysX (a restore starts it at
     rest). Not validated here: `franka_adapter.FrankaStampAdapter.restore` does that.
 
-    The state right after the reset is not usable as a start: the fingers are still short of the
-    stamp, and which one pushes it first depends on something PhysX keeps and does not show. The
-    same read-back state then settled in one of two places 0.6 mm apart (D47)."""
+    `settled` is still missing: the adapter fills it in from the first restore."""
     if env.num_envs != 1:
         raise stamp_lab.StampConfigError("make_start_state reads env 0 of a one-env scene")
     set_episodes(env, seed)

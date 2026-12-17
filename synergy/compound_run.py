@@ -69,8 +69,8 @@ def make_starts(adapter, store, split: str, n: int, first: int = 0, log=print):
         if len(ids) == n:
             break
         seed = splits.seed_for(split, k)
-        start = adapter.make_start_state(seed)
         try:
+            start = adapter.make_start_state(seed)
             adapter.restore(start)
         except start_states.InvalidHeldStart as exc:
             rejected.append({"seed": seed, "why": str(exc)})

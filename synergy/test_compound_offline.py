@@ -72,7 +72,10 @@ def held_start(seed: int = 0, **edit) -> start_states.HeldStartState:
         "object_friction": np.full((5, 2), PARAMS.friction),
     }
     fields = stamp_lab.held_fields(ep, PARAMS)
-    return start_states.make_held_start(seed=seed, readback={**readback, **edit}, **fields)
+    readback.update(edit)
+    settled = {k: readback[k] for k in ("object_pos", "object_quat")}
+    settled["gripper_width"] = sum(readback["joint_pos"][7:])
+    return start_states.make_held_start(seed=seed, readback=readback, settled=settled, **fields)
 
 
 def readback_of(s) -> dict:
@@ -195,6 +198,17 @@ class HeldStarts(unittest.TestCase):
         del rb["object_mass"]
         with self.assertRaises(KeyError):
             start_states.assert_held_restored(s, rb)
+
+    def test_a_state_that_settles_elsewhere_is_an_error(self):
+        s = held_start(5)
+        start_states.assert_held_settled(s, s.settled)
+        moved = {**s.settled, "object_pos": [0.49, 0.0106, 0.20]}
+        with self.assertRaises(RuntimeError):
+            start_states.assert_held_settled(s, moved)
+        with self.assertRaises(RuntimeError):  # ... and it stops the episode
+            FakeStampSim().restore(replace(s, settled=moved))
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(ValueError):
+            start_states.HeldStartStore(d).save(replace(s, settled=None))
 
     def test_mixed_friction_is_refused(self):
         with self.assertRaises(ValueError):

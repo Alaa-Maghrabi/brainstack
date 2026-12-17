@@ -183,8 +183,10 @@ class FakeStampScene(FakeFrankaScene):
         readback = {k: getattr(s, k) for k in start_states.HELD_KEYS}
         errs = start_states.assert_held_restored(s, {**readback, "velocity": np.zeros(3)})
         out = self.observe()
-        self.restore_log.append({"start_state_id": s.id, "errors": errs, "settled": {
-            "object_pos": out.obj_pos.tolist(), "object_quat": out.obj_quat.tolist(), "gripper_width": out.gripper_width}})
+        settled = {"object_pos": out.obj_pos.tolist(), "object_quat": out.obj_quat.tolist(),
+                   "gripper_width": out.gripper_width}
+        start_states.assert_held_settled(s, settled)
+        self.restore_log.append({"start_state_id": s.id, "errors": errs, "settled": settled})
         return out, errs
 
     def observe(self) -> SimState:

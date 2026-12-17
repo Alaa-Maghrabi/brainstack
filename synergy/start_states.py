@@ -192,6 +192,7 @@ class HeldStartState:
     object_friction: float
     tool: dict                           # geometry a scripted expert needs
     task: dict                           # primitive -> its parameters, the same for every arm
+    settled: dict | None = None          # ``HELD_SETTLED_TOL``'s quantities after the hold steps
 
     to_json = StartState.to_json
     id = StartState.id
@@ -230,6 +231,11 @@ def make_held_start(*, seed: int, readback: dict, embodiment: str = "franka", **
 
 class HeldStartStore(StartStateStore):
     state_type = HeldStartState
+
+    def save(self, s) -> str:
+        if not s.settled:
+            raise ValueError(f"start state of seed {s.seed} was never restored: nothing says where it settles")
+        return super().save(s)
 
 
 def held_restore_errors(s: HeldStartState, readback: dict) -> dict[str, float]:
@@ -272,6 +278,14 @@ def settled_spread(rows: list[dict]) -> dict[str, float]:
     return {"object_pos": float(np.linalg.norm(pos[:, None] - pos[None], axis=-1).max()),
             "object_rot_deg": float(np.degrees(4 * np.arcsin(np.clip(chord / 2, 0, 1))).max()),
             "gripper_width": float(np.ptp(width))}
+
+
+def assert_held_settled(s: HeldStartState, now: dict) -> None:
+    """After the hold steps a restored state is where it was when it was saved. A state that was not
+    saved yet has nothing to compare with."""
+    bad = settled_problems(settled_spread([s.settled, now])) if s.settled else []
+    if bad:
+        raise RuntimeError(f"held start state {s.id} settled elsewhere than when it was saved: {bad}")
 
 
 def settled_problems(spread: dict) -> list[str]:

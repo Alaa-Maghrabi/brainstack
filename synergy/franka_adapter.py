@@ -41,6 +41,7 @@ DECISIONS.md D46, D47): a stamp held from the start, restored from a saved
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -298,7 +299,10 @@ class FrankaStampAdapter(FrankaLiftAdapter):
         self.restore_log: list[dict] = []
 
     def make_start_state(self, seed: int) -> start_states.HeldStartState:
-        return self.mdp.make_start_state(self.u, seed)
+        """The seed's held start with the pose it settles in (from a first restore)."""
+        s = self.mdp.make_start_state(self.u, seed)
+        self.restore(s)
+        return replace(s, settled=self.restore_log.pop()["settled"])
 
     def observe(self) -> SimState:
         s = {k: (v[0].detach().cpu().numpy().astype(float) if hasattr(v, "detach") else v)
@@ -318,8 +322,8 @@ class FrankaStampAdapter(FrankaLiftAdapter):
 
     def restore(self, s: start_states.HeldStartState):
         """Clean reset to the saved start, every quantity read back from PhysX and checked, then
-        the un-logged hold steps that close the fingers; a stamp that is not held after them is
-        not a valid held start."""
+        the un-logged hold steps that close the fingers. A stamp that is not held after them is
+        not a valid held start; one that settles elsewhere than when it was saved raises."""
         self.mdp.set_start_states(self.u, [s])
         self.mdp.clean_reset(self.u)
         errs = start_states.assert_held_restored(s, self.mdp.read_back(self.u))
@@ -333,9 +337,11 @@ class FrankaStampAdapter(FrankaLiftAdapter):
             raise start_states.InvalidHeldStart(
                 f"start state {s.id} is not a valid held start: held {primitives.held(out)}, "
                 f"moved {drift * 1000:.2f} mm in the hand, {out.press_force} N on the surface")
-        self.restore_log.append({"start_state_id": s.id, "errors": errs, "in_hand_drift_m": drift, "settled": {
-            "object_pos": out.obj_pos.tolist(), "object_quat": out.obj_quat.tolist(),
-            "gripper_width": out.gripper_width}})
+        settled = {"object_pos": out.obj_pos.tolist(), "object_quat": out.obj_quat.tolist(),
+                   "gripper_width": out.gripper_width}
+        start_states.assert_held_settled(s, settled)
+        self.restore_log.append({"start_state_id": s.id, "errors": errs, "in_hand_drift_m": drift,
+                                 "settled": settled})
         return out, {**errs, "in_hand_drift_m": drift}
 
     def _in_hand(self, obj_pos) -> np.ndarray:
