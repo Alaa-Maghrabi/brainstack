@@ -69,11 +69,18 @@ REWARD_V2C = {
         "drift_linear": {"weight": -10.0},
     },
 }
-REWARD_TAGS = (REWARD_TAG, REWARD_TAG_V2, REWARD_TAG_V2B, REWARD_TAG_V2C)
+# Push variant, PUSH ONLY (DECISIONS.md D51, t_829755e9): the reference's `approach` term with a
+# longer reach, every other term unchanged. The episode starts with the TCP 0.24 to 0.40 m from
+# the push contact point, where the reference's term (weight 1, std 0.10 m) is flat: 5 cm closer
+# paid 0.007 per second. Same slope at the contact point as the reference (3 / 0.30 = 1 / 0.10).
+REWARD_TAG_PUSH_V2 = "handwritten-push-v2"
+REWARD_PUSH_V2 = {"push": {"term": "approach", "replaces": "approach", "weight": 3.0, "std": 0.30}}
+REWARD_TAGS = (REWARD_TAG, REWARD_TAG_V2, REWARD_TAG_V2B, REWARD_TAG_V2C, REWARD_TAG_PUSH_V2)
 REWARD_V2_SPECS = {
     REWARD_TAG_V2: REWARD_V2,
     REWARD_TAG_V2B: REWARD_V2B,
     REWARD_TAG_V2C: REWARD_V2C,
+    REWARD_TAG_PUSH_V2: REWARD_PUSH_V2,
 }
 
 # ---------------------------------------------------------------- the action

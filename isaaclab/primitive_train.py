@@ -2,7 +2,7 @@
 
     isaaclab.sh -p primitive_train.py --task Isaac-Synergy-Transport-Franka-v0 --headless
                 [--num_envs 4096] [--max_iterations 1500] [--seed 42] [train.py args...]
-                [--reward handwritten|handwritten-v2]
+                [--reward handwritten|handwritten-v2|handwritten-push-v2]
 
 Isaac Lab's own `scripts/reinforcement_learning/rsl_rl/train.py`, unchanged, run in this
 process after `primitive_envs` registered the two gym ids (upstream only imports
@@ -15,8 +15,8 @@ upstream in `<run>/params/{agent,env}.yaml`.
 hand-written reward: the reference (default) or `handwritten-v2` (`primitive_lab.REWARD_V2`).
 
 The training seed must belong to the `train` block of synergy/splits.py (default 42).
-Any of the four gym ids of `primitive_lab.ALL_TASKS` may be trained; push and press
-(D41) have the reference reward only.
+Any of the four gym ids of `primitive_lab.ALL_TASKS` may be trained; press has the reference
+reward only (D41), push also `handwritten-push-v2` (D51).
 """
 
 from __future__ import annotations
@@ -67,11 +67,12 @@ def check_argv(argv: list[str]) -> str | None:
         return f"--reward must be one of {list(lab.REWARD_TAGS)}, got {reward!r}"
     primitive = {v: k for k, v in lab.ALL_TASKS.items()}[task]
     if reward in lab.REWARD_V2_SPECS and primitive not in lab.REWARD_V2_SPECS[reward]:
-        why = (
-            "push and press have the reference only, D41"
-            if primitive in lab.CONTACT_TASKS
-            else ("DECISIONS.md D37: tilt only")
-        )
+        if reward == lab.REWARD_TAG_PUSH_V2:
+            why = "DECISIONS.md D51: push only"
+        elif primitive in lab.CONTACT_TASKS:
+            why = "a held-object reward; push and press have the reference only, D41, and push D51"
+        else:
+            why = "DECISIONS.md D37: tilt only"
         return f"--reward {reward} has no {primitive} variant ({why})"
     return None
 

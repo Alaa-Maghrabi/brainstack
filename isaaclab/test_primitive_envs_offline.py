@@ -2523,7 +2523,13 @@ class RewardV2TermTest(unittest.TestCase):
         self.assertEqual(lab.REWARD_TAG_V2B, "handwritten-v2b")
         self.assertEqual(
             lab.REWARD_TAGS,
-            ("handwritten", "handwritten-v2", "handwritten-v2b", "handwritten-v2c"),
+            (
+                "handwritten",
+                "handwritten-v2",
+                "handwritten-v2b",
+                "handwritten-v2c",
+                "handwritten-push-v2",
+            ),
         )
         self.assertEqual(
             lab.REWARD_V2,
@@ -2545,6 +2551,7 @@ class RewardV2TermTest(unittest.TestCase):
                 "handwritten-v2": lab.REWARD_V2,
                 "handwritten-v2b": lab.REWARD_V2B,
                 "handwritten-v2c": lab.REWARD_V2C,
+                "handwritten-push-v2": lab.REWARD_PUSH_V2,
             },
         )
         self.assertEqual(lab.REWARD_TAG, "handwritten")  # the default did not move

@@ -615,6 +615,19 @@ class PushRewardsCfg:
 
 
 @configclass
+class PushRewardsV2Cfg(PushRewardsCfg):
+    """Hand-written push reward v2, `reward=handwritten-push-v2` (DECISIONS.md D19: a reference
+    and a backup teacher, never Eureka or H3 evidence; D51): the reference with a longer-reaching
+    `approach` term (`lab.REWARD_PUSH_V2`), felt from the start pose."""
+
+    approach = _rew(
+        "push_approach",
+        lab.REWARD_PUSH_V2["push"]["weight"],
+        std=lab.REWARD_PUSH_V2["push"]["std"],
+    )
+
+
+@configclass
 class PressRewardsCfg:
     """Hand-written REFERENCE reward, `reward=handwritten` (DECISIONS.md D19): a reference and
     a backup teacher, never Eureka or H3 evidence; untrained (D41). Reach the point, press
@@ -629,6 +642,11 @@ class PressRewardsCfg:
         func=mdp.joint_vel_l2, weight=-1.0e-4, params={"asset_cfg": SceneEntityCfg("robot")}
     )
 
+
+CONTACT_REWARD_CFGS = {
+    "push": {lab.REWARD_TAG: PushRewardsCfg, lab.REWARD_TAG_PUSH_V2: PushRewardsV2Cfg},
+    "press": {lab.REWARD_TAG: PressRewardsCfg},
+}
 
 PRESS_HISTORY_LENGTH = 2  # = the decimation: every physics step of an env step kept (D23(c))
 
@@ -671,17 +689,19 @@ class PressSceneCfg(ObjectTableSceneCfg):
 
 @configclass
 class ContactPrimitiveEnvCfg(HeldObjectEnvCfg):
-    """Push / press: the held envs' scene, action and DR, the object RESTING, unheld. Only the
-    reference reward exists for them."""
+    """Push / press: the held envs' scene, action and DR, the object RESTING, unheld. Their
+    hand-written rewards are `CONTACT_REWARD_CFGS`."""
 
     def __post_init__(self):
         super().__post_init__()
-        if _reward_tag != lab.REWARD_TAG:
+        tags = CONTACT_REWARD_CFGS[self.primitive]
+        if _reward_tag not in tags:
             raise KeyError(
-                f"{self.primitive} has only the reference reward {lab.REWARD_TAG!r}; "
+                f"{self.primitive} has the hand-written rewards {sorted(tags)}; "
                 f"{_reward_tag!r} is selected"
             )
-        self.reward_tag = lab.REWARD_TAG
+        self.reward_tag = _reward_tag
+        self.rewards = tags[_reward_tag]()
 
 
 @configclass
@@ -694,7 +714,6 @@ class PushEnvCfg(ContactPrimitiveEnvCfg):
         self.observations = PushObservationsCfg()
         self.events = PushEventsCfg()
         self.terminations = PushTerminationsCfg()
-        self.rewards = PushRewardsCfg()
 
 
 @configclass
@@ -716,7 +735,6 @@ class PressEnvCfg(ContactPrimitiveEnvCfg):
         self.observations = PressObservationsCfg()
         self.events = PressEventsCfg()
         self.terminations = PressTerminationsCfg()
-        self.rewards = PressRewardsCfg()
 
 
 CONTACT_ENV_CFGS = {"push": PushEnvCfg, "press": PressEnvCfg}

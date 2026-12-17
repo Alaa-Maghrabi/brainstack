@@ -780,6 +780,30 @@ class ContactWiringTest(unittest.TestCase):
         self.assertIn(
             "--task", primitive_train.check_argv(["--task", "Isaac-Synergy-Wipe-Franka-v0"])
         )
+        tag = lab.REWARD_TAG_PUSH_V2  # D51: push, and nothing else
+        self.assertIsNone(primitive_train.check_argv(["--task", lab.PUSH_TASK, "--reward", tag]))
+        for task in set(lab.ALL_TASKS.values()) - {lab.PUSH_TASK}:
+            why = primitive_train.check_argv(["--task", task, "--reward", tag])
+            self.assertIn("push only", why)
+
+    def test_the_push_variant_reaches_the_start_pose_and_keeps_the_slope_at_contact(self):
+        self.assertEqual(
+            lab.REWARD_PUSH_V2,
+            {"push": {"term": "approach", "replaces": "approach", "weight": 3.0, "std": 0.30}},
+        )
+        v2 = lab.REWARD_PUSH_V2["push"]
+
+        def pays(d, weight, std):
+            return weight * (1 - np.tanh(d / std))
+
+        gain = [
+            pays(0.26, w, s) - pays(0.31, w, s) for w, s in ((1.0, 0.10), (v2["weight"], v2["std"]))
+        ]
+        self.assertLess(gain[0], 0.01)  # the reference at the measured median start distance
+        self.assertGreater(gain[1], 0.2)
+        self.assertAlmostEqual(v2["weight"] / v2["std"], 1.0 / 0.10)
+        # waiting at the contact point stays far below what a finished push earns (4 + 4 + 2)
+        self.assertLess(v2["weight"], 0.5 * (4 + 4 + 2))
 
     def test_eval_cli_refuses_the_held_object_diagnostics_on_push_and_press(self):
         args = types.SimpleNamespace(
@@ -974,6 +998,34 @@ class EnvConfigTest(unittest.TestCase):
                     cls()
         finally:
             m.select_reward(lab.REWARD_TAG)
+
+    def test_the_push_variant_changes_the_approach_term_and_nothing_else(self):
+        m = _cfgs()
+        ref = m.PushEnvCfg()
+        self.assertIs(type(ref.rewards), m.PushRewardsCfg)  # the default did not move
+        self.assertEqual(
+            (ref.rewards.approach.weight, ref.rewards.approach.params["std"]), (1.0, 0.10)
+        )
+        try:
+            m.select_reward(lab.REWARD_TAG_PUSH_V2)
+            v2 = m.PushEnvCfg()
+            for cls in (m.PressEnvCfg, m.TransportEnvCfg, m.TiltEnvCfg):
+                with self.assertRaises(KeyError):
+                    cls()
+        finally:
+            m.select_reward(lab.REWARD_TAG)
+        self.assertEqual(v2.reward_tag, "handwritten-push-v2")
+        a, b = ref.to_dict(), v2.to_dict()
+        self.assertEqual(
+            (a.pop("reward_tag"), b.pop("reward_tag")), ("handwritten", "handwritten-push-v2")
+        )
+        self.assertEqual(
+            (b["rewards"]["approach"]["weight"], b["rewards"]["approach"]["params"]["std"]),
+            (3.0, 0.30),
+        )
+        b["rewards"]["approach"]["weight"], b["rewards"]["approach"]["params"]["std"] = 1.0, 0.10
+        self.assertEqual(a, b)
+        self.assertIn("never Eureka or H3 evidence", " ".join(m.PushRewardsV2Cfg.__doc__.split()))
 
     def test_one_primitive_per_env_and_no_wipe_scene(self):
         m = _cfgs()
