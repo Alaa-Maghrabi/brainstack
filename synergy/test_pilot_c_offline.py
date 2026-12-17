@@ -24,6 +24,7 @@ from synergy import (  # noqa: E402
     failures,
     generator,
     primitives,
+    schema,
     selector_pilot,
     splits,
     start_states,
@@ -118,6 +119,23 @@ def test_failing_rows_start_when_the_touch_goes_and_end_when_it_is_back():
         assert facts["touch_before"] and facts["lost_after"]
     meta, data = _episode("train", 3, "lift")
     assert not D.failing_rows({**meta, "failure_type": "knock_away"}, data).any()
+
+
+def test_the_hit_is_read_from_the_last_state_before_the_event_acts():
+    fz = schema.STATE_NAMES.index("contact_force.z")
+    meta, data = _episode("train", 3, "press", "contact_loss_press")
+    k = meta["failure_step"]
+    s = data["observation.state"] = data["observation.state"].copy()
+    s[k - 1, fz] = 0.0  # a bouncing hand that lands on the very step of the injection
+    assert s[k, fz] >= failures.CONTACT_MIN_N and D.episode_facts(meta, data)["touch_before"]
+    s[k, fz] = 0.0
+    assert not D.episode_facts(meta, data)["touch_before"]
+    meta, data = _episode("train", 3, "lift", "knock_away")
+    k, w = meta["failure_step"], schema.STATE_NAMES.index("gripper_width")
+    assert not D.touch_rows(meta, data)[k] and D.episode_facts(meta, data)["touch_before"]
+    s = data["observation.state"] = data["observation.state"].copy()
+    s[k - 1, w] = 0.0  # empty fingers on the row before the object is moved
+    assert not D.episode_facts(meta, data)["touch_before"]
 
 
 def test_nominal_stage_length_after_the_touch():

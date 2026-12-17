@@ -148,7 +148,10 @@ def episode_facts(meta: dict, data: dict) -> dict:
     }
     if k >= 0:
         touch = touch_rows(meta, data)
-        out["touch_before"] = bool(k > 0 and touch[k - 1])
+        # the last state before the event acts: an object offset already changed row k, a forced
+        # hand motion starts there, so its row k is the state the injector fired on
+        row = k if meta["failure"]["event"]["kind"] == "action_override" else k - 1
+        out["touch_before"] = bool(row >= 0 and touch[row])
         out["lost_after"] = bool((~touch[k : k + TOUCH_LOSS_STEPS + 1]).any())
     elif meta["failure_type"] == "none":
         out["touch_s"] = nominal_touch_seconds(meta, data)
