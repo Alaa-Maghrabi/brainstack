@@ -134,6 +134,13 @@ def _run(env_cfg, args, t0: float) -> int:
     def f32(x):
         return torch.as_tensor(np.asarray(x), device=dev, dtype=torch.float32)
 
+    def step(action):
+        """One control step. An env that resets itself inside a measurement or a scored episode
+        would be read in its next episode: that is an error of this check, never a reading."""
+        _, _, terminated, truncated, _ = env.step(action)
+        if bool((terminated | truncated).any()):
+            raise RuntimeError("an env timed out or terminated in the middle of a measurement")
+
     def push(newtons: float):
         """A constant force on the stamp's centre of mass, straight down."""
         f = torch.zeros(n, 1, 3, device=dev)
@@ -149,7 +156,7 @@ def _run(env_cfg, args, t0: float) -> int:
         action = stamp_mdp.tcp_action(env, pos, f32(quat), lab.SCRIPT_MAX_DPOS, lab.SCRIPT_MAX_DROT)
         if gripper is not None:
             action[:, 6] = gripper
-        env.step(action)
+        step(action)
 
     def lower(height, goal):
         """Integral force loop on the height of the foot."""
@@ -167,12 +174,12 @@ def _run(env_cfg, args, t0: float) -> int:
             move(z0 + (gap - z0) * s, axis, np.zeros(n))
         return torch.full((n,), float(gap), device=dev)
 
-    def window(step, steps=WINDOW):
+    def window(action, steps=WINDOW):
         """`steps` control steps: the stamp force at every physics step, the grip and what the
         helper's default finger sensors read."""
         rows = {"f": [], "grip": [], "default": []}
         for _ in range(steps):
-            step()
+            step(action)
             src = stamp_lab.FORCE_SOURCE
             rows["f"].append(
                 force.normal_force_history(env, src.surface_normal, src.sensor_names, True)
@@ -208,20 +215,21 @@ def _run(env_cfg, args, t0: float) -> int:
 
         def settle(action, steps=SETTLE):
             for _ in range(steps):
-                env.step(action)
+                step(action)
 
         # free: the stamp alone on the surface, the open hand far above
         env.reset()
         weight = (stamp_mdp.stamp_mass(env) * gravity).cpu().numpy()
         spot = origins + torch.tensor([0.45, 0.20, p.surface_top + p.length + 0.001], device=dev)
         down = torch.tensor(stamp_lab.TOOL_DOWN, device=dev).expand(n, 4)
-        env.step(let_go)
+        step(let_go)
         stamp_mdp.write_stamp(env, spot, down)
         settle(let_go, 2 * SETTLE)  # the round stamp falls over: let it come to rest
         for ext in stamp_lab.EXTERNAL_LOADS:
+            env.episode_length_buf[:] = 0
             push(ext)
             settle(let_go)
-            f, _, _ = window(lambda: env.step(let_go))
+            f, _, _ = window(let_go)
             rec["loads"].append(stamp_lab.load_case("free", ext, f.mean(-1), weight + ext))
         push(0.0)
 
@@ -230,7 +238,7 @@ def _run(env_cfg, args, t0: float) -> int:
         for ext in stamp_lab.GRIP_ONLY_LOADS:
             push(ext)
             settle(hold)
-            f, grip, default = window(lambda: env.step(hold))
+            f, grip, default = window(hold)
             rec["grip_only"].append(
                 {
                     "external_n": ext,
@@ -271,9 +279,10 @@ def _run(env_cfg, args, t0: float) -> int:
             stiffness=torch.zeros_like(gains), joint_ids=arm_ids
         )
         for ext in stamp_lab.EXTERNAL_LOADS:
+            env.episode_length_buf[:] = 0  # longer than an episode: no time-out here
             push(ext)
             settle(hold)
-            f, grip, default = window(lambda: env.step(hold))
+            f, grip, default = window(hold)
             case = stamp_lab.load_case("gripped", ext, f.mean(-1), weight + ext, grip)
             case["default_helper_abs_max_n"] = round(float(np.abs(default).max()), 6)
             rec["loads"].append(case)
