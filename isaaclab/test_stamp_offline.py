@@ -436,6 +436,9 @@ class Rules(unittest.TestCase):
         self.assertIsNone(sel(self.table([1.0, 0.89] + [1.0] * 7)))  # 5 deg wide
         self.assertIsNone(sel(self.table([0.5] + [1.0] * 8)))
         self.assertIsNone(sel(self.table([1.0] * 9, n=39)))
+        # ... and a run that small is an error, not "not feasible"
+        self.assertEqual(len(stamp_lab.thin_bins(self.table([1.0] * 9, n=39))), 9)
+        self.assertEqual(stamp_lab.thin_bins(self.table([0.0] * 9, n=40)), [])
 
     def test_shape(self):
         wide, narrow = self.table([1.0] * 5 + [0.0] * 4), self.table([1.0] * 3 + [0.0] * 6)

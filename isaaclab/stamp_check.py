@@ -420,7 +420,10 @@ def _run(env_cfg, args, t0: float) -> int:
                 chosen = stamp_lab.select_range(table)
                 stats["sweep"] = {**summary(sweep), "bins": table, "selected_deg": chosen}
                 print(f"STAMP_CHECK_SWEEP: {json.dumps(stats['sweep'])}", flush=True)
-                if chosen is None:
+                problems += stamp_lab.thin_bins(table)
+                if problems:
+                    pass  # too small a run: no verdict on feasibility
+                elif chosen is None:
                     infeasible = f"stamp {p.name!r}: no 10 deg wide range with 90 % per bin"
                 else:
                     env._stamp_params = replace(

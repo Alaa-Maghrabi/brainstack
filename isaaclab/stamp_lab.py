@@ -455,6 +455,16 @@ def bin_table(angle_rad, success) -> list[dict]:
     return rows
 
 
+def thin_bins(table: list[dict]) -> list[str]:
+    """Bins with too few episodes to judge: the run was too small, which says nothing about
+    feasibility."""
+    return [
+        f"sweep bin {t['from_deg']:g}-{t['to_deg']:g} deg: {t['episodes']} episodes, need {MIN_BIN_EPISODES}"
+        for t in table
+        if t["episodes"] < MIN_BIN_EPISODES
+    ]
+
+
 def select_range(table: list[dict]) -> tuple[float, float] | None:
     """The contiguous bins from the lowest angle up in which the scripted rock succeeds in at
     least 90 % of the episodes: (lo, hi) deg, or None when they span less than 10 deg."""
