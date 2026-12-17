@@ -130,6 +130,67 @@ TRANSPORT_MIN_DISTANCE = 0.10  # m from the object's start: no trivially solved 
 TILT_ANGLE_RANGE = (math.radians(30.0), math.radians(60.0))
 RELEASE_DISTANCE = 2 * primitives.HELD_TOL  # m from the TCP: the episode ends, a failure
 
+# ------------------------------------------- push and press (D41, t_e71d3bf6)
+# Two more single-primitive envs on the same scene, action, observation contract and scorer
+# module. They are NOT in `TASKS` (the held-object pair the Eureka harness, the executor and
+# the transport / tilt wrappers read); `ALL_TASKS` has all four. Push and press are never
+# co-active here (press+push = the held-out wipe pair), and neither env uses the wipe scene
+# or takes a band, friction or path setting from it.
+PUSH_TASK = "Isaac-Synergy-Push-Franka-v0"
+PRESS_TASK = "Isaac-Synergy-Press-Franka-v0"
+CONTACT_TASKS = {"push": PUSH_TASK, "press": PRESS_TASK}
+ALL_TASKS = {**TASKS, **CONTACT_TASKS}
+
+# Both start with the arm at the hold pose (+ JOINT_NOISE), the fingers CLOSED on nothing
+# (width 0: a pusher / presser, and `primitives.held` is false by construction) and the
+# gripper commanded closed; the object rests on the surface, unheld.
+FINGERS_CLOSED = 0.0  # m per finger at the reset
+TABLE_TOP = start_states.TABLE_Z  # m, the stock lift table's top face, env frame
+SPAWN_CLEARANCE = start_states.SPAWN_CLEARANCE  # m: the object is dropped from just above
+OBJECT_XY_RANGES = (start_states.OBJECT_X, start_states.OBJECT_Y)  # m, root frame
+OBJECT_YAW_RANGE = (-math.pi, math.pi)  # rad about the vertical
+# m in the table plane between the object's centre and the TCP at the reset: the hand never
+# starts on (or in) the object.
+START_TCP_CLEARANCE = 0.08
+START_REDRAWS = 16  # rejection redraws of the object's xy (then the last draw is kept)
+
+# push (PLAN.md 4.3 #7): direction = towards the workspace centre +- 60 deg and distance
+# 5-12 cm, the Synergy task generator's ranges (synergy/generator.py make_plan), so a pushed
+# object stays on the table. Direction (unit, world xy) and distance are the command.
+PUSH_CENTRE = (0.5, 0.0)  # m, root frame
+PUSH_DIR_SPREAD = math.pi / 3  # rad either side of the direction to the centre
+PUSH_DISTANCE_RANGE = (0.05, 0.12)  # m
+OFF_TABLE_DROP = 0.05  # m below the surface top: the object fell off, the episode ends
+
+# press (PLAN.md 4.3 #11): a kinematic slab on the table is the pressed surface (a rigid body,
+# so the finger sensors can filter against it: D23(b)); the press point is any point of the
+# workspace box on its top face, at least PRESS_OBJECT_CLEARANCE from the object (the
+# generator's rule). The slab is wider than the box so a press near a box edge stays on it.
+PRESS_SURFACE_SIZE = (0.40, 0.70, 0.02)  # m (x, y, thickness)
+PRESS_SURFACE_POS = (0.50, 0.0, TABLE_TOP + PRESS_SURFACE_SIZE[2] / 2)  # m, env frame
+PRESS_SURFACE_TOP = PRESS_SURFACE_POS[2] + PRESS_SURFACE_SIZE[2] / 2
+PRESS_SURFACE_NORMAL = (0.0, 0.0, 1.0)  # outward normal of the top face, world
+PRESS_POINT_RANGES = (start_states.OBJECT_X, start_states.OBJECT_Y)  # m, root frame xy
+PRESS_OBJECT_CLEARANCE = 0.12  # m, press point to the object's centre (generator.make_plan)
+# Surface friction, per env (PhysX materials are per env, D20(d)). A NEW range (DECISIONS
+# D41): the object ID interval, which holds the contact-force check's measured 1.0 (D23);
+# NOT the wipe's 0.4 (D25(b)): a press does not slide.
+PRESS_SURFACE_FRICTION_RANGE = (0.8, 1.2)
+# The force the fingertips can HOLD on this arm and action, measured (t_4c690eba / t_99625caa,
+# DECISIONS D23): every env settled from 5.4 N (1.5 mm) to 19 N (5 mm); lower depths settled in
+# only 12/16 and 14/16 envs, deeper ones never. Every training band lies inside it.
+PRESS_FORCE_MEASURED = (5.4, 19.0)  # N
+# Training band per episode: force_min ~ U(5.4, 11), width ~ U(4, 8), force_max = min + width
+# (<= 19 N). Primitive-TRAINING parameters (D41): not fitted to the wipe, not the open
+# prereg wipe band, not the generator's 10 N-wide band (its upper end, 20 N, is past 19).
+# 4 N is 70x the measured noise (0.03-0.06 N).
+PRESS_FORCE_MIN_RANGE = (5.4, 11.0)  # N
+PRESS_BAND_WIDTH_RANGE = (4.0, 8.0)  # N
+# The per-step force sample the press clock reads: `force.normal_force(reduce="last",
+# require_filtered=True)` of the two finger sensors against the slab (the wipe's per-step
+# press post-condition reads the same sample, D25(d)/(h)).
+PRESS_FORCE_REDUCE = "last"
+
 # ------------------------------------------------- scripted reference controller
 SCRIPT_MAX_DPOS = 0.05  # m, cap on the commanded offset (generator.MAX_STEP_POS)
 SCRIPT_MAX_DROT = 0.30  # rad (generator.MAX_STEP_ROT)
@@ -153,10 +214,32 @@ def dr_ranges_are_id_only() -> list[str]:
     for name, mine in (
         ("object_mass", OBJECT_MASS_RANGE),
         ("object_friction", OBJECT_FRICTION_RANGE),
+        # the press surface's friction is a contact friction like the object's: kept off
+        # test_shift's friction interval too
+        ("object_friction", PRESS_SURFACE_FRICTION_RANGE),
     ):
         lo, hi = splits.DR_SHIFT[name]
         if mine[0] <= hi and lo <= mine[1]:
             problems.append(f"{name} range {mine} overlaps test_shift's {(lo, hi)}")
+    return problems
+
+
+def press_band_problems() -> list[str]:
+    """Empty when every training band the ranges can draw lies inside the measured holdable
+    force range, is ordered (0 < min < max) and wider than zero."""
+    lo = PRESS_FORCE_MIN_RANGE[0]
+    hi = PRESS_FORCE_MIN_RANGE[1] + PRESS_BAND_WIDTH_RANGE[1]
+    problems = []
+    if not 0 < PRESS_FORCE_MIN_RANGE[0] <= PRESS_FORCE_MIN_RANGE[1]:
+        problems.append(f"force_min range {PRESS_FORCE_MIN_RANGE} is not an ordered positive range")
+    if not 0 < PRESS_BAND_WIDTH_RANGE[0] <= PRESS_BAND_WIDTH_RANGE[1]:
+        problems.append(
+            f"band width range {PRESS_BAND_WIDTH_RANGE} is not an ordered positive range"
+        )
+    if lo < PRESS_FORCE_MEASURED[0] - 1e-9 or hi > PRESS_FORCE_MEASURED[1] + 1e-9:
+        problems.append(
+            f"bands span {lo}-{hi} N, outside the measured holdable range {PRESS_FORCE_MEASURED} N"
+        )
     return problems
 
 

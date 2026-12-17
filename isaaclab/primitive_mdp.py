@@ -44,9 +44,11 @@ from isaaclab.utils.math import (  # noqa: E402
     subtract_frame_transforms,
 )
 
+import force  # noqa: E402  (Kit-free)
 import primitive_eval  # noqa: E402
 import primitive_lab as lab  # noqa: E402
 from ik_actions import TcpDifferentialIKAction  # noqa: E402
+from synergy.executor import observation as shared_obs  # noqa: E402  (pure numpy / torch)
 
 COMMAND = primitive_eval.COMMAND_NAME
 
@@ -206,10 +208,30 @@ def _finger_ids(env, robot) -> list[int]:
     return ids
 
 
+def has_press_sensors(env) -> bool:
+    """The scene carries the two finger sensors filtered against the pressed surface (press)."""
+    sensors = getattr(env.scene, "sensors", {}) or {}
+    return all(name in sensors for name in force.PRESS_SENSORS)
+
+
+def press_normal_force(env) -> torch.Tensor:
+    """(N,) the press post-condition's per-step sample: the surface's force on the two
+    fingertips along its outward normal (`force.normal_force`, filtered sensors only, 0 for an
+    env reset and not stepped since; DECISIONS D23, D41)."""
+    return force.normal_force(
+        env,
+        lab.PRESS_SURFACE_NORMAL,
+        force.PRESS_SENSORS,
+        reduce=lab.PRESS_FORCE_REDUCE,
+        require_filtered=True,
+    )
+
+
 def sim_state(env) -> dict:
-    """The post-condition inputs (`primitive_eval.STATE_KEYS`), one row per env, WORLD frame."""
+    """The post-condition inputs (`primitive_eval.STATE_KEYS`), one row per env, WORLD frame;
+    plus `normal_force` (N,) in a scene with the press sensors."""
     robot, obj, ee = env.scene["robot"], env.scene["object"], env.scene["ee_frame"]
-    return {
+    out = {
         "ee_pos": _t(ee.data.target_pos_w)[..., 0, :],
         "ee_quat": _t(ee.data.target_quat_w)[..., 0, :],
         "gripper_width": _t(robot.data.joint_pos)[:, _finger_ids(env, robot)].sum(-1),
@@ -218,6 +240,9 @@ def sim_state(env) -> dict:
         "obj_quat": _t(obj.data.root_quat_w),
         "object_width": object_size(env)[:, lab.WIDTH_AXIS],
     }
+    if has_press_sensors(env):
+        out["normal_force"] = press_normal_force(env)
+    return out
 
 
 # ------------------------------------------------------------------- reset
@@ -279,6 +304,81 @@ def reset_held_object(
     )
 
 
+def reset_object_on_surface(
+    env,
+    env_ids,
+    joint_noise: float,
+    surface_top: float,
+    xy_ranges=lab.OBJECT_XY_RANGES,
+    yaw_range=lab.OBJECT_YAW_RANGE,
+    tcp_clearance: float = lab.START_TCP_CLEARANCE,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
+):
+    """Start a push / press episode (DECISIONS.md D41): the object RESTS on the surface, unheld.
+
+    Arm joints = `primitive_lab.HOLD_JOINT_POS` + U(+-joint_noise), clamped to the soft limits;
+    fingers closed on nothing (`FINGERS_CLOSED`, position target closed, gripper commanded
+    closed by `GripperCommandAction.reset`), so `primitives.held` is false. The object: xy
+    uniform in `xy_ranges` (root frame), redrawn while it is within `tcp_clearance` of the
+    TCP's xy, yaw uniform in `yaw_range` about the vertical, its bottom `SPAWN_CLEARANCE` above
+    `surface_top`, at rest. No physics step is taken.
+    """
+    robot, obj = env.scene[asset_cfg.name], env.scene[object_cfg.name]
+    n = len(env_ids)
+    dev = env.device
+    arm_ids, _ = robot.find_joints(lab.ARM_JOINTS)
+    finger_ids = _finger_ids(env, robot)
+    hand_idx = robot.find_bodies(lab.HAND_BODY)[0][0]
+
+    q = _t(robot.data.default_joint_pos)[env_ids].clone()
+    hold = torch.tensor(lab.HOLD_JOINT_POS, device=dev, dtype=torch.float32)
+    q[:, arm_ids] = hold + sample_uniform(-joint_noise, joint_noise, (n, len(arm_ids)), dev)
+    limits = _t(robot.data.soft_joint_pos_limits)[env_ids]
+    q = torch.clamp(q, limits[..., 0], limits[..., 1])
+    q[:, finger_ids] = lab.FINGERS_CLOSED
+    robot.write_joint_position_to_sim_index(position=q, env_ids=env_ids)
+    robot.write_joint_velocity_to_sim_index(velocity=torch.zeros_like(q), env_ids=env_ids)
+    target = q.clone()
+    target[:, finger_ids] = 0.0
+    robot.set_joint_position_target_index(target=target, env_ids=env_ids)
+
+    hand = fresh_link_poses(robot)[env_ids, hand_idx]
+    offset = torch.tensor(lab.TCP_OFFSET, device=dev, dtype=torch.float32).expand(n, 3)
+    tcp_w, _ = combine_frame_transforms(hand[:, :3], hand[:, 3:7], offset)
+    root = _t(robot.data.root_pos_w)[env_ids, :3]
+    tcp_xy = (tcp_w - root)[:, :2]
+    xy = sample_start_xy(tcp_xy, xy_ranges, tcp_clearance, dev)
+
+    size = object_size(env)[env_ids]
+    yaw = sample_uniform(yaw_range[0], yaw_range[1], (n,), dev)
+    up = torch.zeros(n, 3, device=dev)
+    up[:, 2] = 1.0
+    pos = torch.zeros(n, 3, device=dev)
+    pos[:, :2] = xy
+    pos[:, 2] = surface_top + size[:, 2] / 2 + lab.SPAWN_CLEARANCE
+    pose = torch.cat([pos + root, quat_from_angle_axis(yaw, up)], dim=-1)
+    obj.write_root_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
+    obj.write_root_velocity_to_sim_index(
+        root_velocity=torch.zeros(n, 6, device=dev), env_ids=env_ids
+    )
+
+
+def sample_start_xy(avoid_xy, xy_ranges, clearance: float, device) -> torch.Tensor:
+    """(n, 2) xy uniform in `xy_ranges`, redrawn (`START_REDRAWS` times at most) where it lies
+    within `clearance` of `avoid_xy` (n, 2)."""
+    lo = torch.tensor([r[0] for r in xy_ranges], device=device)
+    hi = torch.tensor([r[1] for r in xy_ranges], device=device)
+    n = avoid_xy.shape[0]
+    xy = sample_uniform(lo, hi, (n, 2), device)
+    for _ in range(lab.START_REDRAWS):
+        near = torch.linalg.norm(xy - avoid_xy, dim=-1) < clearance
+        if not bool(near.any()):
+            break
+        xy[near] = sample_uniform(lo, hi, (int(near.sum()), 2), device)
+    return xy
+
+
 # ---------------------------------------------------------------- commands
 class PrimitiveCommand(CommandTerm):
     """Parameters of one primitive, drawn once per episode (never mid-episode: the env's
@@ -286,12 +386,13 @@ class PrimitiveCommand(CommandTerm):
     "when the primitive became active" (D9), and logs the post-condition as metrics."""
 
     primitive = ""
+    dim = 3  # values in `command` (press: 5)
 
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
         self.robot = env.scene[cfg.asset_name]
         self.obj = env.scene[cfg.object_name]
-        self._command = torch.zeros(self.num_envs, 3, device=self.device)
+        self._command = torch.zeros(self.num_envs, self.dim, device=self.device)
         self.ref_obj_pos_w = torch.zeros(self.num_envs, 3, device=self.device)
         self.ref_obj_quat_w = torch.zeros(self.num_envs, 4, device=self.device)
         self.ref_obj_quat_w[:, 3] = 1.0
@@ -318,15 +419,18 @@ class PrimitiveCommand(CommandTerm):
     def _update_command(self):
         pass
 
+    def success_now(self, state: dict) -> torch.Tensor:
+        """The post-condition NOW (`primitive_eval.success`)."""
+        return primitive_eval.success(self.primitive, state, self.params(), self.ref_obj_quat_w)
+
+    def error_now(self, state: dict) -> torch.Tensor:
+        return primitive_eval.error(self.primitive, state, self.params(), self.ref_obj_quat_w)
+
     def _update_metrics(self):
         state = sim_state(self._env)
-        err = primitive_eval.error(self.primitive, state, self.params(), self.ref_obj_quat_w)
-        is_held = primitive_eval.held(state)
-        self.metrics["error"][:] = err
-        self.metrics["held"][:] = is_held.float()
-        self.metrics["success"][:] = (
-            is_held & (err <= primitive_eval.tolerance(self.primitive))
-        ).float()
+        self.metrics["error"][:] = self.error_now(state)
+        self.metrics["held"][:] = primitive_eval.held(state).float()
+        self.metrics["success"][:] = self.success_now(state).float()
 
 
 class TransportCommand(PrimitiveCommand):
@@ -368,6 +472,93 @@ class TiltCommand(PrimitiveCommand):
         self._command[env_ids] = torch.stack(
             [torch.cos(heading), torch.sin(heading), angle], dim=-1
         )
+
+
+class PushCommand(PrimitiveCommand):
+    """`command` = (dir_x, dir_y, distance): a unit horizontal direction in the world frame,
+    towards the workspace centre `PUSH_CENTRE` +- `cfg.direction_spread` from where the object
+    starts, and the distance (m) to push the unheld object along it (DECISIONS D41)."""
+
+    primitive = "push"
+
+    def _sample(self, env_ids):
+        n = len(env_ids)
+        start_b = self.ref_obj_pos_w[env_ids] - _t(self.robot.data.root_pos_w)[env_ids, :3]
+        centre = torch.tensor(self.cfg.centre, device=self.device)
+        to_centre = centre - start_b[:, :2]
+        heading = torch.atan2(to_centre[:, 1], to_centre[:, 0]) + sample_uniform(
+            -self.cfg.direction_spread, self.cfg.direction_spread, (n,), self.device
+        )
+        dist = sample_uniform(
+            self.cfg.distance_range[0], self.cfg.distance_range[1], (n,), self.device
+        )
+        self._command[env_ids] = torch.stack([torch.cos(heading), torch.sin(heading), dist], dim=-1)
+
+    def success_now(self, state: dict) -> torch.Tensor:
+        return primitive_eval.success("push", state, self.params(), ref_pos=self.ref_obj_pos_w)
+
+    def error_now(self, state: dict) -> torch.Tensor:
+        return primitive_eval.error("push", state, self.params(), ref_pos=self.ref_obj_pos_w)
+
+
+class PressCommand(PrimitiveCommand):
+    """`command` = (point_x, point_y, point_z, force_min, force_max): the surface point (robot
+    root frame, on the slab's top face, at least `cfg.object_clearance` from the object) and
+    the normal-force band (N), drawn per episode (DECISIONS D41). Keeps the press CLOCK
+    (`primitive_eval.PressTimer`, one per env): `update_clock` once per env step (the
+    `press_clock` termination term, after physics and before any reset), restarted for the
+    envs this term resamples, i.e. the envs being reset, and only those."""
+
+    primitive = "press"
+    dim = 5
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.timer = primitive_eval.PressTimer(self.num_envs, env.step_dt, like=self._command)
+        self.metrics["in_band_s"] = torch.zeros(self.num_envs, device=self.device)
+
+    def _resample_command(self, env_ids):
+        super()._resample_command(env_ids)
+        self.timer.reset(env_ids)
+
+    def _sample(self, env_ids):
+        n = len(env_ids)
+        root = _t(self.robot.data.root_pos_w)[env_ids, :3]
+        obj_xy = (self.ref_obj_pos_w[env_ids] - root)[:, :2]
+        xy = sample_start_xy(obj_xy, self.cfg.point_ranges, self.cfg.object_clearance, self.device)
+        f_min = sample_uniform(
+            self.cfg.force_min_range[0], self.cfg.force_min_range[1], (n,), self.device
+        )
+        width = sample_uniform(
+            self.cfg.band_width_range[0], self.cfg.band_width_range[1], (n,), self.device
+        )
+        z = torch.full((n,), float(self.cfg.surface_top), device=self.device)
+        self._command[env_ids] = torch.stack([xy[:, 0], xy[:, 1], z, f_min, f_min + width], dim=-1)
+
+    @property
+    def point_w(self) -> torch.Tensor:
+        return self._command[:, :3] + _t(self.robot.data.root_pos_w)[:, :3]
+
+    def params(self) -> torch.Tensor:
+        """(N, 5): the point in the WORLD frame + the band (`primitive_eval` press params)."""
+        return torch.cat([self.point_w, self._command[:, 3:]], dim=-1)
+
+    def update_clock(self, normal_force: torch.Tensor) -> torch.Tensor:
+        return self.timer.update(normal_force, self._command[:, 3], self._command[:, 4])
+
+    @property
+    def in_band_s(self) -> torch.Tensor:
+        return self.timer.in_band_s
+
+    def success_now(self, state: dict) -> torch.Tensor:
+        return primitive_eval.success("press", state, self.params(), in_band_s=self.in_band_s)
+
+    def error_now(self, state: dict) -> torch.Tensor:
+        return primitive_eval.error("press", state, self.params())
+
+    def _update_metrics(self):
+        super()._update_metrics()
+        self.metrics["in_band_s"][:] = self.in_band_s.float()
 
 
 def _term(env, command_name: str = COMMAND) -> PrimitiveCommand:
@@ -415,6 +606,69 @@ def primitive_progress(env, command_name: str = COMMAND) -> torch.Tensor:
     return primitive_eval.tilt_rotvec(state, term.ref_obj_quat_w)
 
 
+def last_command(env) -> torch.Tensor:
+    """(N, 7) the previous command in COMMAND units (`observation.FIELDS` "last_command"):
+    the arm term's processed delta pose (after scale and bound) + the gripper command clipped
+    to [0, 1]; `observation.RESET_COMMAND` for an env that has not stepped since its reset
+    (the arm term's processed action is NOT zeroed on a reset)."""
+    am = env.action_manager
+    arm = am.get_term("arm_action").processed_actions
+    grip = torch.clamp(am.get_term("gripper_action").raw_actions[:, :1], 0.0, 1.0)
+    return primitive_eval.mask_reset_command(
+        torch.cat([arm, grip], dim=-1), env.episode_length_buf == 0, shared_obs.RESET_COMMAND
+    )
+
+
+def shared_state(env, command_name: str = COMMAND) -> dict:
+    """`observation.STATE_KEYS` of this env (world frame): the executor's ONE observation
+    input (`synergy/executor/observation.py`, priv-v1). Activation = the reset (the command
+    term's reference pose). `contact_force` = the surface's force on the fingertips where the
+    scene has the press sensors, else None (`force_valid` = 0)."""
+    robot = env.scene["robot"]
+    term = _term(env, command_name)
+    ids = _franka_joint_ids(env, robot)
+    sim = sim_state(env)
+    return {
+        "joint_pos": _t(robot.data.joint_pos)[:, ids],
+        "joint_vel": _t(robot.data.joint_vel)[:, ids],
+        "root_pos": _t(robot.data.root_pos_w)[:, :3],
+        "root_quat": _t(robot.data.root_quat_w),
+        "ee_pos": sim["ee_pos"],
+        "ee_quat": sim["ee_quat"],
+        "obj_pos": sim["obj_pos"],
+        "obj_quat": sim["obj_quat"],
+        "obj_size": object_size(env),
+        "ref_obj_pos": term.ref_obj_pos_w,
+        "ref_obj_quat": term.ref_obj_quat_w,
+        "contact_force": force.contact_force(env, require_filtered=True)
+        if has_press_sensors(env)
+        else None,
+        "last_command": last_command(env),
+    }
+
+
+def _franka_joint_ids(env, robot) -> list[int]:
+    ids = getattr(env, "_synergy_franka_joint_ids", None)
+    if ids is None:
+        arm, _ = robot.find_joints(lab.ARM_JOINTS)
+        ids = [int(i) for i in arm] + _finger_ids(env, robot)
+        if len(ids) != shared_obs.N_JOINTS:
+            raise RuntimeError(f"found {len(ids)} Franka joints, expected {shared_obs.N_JOINTS}")
+        env._synergy_franka_joint_ids = ids
+    return ids
+
+
+def shared_observation(env, command_name: str = COMMAND) -> torch.Tensor:
+    """(N, 56) the executor's shared observation `priv-v1` (`observation.build`)."""
+    return shared_obs.build(shared_state(env, command_name))
+
+
+def press_clock_obs(env, command_name: str = COMMAND) -> torch.Tensor:
+    """(N, 1) seconds in band without a break (< 0 = out of band): the press clock, so the
+    press policy sees the memory its post-condition has."""
+    return _term(env, command_name).in_band_s.float()[:, None]
+
+
 # ------------------------------------------------- hand-written reference reward
 # reward=handwritten (DECISIONS.md D19): a reference and a backup teacher. Never Eureka or
 # H3 evidence. Every term reads the same post-condition code as the scorer.
@@ -433,10 +687,7 @@ def held_tracking(env, std: float, command_name: str = COMMAND) -> torch.Tensor:
 
 def post_condition(env, command_name: str = COMMAND) -> torch.Tensor:
     """1 while the post-condition holds."""
-    term = _term(env, command_name)
-    return primitive_eval.success(
-        term.primitive, sim_state(env), term.params(), term.ref_obj_quat_w
-    ).float()
+    return _term(env, command_name).success_now(sim_state(env)).float()
 
 
 def off_axis_rotation(env, std: float, command_name: str = COMMAND) -> torch.Tensor:
@@ -456,6 +707,52 @@ def position_drift(env, std: float, command_name: str = COMMAND) -> torch.Tensor
     )
 
 
+# push / press references (reward=handwritten, D19, D41): untrained; every term reads the
+# same post-condition code as the scorer.
+def push_contact_point(env, command_name: str = COMMAND) -> torch.Tensor:
+    """(N, 3) world: where the closed fingertips should be to push the object along the
+    command's direction: behind its centre by half its footprint along the direction plus
+    1.5 cm, at its centre height."""
+    term = _term(env, command_name)
+    state = sim_state(env)
+    u = torch.cat([term.command[:, :2], torch.zeros_like(term.command[:, :1])], dim=-1)
+    half = 0.5 * object_size(env)[:, :2].max(dim=-1).values + 0.015
+    return state["obj_pos"] - u * half[:, None]
+
+
+def push_approach(env, std: float, command_name: str = COMMAND) -> torch.Tensor:
+    """1 - tanh(|TCP - push contact point| / std)."""
+    point = push_contact_point(env, command_name)
+    return 1 - torch.tanh(torch.linalg.norm(sim_state(env)["ee_pos"] - point, dim=-1) / std)
+
+
+def push_progress(env, std: float, command_name: str = COMMAND) -> torch.Tensor:
+    """1 - tanh(|along - distance| / std): the push post-condition's own error."""
+    term = _term(env, command_name)
+    return 1 - torch.tanh(term.error_now(sim_state(env)) / std)
+
+
+def push_lateral(env, std: float, command_name: str = COMMAND) -> torch.Tensor:
+    """tanh(lateral error / std): a push is along its direction."""
+    term = _term(env, command_name)
+    _, lateral = primitive_eval.push_components(sim_state(env), term.params(), term.ref_obj_pos_w)
+    return torch.tanh(lateral / std)
+
+
+def press_approach(env, std: float, command_name: str = COMMAND) -> torch.Tensor:
+    """1 - tanh(|TCP - press point| / std)."""
+    term = _term(env, command_name)
+    return 1 - torch.tanh(torch.linalg.norm(sim_state(env)["ee_pos"] - term.point_w, dim=-1) / std)
+
+
+def press_band(env, std: float, command_name: str = COMMAND) -> torch.Tensor:
+    """While touching (normal force > `force.CONTACT_THRESHOLD`): 1 - tanh(N outside the band / std)."""
+    term = _term(env, command_name)
+    state = sim_state(env)
+    touching = (state["normal_force"] > force.CONTACT_THRESHOLD).float()
+    return touching * (1 - torch.tanh(term.error_now(state) / std))
+
+
 def arm_action_rate_l2(env) -> torch.Tensor:
     """Squared change of the 6 delta-pose actions (the gripper column is left out: one flip
     of it is not a jerk of the arm)."""
@@ -468,6 +765,21 @@ def object_released(env, max_distance: float) -> torch.Tensor:
     """The object is more than `max_distance` from the TCP: it left the hand."""
     state = sim_state(env)
     return torch.linalg.norm(state["obj_pos"] - state["ee_pos"], dim=-1) > max_distance
+
+
+def object_off_surface(env, surface_top: float, drop: float = lab.OFF_TABLE_DROP) -> torch.Tensor:
+    """The object's centre is more than `drop` below the surface top: it fell off."""
+    origin_z = _t(env.scene["robot"].data.root_pos_w)[:, 2]
+    return sim_state(env)["obj_pos"][:, 2] - origin_z < surface_top - drop
+
+
+def press_clock(env, command_name: str = COMMAND) -> torch.Tensor:
+    """Never terminates: advances the press clock by one sample per env step. A termination
+    term because the termination manager runs once per env step after the physics and BEFORE
+    the resets (wipe_mdp.track_progress); the reset envs' clocks are restarted by their
+    command resample."""
+    _term(env, command_name).update_clock(press_normal_force(env))
+    return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
 
 
 # ------------------------------------------------ scripted reference controllers

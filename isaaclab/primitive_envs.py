@@ -31,6 +31,14 @@ API for the tasks that follow (Eureka registration, tracked PPO runs):
   * `make isaaclab.prim.{check,train,eval}` (scripts/primitive.sh)
 
 Transport and tilt are never co-activated here: transport+tilt (pour) is a held-out pair.
+
+PUSH and PRESS (DECISIONS.md D41, `Isaac-Synergy-{Push,Press}-Franka-v0`): the same scene,
+action, randomisation partition and scorer module, with the object RESTING on the surface,
+unheld, and the fingers closed on nothing (`primitive_mdp.reset_object_on_surface`). Their
+policy observation is the executor's shared `priv-v1` vector (56,) + the command (push 3,
+press 5) (+ the press clock, 1). Press adds a kinematic slab (the pressed surface) and one
+filtered contact sensor per finger (D23). Press and push are never co-activated here either
+(press+push = the held-out wipe pair), and neither env uses the wipe scene.
 """
 
 from __future__ import annotations
@@ -44,6 +52,8 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 # Config classes ONLY: nothing here may load pxr before Kit (z1_mdp.py docstring).
+import isaaclab.sim as sim_utils  # noqa: E402
+from isaaclab.assets import RigidObjectCfg  # noqa: E402
 from isaaclab.controllers.differential_ik_cfg import DifferentialIKControllerCfg  # noqa: E402
 from isaaclab.envs.mdp.actions.actions_cfg import (  # noqa: E402
     DifferentialInverseKinematicsActionCfg,
@@ -56,6 +66,7 @@ from isaaclab.managers import ObservationTermCfg as ObsTerm  # noqa: E402
 from isaaclab.managers import RewardTermCfg as RewTerm  # noqa: E402
 from isaaclab.managers import SceneEntityCfg  # noqa: E402
 from isaaclab.managers import TerminationTermCfg as DoneTerm  # noqa: E402
+from isaaclab.sensors.contact_sensor.contact_sensor_cfg import ContactSensorCfg  # noqa: E402
 from isaaclab.utils.configclass import configclass  # noqa: E402
 
 from isaaclab_tasks.manager_based.manipulation.lift import mdp  # noqa: E402
@@ -63,7 +74,9 @@ from isaaclab_tasks.manager_based.manipulation.lift.config.franka import ik_rel_
 from isaaclab_tasks.manager_based.manipulation.lift.config.franka.agents.rsl_rl_ppo_cfg import (  # noqa: E402
     LiftCubePPORunnerCfg,
 )
+from isaaclab_tasks.manager_based.manipulation.lift.lift_env_cfg import ObjectTableSceneCfg  # noqa: E402
 
+import force  # noqa: E402  (Kit-free)
 import primitive_lab as lab  # noqa: E402
 
 MDP = "primitive_mdp"
@@ -418,6 +431,297 @@ class TiltEnvCfg(HeldObjectEnvCfg):
 ENV_CFGS = {"transport": TransportEnvCfg, "tilt": TiltEnvCfg}
 
 
+# =============================================================================
+# PUSH and PRESS (DECISIONS.md D41): one primitive per env, the object resting, unheld.
+# =============================================================================
+@configclass
+class PushCommandCfg(CommandTermCfg):
+    class_type: type | str = f"{MDP}:PushCommand"
+    asset_name: str = "robot"
+    object_name: str = "object"
+    centre: tuple[float, float] = lab.PUSH_CENTRE
+    direction_spread: float = lab.PUSH_DIR_SPREAD
+    distance_range: tuple[float, float] = lab.PUSH_DISTANCE_RANGE
+
+
+@configclass
+class PressCommandCfg(CommandTermCfg):
+    class_type: type | str = f"{MDP}:PressCommand"
+    asset_name: str = "robot"
+    object_name: str = "object"
+    point_ranges: tuple = lab.PRESS_POINT_RANGES
+    surface_top: float = lab.PRESS_SURFACE_TOP
+    object_clearance: float = lab.PRESS_OBJECT_CLEARANCE
+    force_min_range: tuple[float, float] = lab.PRESS_FORCE_MIN_RANGE
+    band_width_range: tuple[float, float] = lab.PRESS_BAND_WIDTH_RANGE
+
+
+@configclass
+class PushCommandsCfg:
+    primitive = PushCommandCfg(resampling_time_range=NEVER_RESAMPLE)
+
+
+@configclass
+class PressCommandsCfg:
+    primitive = PressCommandCfg(resampling_time_range=NEVER_RESAMPLE)
+
+
+@configclass
+class PushObservationsCfg:
+    @configclass
+    class PolicyCfg(ObsGroup):
+        """The executor's shared observation `priv-v1` (56, robot root frame; no contact
+        sensor here, so `force_valid` = 0) + the command (dir_x, dir_y, distance)."""
+
+        shared = ObsTerm(func=f"{MDP}:shared_observation", params={"command_name": COMMAND})
+        command = ObsTerm(func=mdp.generated_commands, params={"command_name": COMMAND})
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+
+    policy: PolicyCfg = PolicyCfg()
+
+
+@configclass
+class PressObservationsCfg:
+    @configclass
+    class PolicyCfg(ObsGroup):
+        """`priv-v1` (56; the contact force is measured here, `force_valid` = 1) + the command
+        (point xyz in the root frame, force_min, force_max) + the press clock (s)."""
+
+        shared = ObsTerm(func=f"{MDP}:shared_observation", params={"command_name": COMMAND})
+        command = ObsTerm(func=mdp.generated_commands, params={"command_name": COMMAND})
+        press_clock = ObsTerm(func=f"{MDP}:press_clock_obs", params={"command_name": COMMAND})
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+
+    policy: PolicyCfg = PolicyCfg()
+
+
+def _object_scale_event() -> EventTerm:
+    return EventTerm(
+        func=mdp.randomize_rigid_body_scale,
+        mode="prestartup",
+        params={
+            "scale_range": {
+                "x": lab.OBJECT_SCALE_RANGE,
+                "y": lab.OBJECT_SCALE_RANGE,
+                "z": lab.OBJECT_SCALE_RANGE,
+            },
+            "asset_cfg": SceneEntityCfg("object"),
+        },
+    )
+
+
+def _friction_event(asset: str, friction_range: tuple[float, float]) -> EventTerm:
+    return EventTerm(
+        func=mdp.randomize_rigid_body_material,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg(asset),
+            "static_friction_range": friction_range,
+            "dynamic_friction_range": friction_range,
+            "restitution_range": (0.0, 0.0),
+            "num_buckets": 64,
+            "make_consistent": True,
+        },
+    )
+
+
+def _object_mass_event() -> EventTerm:
+    return EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="reset",
+        params={
+            "asset_cfg": SceneEntityCfg("object"),
+            "mass_distribution_params": lab.OBJECT_MASS_RANGE,
+            "operation": "abs",
+        },
+    )
+
+
+def _resting_object_reset(surface_top: float) -> EventTerm:
+    return EventTerm(
+        func=f"{MDP}:reset_object_on_surface",
+        mode="reset",
+        params={"joint_noise": lab.JOINT_NOISE, "surface_top": surface_top},
+    )
+
+
+@configclass
+class PushEventsCfg:
+    """Object size / shape and friction per env, mass per episode (the held envs' ranges, the
+    ID partition), then the arm at the hold pose and the object resting on the table."""
+
+    object_scale = _object_scale_event()
+    object_friction = _friction_event("object", lab.OBJECT_FRICTION_RANGE)
+    reset_all = EventTerm(func=mdp.reset_scene_to_default, mode="reset")
+    object_mass = _object_mass_event()
+    reset_object = _resting_object_reset(lab.TABLE_TOP)
+
+
+@configclass
+class PressEventsCfg:
+    """As push, the object resting on the slab, plus the slab's friction per env (D41)."""
+
+    object_scale = _object_scale_event()
+    object_friction = _friction_event("object", lab.OBJECT_FRICTION_RANGE)
+    surface_friction = _friction_event("plate", lab.PRESS_SURFACE_FRICTION_RANGE)
+    reset_all = EventTerm(func=mdp.reset_scene_to_default, mode="reset")
+    object_mass = _object_mass_event()
+    reset_object = _resting_object_reset(lab.PRESS_SURFACE_TOP)
+
+
+@configclass
+class PushTerminationsCfg:
+    time_out = DoneTerm(func=mdp.time_out, time_out=True)
+    object_off_surface = DoneTerm(
+        func=f"{MDP}:object_off_surface", params={"surface_top": lab.TABLE_TOP}
+    )
+
+
+@configclass
+class PressTerminationsCfg:
+    time_out = DoneTerm(func=mdp.time_out, time_out=True)
+    object_off_surface = DoneTerm(
+        func=f"{MDP}:object_off_surface", params={"surface_top": lab.PRESS_SURFACE_TOP}
+    )
+    # never terminates: one press-clock sample per env step, after physics, before the resets
+    press_clock = DoneTerm(func=f"{MDP}:press_clock", params={"command_name": COMMAND})
+
+
+def _rew(func: str, weight: float, **params) -> RewTerm:
+    return RewTerm(func=f"{MDP}:{func}", weight=weight, params={**params, "command_name": COMMAND})
+
+
+@configclass
+class PushRewardsCfg:
+    """Hand-written REFERENCE reward, `reward=handwritten` (DECISIONS.md D19): a reference and
+    a backup teacher, never Eureka or H3 evidence; untrained (D41). Reach behind the object,
+    push it by the distance along the direction, stay on the line."""
+
+    approach = _rew("push_approach", 1.0, std=0.10)
+    progress = _rew("push_progress", 4.0, std=0.05)
+    progress_fine = _rew("push_progress", 4.0, std=0.01)
+    lateral = _rew("push_lateral", -1.0, std=0.02)
+    post_condition = _rew("post_condition", 2.0)
+    action_rate = RewTerm(func=f"{MDP}:arm_action_rate_l2", weight=-1.0e-3)
+    joint_vel = RewTerm(
+        func=mdp.joint_vel_l2, weight=-1.0e-4, params={"asset_cfg": SceneEntityCfg("robot")}
+    )
+
+
+@configclass
+class PressRewardsCfg:
+    """Hand-written REFERENCE reward, `reward=handwritten` (DECISIONS.md D19): a reference and
+    a backup teacher, never Eureka or H3 evidence; untrained (D41). Reach the point, press
+    inside the band, keep it there."""
+
+    approach = _rew("press_approach", 1.0, std=0.10)
+    band = _rew("press_band", 4.0, std=5.0)
+    band_fine = _rew("press_band", 4.0, std=1.0)
+    post_condition = _rew("post_condition", 2.0)
+    action_rate = RewTerm(func=f"{MDP}:arm_action_rate_l2", weight=-1.0e-3)
+    joint_vel = RewTerm(
+        func=mdp.joint_vel_l2, weight=-1.0e-4, params={"asset_cfg": SceneEntityCfg("robot")}
+    )
+
+
+PRESS_HISTORY_LENGTH = 2  # = the decimation: every physics step of an env step kept (D23(c))
+
+
+def press_surface_cfg() -> RigidObjectCfg:
+    """The pressed surface: a KINEMATIC rigid slab on the table (D23(b)), prim `Plate` (the
+    filter target of `force.SENSOR_LAYOUT`). Its friction is randomised per env by an event;
+    the spawn value is the range's middle."""
+    mid = sum(lab.PRESS_SURFACE_FRICTION_RANGE) / 2
+    return RigidObjectCfg(
+        prim_path="{ENV_REGEX_NS}/Plate",
+        init_state=RigidObjectCfg.InitialStateCfg(pos=list(lab.PRESS_SURFACE_POS)),
+        spawn=sim_utils.CuboidCfg(
+            size=lab.PRESS_SURFACE_SIZE,
+            rigid_props=sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True),
+            mass_props=sim_utils.MassPropertiesCfg(mass=1.0),
+            collision_props=sim_utils.CollisionPropertiesCfg(),
+            physics_material=sim_utils.RigidBodyMaterialCfg(
+                static_friction=mid, dynamic_friction=mid
+            ),
+            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.6, 0.6, 0.65)),
+            activate_contact_sensors=True,
+        ),
+    )
+
+
+def press_sensor_cfg(name: str) -> ContactSensorCfg:
+    prim, filters = force.SENSOR_LAYOUT[name]
+    return force.contact_sensor_cfg(prim, filters, PRESS_HISTORY_LENGTH, 0.0)
+
+
+@configclass
+class PressSceneCfg(ObjectTableSceneCfg):
+    """The stock lift scene + the pressed slab + one filtered sensor per finger (D23(a))."""
+
+    plate: RigidObjectCfg = press_surface_cfg()
+    contact_left: ContactSensorCfg = press_sensor_cfg("contact_left")
+    contact_right: ContactSensorCfg = press_sensor_cfg("contact_right")
+
+
+@configclass
+class ContactPrimitiveEnvCfg(HeldObjectEnvCfg):
+    """Push / press: the held envs' scene, action and DR, the object RESTING, unheld. Only the
+    reference reward exists for them."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        if _reward_tag != lab.REWARD_TAG:
+            raise KeyError(
+                f"{self.primitive} has only the reference reward {lab.REWARD_TAG!r}; "
+                f"{_reward_tag!r} is selected"
+            )
+        self.reward_tag = lab.REWARD_TAG
+
+
+@configclass
+class PushEnvCfg(ContactPrimitiveEnvCfg):
+    primitive: str = "push"
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.commands = PushCommandsCfg()
+        self.observations = PushObservationsCfg()
+        self.events = PushEventsCfg()
+        self.terminations = PushTerminationsCfg()
+        self.rewards = PushRewardsCfg()
+
+
+@configclass
+class PressEnvCfg(ContactPrimitiveEnvCfg):
+    primitive: str = "press"
+    scene: PressSceneCfg = PressSceneCfg(num_envs=4096, env_spacing=2.5)
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.decimation != PRESS_HISTORY_LENGTH:
+            raise ValueError(
+                f"decimation {self.decimation} != sensor history {PRESS_HISTORY_LENGTH} (D23(c))"
+            )
+        robot = self.scene.robot
+        self.scene.robot = robot.replace(spawn=robot.spawn.replace(activate_contact_sensors=True))
+        # every physics step refreshes the sensors: the history holds physics steps (D23(c))
+        self.scene.lazy_sensor_update = False
+        self.commands = PressCommandsCfg()
+        self.observations = PressObservationsCfg()
+        self.events = PressEventsCfg()
+        self.terminations = PressTerminationsCfg()
+        self.rewards = PressRewardsCfg()
+
+
+CONTACT_ENV_CFGS = {"push": PushEnvCfg, "press": PressEnvCfg}
+
+
 # --------------------------------------------------------------------- PPO
 @configclass
 class TransportPPORunnerCfg(LiftCubePPORunnerCfg):
@@ -442,18 +746,43 @@ class TiltPPORunnerCfg(LiftCubePPORunnerCfg):
 AGENT_CFGS = {"transport": TransportPPORunnerCfg, "tilt": TiltPPORunnerCfg}
 
 
+@configclass
+class PushPPORunnerCfg(LiftCubePPORunnerCfg):
+    """Stock lift PPO; the ONLY change is the action std parameterisation (D13, D20, D41)."""
+
+    experiment_name = "synergy_push_franka"
+
+    def __post_init__(self):
+        self.actor.distribution_cfg.std_type = lab.PPO_STD_TYPE
+
+
+@configclass
+class PressPPORunnerCfg(LiftCubePPORunnerCfg):
+    """Stock lift PPO; the ONLY change is the action std parameterisation (D13, D20, D41)."""
+
+    experiment_name = "synergy_press_franka"
+
+    def __post_init__(self):
+        self.actor.distribution_cfg.std_type = lab.PPO_STD_TYPE
+
+
+CONTACT_AGENT_CFGS = {"push": PushPPORunnerCfg, "press": PressPPORunnerCfg}
+
+
 def register() -> None:
     import gymnasium as gym
 
-    for primitive, task in lab.TASKS.items():
+    envs = {**ENV_CFGS, **CONTACT_ENV_CFGS}
+    agents = {**AGENT_CFGS, **CONTACT_AGENT_CFGS}
+    for primitive, task in lab.ALL_TASKS.items():
         if task not in gym.registry:
             gym.register(
                 id=task,
                 entry_point="isaaclab.envs:ManagerBasedRLEnv",
                 disable_env_checker=True,
                 kwargs={
-                    "env_cfg_entry_point": f"{__name__}:{ENV_CFGS[primitive].__name__}",
-                    "rsl_rl_cfg_entry_point": f"{__name__}:{AGENT_CFGS[primitive].__name__}",
+                    "env_cfg_entry_point": f"{__name__}:{envs[primitive].__name__}",
+                    "rsl_rl_cfg_entry_point": f"{__name__}:{agents[primitive].__name__}",
                 },
             )
 
