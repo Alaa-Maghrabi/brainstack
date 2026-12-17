@@ -8,7 +8,7 @@
 #
 #   scripts/synergy_compound.sh --split train|val --name TAG [--starts 8] [--first 0]
 #                               [--failure-fraction 0.5] [--timeout SEC] [--dry-run]
-#       Writes $NAS_DATASETS/synergy/compound/<TAG>_<S>/{rows.jsonl,repeat.jsonl,summary.json}, the
+#       Writes $NAS_DATASETS/synergy/compound/<TAG>_<S>/{{rows,repeat,restores}.jsonl,summary.json}, the
 #       dataset $NAS_DATASETS/lerobot/brainstack/synergy_franka_stamp_<TAG>_<S>/ and the start states
 #       $NAS_DATASETS/synergy/start_states/franka_stamp/. An existing <TAG> is refused.
 #       Success = COMPOUND_OK.

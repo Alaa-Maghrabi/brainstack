@@ -23,7 +23,7 @@ that the scene, the saved starts and the rows work. A policy is evaluated by cal
 Writes (container paths; /data = $NAS_DATASETS), and refuses to overwrite any of it:
 
     /data/synergy/start_states/franka_stamp/<start_state_id>.json
-    /data/synergy/compound/<name>_<split>/{rows.jsonl,repeat.jsonl,summary.json}
+    /data/synergy/compound/<name>_<split>/{rows,repeat,restores}.jsonl, summary.json
     /data/lerobot/brainstack/synergy_franka_stamp_<name>_<split>/
 
 Prints ``COMPOUND_SUMMARY: {json}``, then ``COMPOUND_OK`` or ``COMPOUND_FAIL: <why>``.
@@ -172,6 +172,8 @@ def run(
         "starts": n,
         "outcome_changed": sum(before[r["start_state_id"]] != r["success"] for r in again),
     }
+    with open(out["rows"] / "restores.jsonl", "x") as f:
+        f.writelines(json.dumps(e) + "\n" for e in adapter.restore_log)
     restores = compound_eval.restore_summary(adapter.restore_log)
     summary["restores"] = {
         "tolerance": {**start_states.HELD_RESTORE_TOL},

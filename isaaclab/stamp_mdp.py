@@ -291,12 +291,19 @@ def clean_reset(env):
 
 
 def make_start_state(env, seed: int) -> start_states.HeldStartState:
-    """The held start of `seed` (one env): its draw, put into the simulator by a reset and read
-    back from PhysX. Not validated here: `franka_adapter.FrankaStampAdapter.restore` does that."""
+    """The held start of `seed` (one env): its draw, put into the simulator by a reset, the
+    fingers CLOSED on the stamp by hold steps, then read back from PhysX (a restore starts it at
+    rest). Not validated here: `franka_adapter.FrankaStampAdapter.restore` does that.
+
+    The state right after the reset is not usable as a start: the fingers are still short of the
+    stamp, and which one pushes it first depends on something PhysX keeps and does not show. The
+    same read-back state then settled in one of two places 0.6 mm apart (D47)."""
     if env.num_envs != 1:
         raise stamp_lab.StampConfigError("make_start_state reads env 0 of a one-env scene")
     set_episodes(env, seed)
     clean_reset(env)
+    for _ in range(stamp_lab.SETTLE_STEPS):
+        env.step(hold_action(env))
     fields = stamp_lab.held_fields(env.stamp_episodes[0], params_of(env))
     return start_states.make_held_start(seed=seed, readback=read_back(env), **fields)
 

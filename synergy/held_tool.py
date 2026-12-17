@@ -5,6 +5,10 @@ Closed loop on privileged state, the host-side form of the scripted episodes of
 
     press   the ball foot goes to the press point and its height integrates the force error;
             rotation is held where it was commanded (the hand is turned tool-down first)
+            The TCP follows an ABSOLUTE reference built from the commanded rotation and the
+            stamp's place in the hand at the start. Steering by the measured foot instead
+            leaves the arm no sideways stiffness: the loaded stamp then topples in the hand
+            (seen on the simulator, 20 to 90 deg; DECISIONS.md D47)
     tilt    the hand turns about the tilt axis at ``TILT_RATE``; ALONE it holds the TCP still
 
 Co-active, press owns the position and tilt the rotation, so each still does only its own part:
@@ -63,6 +67,7 @@ class HeldToolExpert:
         self.goal_quat: np.ndarray | None = None  # commanded TCP orientation
         self.goal_pos: np.ndarray | None = None  # commanded TCP position
         self.turned = False  # a tilt has started: the hand is not turned tool-down again
+        self.foot_in_hand: np.ndarray | None = None  # the ball's centre in the TCP frame
 
     def _centre(self, s: SimState) -> np.ndarray:
         """Centre of the ball foot."""
@@ -73,6 +78,7 @@ class HeldToolExpert:
         self.params = stage.params
         if self.goal_pos is None:
             self.goal_pos, self.goal_quat = s.ee_pos.copy(), s.ee_quat.copy()
+            self.foot_in_hand = quat_apply(quat_conj(s.ee_quat), self._centre(s) - s.ee_pos)
         self.tilt_from, self.angle = self.goal_quat.copy(), 0.0
 
     def act(self, s: SimState) -> np.ndarray:
@@ -93,7 +99,7 @@ class HeldToolExpert:
     def _press(self, s: SimState, p: dict) -> np.ndarray:
         centre = self._centre(s)
         # a ball that turns by the rotation vector r rolls r x (0, 0, radius) over the surface
-        r = rotvec_from_quat(quat_mul(s.obj_quat, quat_conj(TOOL_DOWN)))
+        r = rotvec_from_quat(quat_mul(self.goal_quat, quat_conj(TOOL_DOWN)))
         spot = np.array([p["point_x"] + self.radius * r[1], p["point_y"] - self.radius * r[0]])
         if self.height is None:
             self.height = float(centre[2] - self.radius - p["point_z"])
@@ -110,4 +116,4 @@ class HeldToolExpert:
         target = np.array([spot[0], spot[1], p["point_z"] + self.radius + self.height])
         if not math.isfinite(float(target.sum())):
             raise ValueError("non-finite state or force")
-        return s.ee_pos + (target - centre)
+        return target - quat_apply(self.goal_quat, self.foot_in_hand)

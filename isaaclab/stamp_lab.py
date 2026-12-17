@@ -193,7 +193,9 @@ def plan(axis_x, axis_y, angle, force_min, force_max, p: StampParams) -> dict:
 # ------------------------------------------------------------------ saved held starts (D47)
 SCENE = "stamp"  # `start_states.HeldStartState.scene`
 CLEAR_LIFT = 0.5  # m: the stamp is out of the hand's reach for one step (`stamp_mdp.clean_reset`)
-SETTLE_STEPS = 25  # un-logged hold steps after a restore: the fingers close on the stamp
+SETTLE_STEPS = (
+    25  # hold steps: before a start is saved (the fingers close), un-logged after a restore
+)
 HELD_DRIFT_MAX = 0.003  # m the stamp may move in the hand while they do, else the start is invalid
 
 

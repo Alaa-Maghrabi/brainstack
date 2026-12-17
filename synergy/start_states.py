@@ -213,8 +213,8 @@ class HeldStartState:
 
 
 def make_held_start(*, seed: int, readback: dict, embodiment: str = "franka", **fields) -> HeldStartState:
-    """A :class:`HeldStartState` from what the simulator holds right after the reset that drew
-    it (``HELD_KEYS``) + its scene, variant, fingerprint, tool and task."""
+    """A :class:`HeldStartState` from what the simulator holds (``HELD_KEYS``) once the fingers
+    have closed on the tool + its scene, variant, fingerprint, tool and task."""
     r = readback
     friction = np.asarray(r["object_friction"], dtype=float).ravel()
     if np.ptp(friction) > HELD_RESTORE_TOL["object_friction"]:

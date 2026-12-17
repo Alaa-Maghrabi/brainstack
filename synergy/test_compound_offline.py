@@ -141,6 +141,21 @@ class Family(unittest.TestCase):
             self.assertEqual(active - {()}, {("press",), ("press", "tilt")})
             json.dumps(r.meta)
 
+    def test_the_expert_does_not_follow_a_stamp_that_turns_in_the_hand(self):
+        s0 = held_start(0)
+        sim = FakeStampSim()
+        s, _ = sim.restore(s0)
+        goals = []
+        for slip in (0.0, 0.3):
+            e = held_tool.HeldToolExpert(s0.tool, 0.02)
+            e.start_stage(generator.make_plan("rock_stamp", 0, s0).stages[0], s)
+            e.act(s)
+            turn = primitives.quat_from_rotvec(np.array([0.0, slip, 0.0]))
+            slipped = replace(s, obj_quat=primitives.quat_mul(turn, s.obj_quat))
+            e.act(slipped)
+            goals.append(e.goal_pos)
+        np.testing.assert_allclose(goals[0], goals[1], atol=1e-12)
+
     def test_contact_loss_fires(self):
         s = held_start(3)
         r = generator.run_episode(FakeStampSim(), s, s.id, "rock_stamp", "contact_loss_press")
