@@ -195,6 +195,7 @@ SCENE = "stamp"  # `start_states.HeldStartState.scene`
 CLEAR_LIFT = 0.5  # m: the stamp is out of the hand's reach for one step (`stamp_mdp.clean_reset`)
 ONE_FINGER = 0.055  # m along the stamp's y: beside the left finger, out of the right one's reach
 SETTLE_STEPS = 25  # hold steps: the fingers close before a save, un-logged after a restore
+RESTORE_TRIES = 4  # clean resets per restore, the first finger alternating (D47)
 HELD_DRIFT_MAX = 0.003  # m the stamp may move in the hand while they do, else the start is invalid
 
 

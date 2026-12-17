@@ -174,6 +174,10 @@ class InvalidHeldStart(RuntimeError):
     """The state was restored as saved, but the tool does not stay in the hand: not a start."""
 
 
+class SettledElsewhere(RuntimeError):
+    """The state was restored as saved, but the tool settled in another place than at the save."""
+
+
 @dataclass(frozen=True)
 class HeldStartState:
     seed: int
@@ -285,7 +289,7 @@ def assert_held_settled(s: HeldStartState, now: dict) -> None:
     saved yet has nothing to compare with."""
     bad = settled_problems(settled_spread([s.settled, now])) if s.settled else []
     if bad:
-        raise RuntimeError(f"held start state {s.id} settled elsewhere than when it was saved: {bad}")
+        raise SettledElsewhere(f"held start state {s.id} settled elsewhere than when it was saved: {bad}")
 
 
 def settled_problems(spread: dict) -> list[str]:

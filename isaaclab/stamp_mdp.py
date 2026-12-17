@@ -272,19 +272,23 @@ def write_stamp(env, pos_w, quat, ids=None) -> None:
 
 
 # -------------------------------------------------------- saved held starts (D47)
-def clean_reset(env):
+def clean_reset(env, first_finger: float = 1.0):
     """Reset for ONE scored episode -> (obs, info): reset, one step with the stamp out of the
-    hand, one step with it beside the LEFT finger only, reset. Overwrites `last_episode`: read it
-    first. PhysX keeps finger-stamp contact state that no view shows; the two steps fix it (D47):
+    hand, one step with it beside ONE finger only (1 = left, -1 = right), reset. Overwrites
+    `last_episode`: read it first. PhysX keeps finger-stamp contact state that no view shows; the
+    two steps set it (D47):
 
       * out of the hand: a plain reset writes the fingers and the stamp together, so their contact
         never breaks and is carried into the next episode, where the stamp then slips more
-      * beside one finger: the two contacts are then always made in the same order. Otherwise the
-        same read-back state settles in one of two places 0.6 mm apart, depending on what ran
-        before"""
+      * beside one finger: the same read-back state settles in one of two places 0.6 mm apart.
+        Which contact is made first decides it nearly always, NOT always: a paired episode must
+        check where it settled (`franka_adapter.FrankaStampAdapter.restore` does, and retries)"""
     out = env.reset()
     obj = env.scene["object"]
-    for world_z, stamp_y in ((stamp_lab.CLEAR_LIFT, 0.0), (0.0, stamp_lab.ONE_FINGER)):
+    for world_z, stamp_y in (
+        (stamp_lab.CLEAR_LIFT, 0.0),
+        (0.0, first_finger * stamp_lab.ONE_FINGER),
+    ):
         quat = _t(obj.data.root_quat_w).clone()
         side = torch.zeros(env.num_envs, 3, device=env.device)
         side[:, 1] = stamp_y

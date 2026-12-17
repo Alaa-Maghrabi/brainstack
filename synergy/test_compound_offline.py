@@ -20,6 +20,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -33,6 +34,7 @@ from synergy import compound_eval as ce  # noqa: E402
 from synergy import (  # noqa: E402
     compound_run,
     fake_sim,
+    franka_adapter,
     generator,
     held_tool,
     primitives,
@@ -240,6 +242,50 @@ class HeldStarts(unittest.TestCase):
                 stamp_lab.check_held_start(bad, PARAMS)
         with self.assertRaises(stamp_lab.StampConfigError):
             stamp_lab.check_held_start(s, other)
+
+
+class AdapterRestore(unittest.TestCase):
+    """``FrankaStampAdapter.restore`` without Kit: the scene's calls are stubs."""
+
+    def adapter(self, start, settles_at):
+        calls = []
+        a = object.__new__(franka_adapter.FrankaStampAdapter)
+        a.u, a.lab, a.restore_log = None, stamp_lab, []
+        a.mdp = SimpleNamespace(
+            set_start_states=lambda env, states: None,
+            clean_reset=lambda env, first: calls.append(first),
+            read_back=lambda env: readback_of(start),
+        )
+        a._step_env = lambda action: None
+        a._in_hand = lambda pos: np.zeros(3)
+        state = FakeStampSim().restore(replace(start, settled=None))[0]
+        a.observe = lambda: replace(state, obj_pos=np.array(settles_at(len(calls))))
+        return a, calls
+
+    def test_a_restore_that_misses_is_repeated_from_the_other_finger(self):
+        s = held_start(0)
+        other = np.add(s.object_pos, [0, 6e-4, 0])
+        a, calls = self.adapter(s, lambda n: other if n < 2 else s.object_pos)
+        out, _ = a.restore(s)
+        self.assertEqual((calls, a.restore_log[0]["tries"]), ([1.0, -1.0], 2))
+        np.testing.assert_array_equal(out.obj_pos, s.object_pos)
+        a, calls = self.adapter(s, lambda n: s.object_pos)
+        a.restore(s)
+        self.assertEqual((calls, a.restore_log[0]["tries"]), ([1.0], 1))
+
+    def test_it_gives_up_loudly(self):
+        s = held_start(0)
+        a, calls = self.adapter(s, lambda n: np.add(s.object_pos, [0, 6e-4, 0]))
+        with self.assertRaises(start_states.SettledElsewhere):
+            a.restore(s)
+        self.assertEqual((len(calls), a.restore_log), (stamp_lab.RESTORE_TRIES, []))
+
+    def test_a_dropped_stamp_is_not_a_start(self):
+        s = held_start(0)
+        a, calls = self.adapter(s, lambda n: np.add(s.object_pos, [0, 0, -0.1]))
+        with self.assertRaises(start_states.InvalidHeldStart):
+            a.restore(s)
+        self.assertEqual(len(calls), 1)
 
 
 class Evaluator(unittest.TestCase):

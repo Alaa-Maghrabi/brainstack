@@ -36,6 +36,7 @@ import json
 import os
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -179,6 +180,8 @@ def run(
         "tolerance": {**start_states.HELD_RESTORE_TOL},
         "settled_tolerance": {**start_states.HELD_SETTLED_TOL},
         "per_state": {sid: restores[sid] for sid in ids},
+        # a restore that missed the saved settled pose was repeated before the episode began
+        "tries": dict(sorted(Counter(e.get("tries", 1) for e in adapter.restore_log).items())),
         "in_hand_drift_max_m": max(e.get("in_hand_drift_m", 0.0) for e in adapter.restore_log),
     }
     summary["rollout_wall_s"] = round(time.time() - t0, 1)

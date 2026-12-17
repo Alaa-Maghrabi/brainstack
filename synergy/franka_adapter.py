@@ -323,12 +323,30 @@ class FrankaStampAdapter(FrankaLiftAdapter):
     def restore(self, s: start_states.HeldStartState):
         """Clean reset to the saved start, every quantity read back from PhysX and checked, then
         the un-logged hold steps that close the fingers. A stamp that is not held after them is
-        not a valid held start; one that settles elsewhere than when it was saved raises."""
+        not a valid held start.
+
+        One that settles elsewhere than when it was saved is reset again with the other finger
+        first (``stamp_mdp.clean_reset``), before any arm has acted; ``tries`` is logged, and
+        after ``RESTORE_TRIES`` the restore raises."""
         self.mdp.set_start_states(self.u, [s])
-        self.mdp.clean_reset(self.u)
-        errs = start_states.assert_held_restored(s, self.mdp.read_back(self.u))
+        for k in range(self.lab.RESTORE_TRIES):
+            out, errs, settled = self._restore_once(s, 1.0 if k % 2 == 0 else -1.0)
+            try:
+                start_states.assert_held_settled(s, settled)
+                break
+            except start_states.SettledElsewhere:
+                if k + 1 == self.lab.RESTORE_TRIES:
+                    raise
+        self.restore_log.append({"start_state_id": s.id, "errors": errs, "tries": k + 1,
+                                 "in_hand_drift_m": errs["in_hand_drift_m"], "settled": settled})
+        return out, errs
+
+    def _restore_once(self, s: start_states.HeldStartState, first_finger: float):
+        self.mdp.clean_reset(self.u, first_finger)
+        readback = self.mdp.read_back(self.u)
+        errs = start_states.assert_held_restored(s, readback)
         self.t = 0.0
-        before = self._in_hand(self.mdp.read_back(self.u)["object_pos"])
+        before = self._in_hand(readback["object_pos"])
         for _ in range(self.lab.SETTLE_STEPS):
             self._step_env(np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32))
         out = self.observe()
@@ -339,10 +357,7 @@ class FrankaStampAdapter(FrankaLiftAdapter):
                 f"moved {drift * 1000:.2f} mm in the hand, {out.press_force} N on the surface")
         settled = {"object_pos": out.obj_pos.tolist(), "object_quat": out.obj_quat.tolist(),
                    "gripper_width": out.gripper_width}
-        start_states.assert_held_settled(s, settled)
-        self.restore_log.append({"start_state_id": s.id, "errors": errs, "in_hand_drift_m": drift,
-                                 "settled": settled})
-        return out, {**errs, "in_hand_drift_m": drift}
+        return out, {**errs, "in_hand_drift_m": drift}, settled
 
     def _in_hand(self, obj_pos) -> np.ndarray:
         """The stamp's position in the TCP frame, from the joints as they are now."""
