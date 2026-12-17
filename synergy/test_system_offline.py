@@ -151,6 +151,12 @@ def test_a_lost_object_is_recovered_by_the_corrective_term_and_only_by_it():
     assert all(not t for t in stop.terms[first:first + tl.REPLAN_CHUNKS]), "a stalled chunk fuses nothing"
 
 
+def test_a_task_finished_inside_a_chunk_logs_its_post_condition_as_held():
+    runs = [tl.run_loop(_mods(), "val", sp["k"], sp["family"], decide_with="plan") for sp in tl.loop_specs("val", 20)]
+    done = [r for r in runs if r.task_done]
+    assert len(done) >= 15 and all(r.postcond[-1] for r in done), [(r.k, r.postcond[-1]) for r in done]
+
+
 def test_a_false_alarm_costs_superposition_nothing():
     mods = _mods()
     loud = tl.Modules(mods.decision, mods.qhat, mods.compat, mods.field, mods.forward, mods.scale, threshold=0.0)

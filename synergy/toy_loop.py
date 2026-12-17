@@ -336,7 +336,8 @@ def run_loop(mods: Modules, split: str, k: int, family: str, failure_type: str |
             applied.append(a)
             step += 1
             pc = {p: checkers[p].update(s) for p in active}
-            ok = bool(active) and all(pc.values())
+            if active:                              # done inside this chunk: its last check stands
+                ok = all(pc.values())
             if run.done_chunk is None and ok:
                 if stage_i + 1 < len(plan.stages):
                     stage_i += 1
