@@ -280,6 +280,15 @@ class AdapterRestore(unittest.TestCase):
             a.restore(s)
         self.assertEqual((len(calls), a.restore_log), (stamp_lab.RESTORE_TRIES, []))
 
+    def test_a_wrong_read_back_stops_the_restore(self):
+        s = held_start(0)
+        a, calls = self.adapter(s, lambda n: s.object_pos)
+        off = {**readback_of(s), "object_mass": s.object_mass + 0.01}
+        a.mdp.read_back = lambda env: off
+        with self.assertRaisesRegex(RuntimeError, "not restored.*object_mass"):
+            a.restore(s)
+        self.assertEqual((len(calls), a.restore_log), (1, []))
+
     def test_a_dropped_stamp_is_not_a_start(self):
         s = held_start(0)
         a, calls = self.adapter(s, lambda n: np.add(s.object_pos, [0, 0, -0.1]))
@@ -337,6 +346,23 @@ class Evaluator(unittest.TestCase):
             (splits.SplitLeakError, ValueError)
         ):  # a train state is not a val state
             self.evaluate(split="val")
+
+    def test_a_foreign_seed_under_an_allowed_name_never_reaches_the_scene(self):
+        restored = []
+
+        class Scene(FakeStampSim):
+            def restore(self, s):
+                restored.append(s.seed)
+                return super().restore(s)
+
+        arms = {"scripted": compound_run.scripted_policy}
+        for split in ("calib", "test_id", "test_shift", "test_compound", "val"):
+            # the state still says train: only its seed betrays it
+            sid = self.store.save(replace(held_start(0), seed=splits.seed_for(split, 0)))
+            self.assertEqual(self.store.load(sid).split, "train")
+            with self.assertRaises((splits.SplitLeakError, ValueError), msg=split):
+                ce.evaluate(Scene(), self.store, [sid], arms, "train", provenance=PROVENANCE)
+        self.assertEqual(restored, [])
 
     def test_held_out_pair_stops_every_compound_arm(self):
         with self.assertRaises(splits.SplitLeakError):
