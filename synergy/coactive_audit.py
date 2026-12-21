@@ -4,7 +4,7 @@ PREREGISTRATION.md 4.2: each ``test_compound`` task uses a pair that is never co
 in training. This reads what is on disk and reports it; it generates, trains and scores
 nothing. Scope and pass rule are D52's and were committed before the first run.
 
-    python3 synergy/coactive_audit.py <root> [<root> ...] [--out result.json]   # needs pyarrow
+    python3 synergy/coactive_audit.py <root> [<root> ...] [--full > result.json]   # needs pyarrow
 
 A dataset = a directory with ``meta/info.json`` holding a ``synergy`` block (a single-run
 dataset or one shard). Only its split, ``episode_index`` and ``active_primitives`` are read.
@@ -174,17 +174,17 @@ def run(roots, held_out=None) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("roots", nargs="+")
-    ap.add_argument("--out", default="", help="also write the full result (every dataset) as JSON")
+    ap.add_argument("--full", action="store_true", help="print every dataset, not the summary")
     ap.add_argument("--git-commit", default="unknown")
     args = ap.parse_args(argv)
     missing = [r for r in args.roots if not Path(r).is_dir()]
     result = run([r for r in args.roots if Path(r).is_dir()])
     result["summary"].update(roots=args.roots, roots_missing=missing, git_commit=args.git_commit)
-    if args.out:
-        Path(args.out).write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
-    print(json.dumps(result["summary"], indent=2, sort_keys=True))
+    # stdout is the JSON and nothing else: the container cannot write into the host's directory
+    shown = result if args.full else result["summary"]
+    print(json.dumps(shown, indent=1, sort_keys=True))
     verdict = result["summary"]["verdict"]
-    print(f"COACTIVE_AUDIT_{'OK' if verdict == 'PASS' else 'FAIL'}")
+    print(f"COACTIVE_AUDIT_{'OK' if verdict == 'PASS' else 'FAIL'}", file=sys.stderr)
     return 0 if verdict == "PASS" else 1
 
 

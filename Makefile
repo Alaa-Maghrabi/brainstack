@@ -598,9 +598,10 @@ synergy.coactive: ## Check the logged co-active primitive pairs of every synergy
 	@mkdir -p $(COACTIVE_OUT)
 	@docker run --rm --platform linux/amd64 \
 		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
-		-v $(CURDIR)/scratch:/scratch:ro -v $(NAS_DATASETS):/data:ro -v $(abspath $(COACTIVE_OUT)):/out \
+		-v $(CURDIR)/scratch:/scratch:ro -v $(NAS_DATASETS):/data:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/coactive_audit.py /scratch /data \
-		--out /out/coactive_pairs.json --git-commit $$(git rev-parse --short=12 HEAD)$$(git diff --quiet HEAD -- synergy || echo -dirty)
+		--full --git-commit $$(git rev-parse --short=12 HEAD)$$(git diff --quiet HEAD -- synergy || echo -dirty) \
+		> $(COACTIVE_OUT)/coactive_pairs.json
 
 synergy.selector.pilot: ## Pilot C: train the first selector on a sharded dataset and measure the calib size it needs (GPU, DECISIONS D50): reads train / val / calib only, judged on val -> selector.pt, report.json, predictions.npz — ARGS="--name pilotc-s3 --out /abs/dir [--subsets 500] [--epochs N] [--sizes 7,14,28]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) NAS_DATASETS="$(NAS_DATASETS)" bash scripts/selector_pilot.sh $(ARGS)
