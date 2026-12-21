@@ -51,6 +51,14 @@ venv/
 # stay tracked. To keep a script for the record: git add -f scratch/<task id>/<file>
 scratch/*
 
+# Agent and lab tooling: kept out of the published repository.
+# (Already-tracked lab copies stay tracked locally; .gitignore does not affect tracked files.)
+.claude/
+CLAUDE.md
+AGENTS.md
+.robolab/
+scratch/
+
 # Published copy: documentation other than the landing README is not included.
 *.md
 !.github/README.md
