@@ -2228,6 +2228,87 @@ def test_pure_modules_never_import_isaac():
                 assert mod.split(".")[0] not in banned, f"{name} imports {mod}"
 
 
+# =========================================================================== co-active pair audit (D52)
+def _audit_store(root: Path, name: str, split: str, synergy_block: bool = True) -> Path:
+    d = root / name
+    (d / "meta").mkdir(parents=True)
+    info = {"splits": {split: "0:2"}}
+    if synergy_block:
+        info["synergy"] = {}
+    (d / "meta" / "info.json").write_text(json.dumps(info))
+    return d
+
+
+def _active_row(*names) -> list[bool]:
+    return [p in names for p in primitives.VOCAB]
+
+
+def test_coactive_audit_counts_pairs_flags_leaks_and_never_reads_a_test_split():
+    from synergy import coactive_audit as ca
+
+    clean = ([0, 0, 0, 1, 1], [_active_row("press"), _active_row("press", "tilt"), _active_row("tilt", "press"),
+                               _active_row("lift"), _active_row("transport")])  # fmt: skip
+    leaky = ([0, 0, 1], [_active_row("transport"), _active_row("tilt", "transport"), _active_row("tilt")])
+    opened = []
+
+    def reader(table):
+        def read(dataset):
+            opened.append(dataset.name)
+            return table
+        return read
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        a = _audit_store(root, "store/a_train", "train")
+        b = _audit_store(root / "store" / "sharded" / "shards", "i0-000", "val")
+        t = _audit_store(root, "store/c_test", "test_compound")
+        _audit_store(root, "store/not_synergy", "train", synergy_block=False)
+        assert ca.find_datasets([root]) == sorted([a, b, t])
+
+        rec = ca.audit_dataset(a, HELD_OUT, read=reader(clean))
+        assert rec["read"] and rec["episodes"] == 2 and rec["steps"] == 5 and not rec["leaks"]
+        assert rec["pairs"] == {"press+tilt": {"episodes": 1, "steps": 2}}  # sequencing is no pair
+        bad = ca.audit_dataset(b, HELD_OUT, read=reader(leaky))
+        assert bad["leaks"] == [{"episode_index": 0, "pair": "tilt+transport", "steps": 1}]
+        locked = ca.audit_dataset(t, HELD_OUT, read=reader(leaky))
+        assert not locked["read"] and locked["episodes"] == 0 and opened == ["a_train", "i0-000"]
+
+        assert ca.summarise([rec], [], HELD_OUT)["verdict"] == "PASS"
+        s = ca.summarise([rec, bad], [], HELD_OUT)
+        assert s["verdict"] == "FAIL" and s["leaks"][0]["path"] == str(b)
+        assert s["per_split"]["val"]["pairs"]["tilt+transport"] == {"episodes": 1, "steps": 1}
+        s = ca.summarise([rec, locked], [], HELD_OUT)  # a test dataset on disk fails by itself
+        assert s["verdict"] == "FAIL" and s["test_split_datasets"] == [str(t)]
+
+        rows = root / "rows.jsonl"
+        rows.write_text("".join(json.dumps({"arm": arm, "split": "train"}) + "\n"
+                                for arm in ("F2", "sequencing", "F2")))  # fmt: skip
+        arms = ca.audit_arm_rows(rows, HELD_OUT)
+        assert arms["rows_by_arm"] == {"F2": 2, "sequencing": 1}
+        assert arms["pairs_by_construction"] == ["press+tilt"] and not arms["held_out_by_construction"]
+        held_now = HELD_OUT | {("press", "tilt")}
+        assert ca.summarise([], [ca.audit_arm_rows(rows, held_now)], held_now)["verdict"] == "FAIL"
+
+
+def test_coactive_audit_reads_the_two_columns_of_a_written_dataset():
+    _need_pyarrow()
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from synergy import coactive_audit as ca
+
+    with tempfile.TemporaryDirectory() as tmp:
+        d = _audit_store(Path(tmp), "ds_val", "val")
+        (d / "data" / "chunk-000").mkdir(parents=True)
+        table = {"episode_index": [0, 0, 1], "other": [1.0, 2.0, 3.0],
+                 "active_primitives": [_active_row("lift"), _active_row("lift", "rotate"), _active_row("push")]}  # fmt: skip
+        pq.write_table(pa.table(table), d / "data" / "chunk-000" / "file-000.parquet")
+        out = ca.run([tmp])
+        assert out["summary"]["verdict"] == "PASS" and out["summary"]["datasets_read"] == 1
+        assert out["datasets"][0]["pairs"] == {"lift+rotate": {"episodes": 1, "steps": 1}}
+        assert ca.run([tmp], held_out=[("lift", "rotate")])["summary"]["verdict"] == "FAIL"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = skipped = 0

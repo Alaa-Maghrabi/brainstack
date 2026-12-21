@@ -55,6 +55,7 @@ ISAAC_IMAGE    ?= brainstack-isaac:latest
 # Isaac Lab v3.0.0-beta2.patch1, a sibling image built FROM $(ISAAC_IMAGE)
 # (DECISIONS.md D1/D8). See isaaclab/README.md.
 ISAACLAB_IMAGE ?= brainstack-isaaclab:latest
+COACTIVE_OUT ?= $(or $(OUT),scratch/coactive)
 SYNERGY_DATASET_DIR = $(NAS_DATASETS)/lerobot/brainstack/synergy_franka_$(NAME)_$(SPLIT)
 # JupyterLab + nbclient/papermill/nbstripout as a thin layer FROM $(ISAACLAB_IMAGE)
 # (docker/notebooks.Dockerfile). Served on 127.0.0.1:8605 only. See notebooks/README.md.
@@ -87,7 +88,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.pour.test isaaclab.pour.track \
         isaaclab.wipe.test isaaclab.wipe.track \
         isaaclab.stamp.test isaaclab.stamp.prim isaaclab.stamp.prim.test \
-        synergy.test synergy.gen synergy.compound synergy.compound.test synergy.policy synergy.track synergy.plan synergy.status synergy.validate synergy.selector.pilot synergy.selector.track \
+        synergy.test synergy.gen synergy.compound synergy.compound.test synergy.policy synergy.track synergy.plan synergy.status synergy.validate synergy.coactive synergy.selector.pilot synergy.selector.track \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
         notebooks.run notebooks.strip notebooks.strip.check notebooks.gitfilter notebooks.shell \
@@ -592,6 +593,14 @@ synergy.validate: ## Validate a sharded synergy dataset as a whole, from disk (n
 		-v $(NAS_DATASETS):/data:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/dataset_manifest.py validate \
 		/data/lerobot/brainstack/synergy_franka_$(NAME)_$(SPLIT)
+
+synergy.coactive: ## Check the logged co-active primitive pairs of every synergy dataset under scratch/ and the NAS dataset root against the held-out pairs of compound_split.json (DECISIONS D52; no GPU, Isaac Lab image for pyarrow, data read-only): exit 1 on a held-out pair in train / val / calib or on any test_* dataset — OUT=<dir> (default scratch/coactive) gets coactive_pairs.json
+	@mkdir -p $(COACTIVE_OUT)
+	@docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		-v $(CURDIR)/scratch:/scratch:ro -v $(NAS_DATASETS):/data:ro -v $(abspath $(COACTIVE_OUT)):/out \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/coactive_audit.py /scratch /data \
+		--out /out/coactive_pairs.json --git-commit $$(git rev-parse --short=12 HEAD)$$(git diff --quiet HEAD -- synergy || echo -dirty)
 
 synergy.selector.pilot: ## Pilot C: train the first selector on a sharded dataset and measure the calib size it needs (GPU, DECISIONS D50): reads train / val / calib only, judged on val -> selector.pt, report.json, predictions.npz — ARGS="--name pilotc-s3 --out /abs/dir [--subsets 500] [--epochs N] [--sizes 7,14,28]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) NAS_DATASETS="$(NAS_DATASETS)" bash scripts/selector_pilot.sh $(ARGS)
