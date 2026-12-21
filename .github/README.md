@@ -32,8 +32,9 @@ the same way.
    outputs a *set* of primitives with a split-conformal guarantee (90% coverage). One
    primitive: run it. Several compatible ones: blend them. A conflict: ask a bigger model
    or a human. Nothing fits: log it as a skill the robot does not have yet.
-4. **On the edge.** Everything on the robot fits a Jetson Orin NX 16 GB: under 6 GB resident
-   and at least 20 actions per second, measured on the device.
+4. **On the edge.** Everything on the robot is built for a Jetson Orin NX 16 GB, with a
+   budget of at most 6 GB resident and at least 20 actions per second, both measured on the
+   device rather than estimated.
 
 ## What it can do
 
