@@ -107,7 +107,7 @@ lost contact, slips) at a 4% false-alarm rate. The whole model is 89,542 paramet
 ## How claims are tested
 
 The four questions are stated as hypotheses whose **falsification rules are written down
-before any test run** ([`PREREGISTRATION.md`](../PREREGISTRATION.md)).
+before any test run**, in a preregistration.
 
 | | Hypothesis | Proven wrong if |
 |---|---|---|
@@ -123,7 +123,7 @@ training episode. Success there has to come from composition.
 
 **Paired and preregistered.** Every comparison runs on the same seeds and start states, with at
 least 50 episodes per arm, Wilson intervals and paired bootstrap tests. Every choice of
-threshold, reward variant or operator is logged in [`DECISIONS.md`](../DECISIONS.md) and
+threshold, reward variant or operator is logged in a decision record and
 committed before the run that judges it. Test splits are never touched for training, tuning
 or model choice, and negative results are reported alongside positive ones.
 
@@ -176,10 +176,6 @@ notebooks/    walkthrough notebooks, from the first environment to the end-to-en
 paper/        preregistration material, literature watch, verified references
 base/         shared Blackwell (sm_120) base image that every stack builds on
 ```
-
-Further reading: [`OVERVIEW.md`](../OVERVIEW.md) · [`PLAN.md`](../PLAN.md) ·
-[`ARCHITECTURE.md`](../ARCHITECTURE.md) · [`isaaclab/README.md`](../isaaclab/README.md) ·
-[`synergy/README.md`](../synergy/README.md) · [`eureka/README.md`](../eureka/README.md)
 
 ## Running it
 
