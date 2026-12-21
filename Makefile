@@ -596,12 +596,14 @@ synergy.validate: ## Validate a sharded synergy dataset as a whole, from disk (n
 
 synergy.coactive: ## Check the logged co-active primitive pairs of every synergy dataset under scratch/ and the NAS dataset root against the held-out pairs of compound_split.json (DECISIONS D52; no GPU, Isaac Lab image for pyarrow, data read-only): exit 1 on a held-out pair in train / val / calib or on any test_* dataset — OUT=<dir> (default scratch/coactive) gets coactive_pairs.json
 	@mkdir -p $(COACTIVE_OUT)
-	@docker run --rm --platform linux/amd64 \
+	@rc=0; docker run --rm --platform linux/amd64 \
 		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
 		-v $(CURDIR)/scratch:/scratch:ro -v $(NAS_DATASETS):/data:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/synergy/coactive_audit.py /scratch /data \
 		--full --git-commit $$(git rev-parse --short=12 HEAD)$$(git diff --quiet HEAD -- synergy || echo -dirty) \
-		> $(COACTIVE_OUT)/coactive_pairs.json
+		> $(COACTIVE_OUT)/coactive_pairs.raw || rc=$$?; \
+	grep -v '^\[' $(COACTIVE_OUT)/coactive_pairs.raw > $(COACTIVE_OUT)/coactive_pairs.json; exit $$rc
+# (the image's python wrapper prints an "[INFO] Using Python" line on stdout; no JSON line starts with "[")
 
 synergy.selector.pilot: ## Pilot C: train the first selector on a sharded dataset and measure the calib size it needs (GPU, DECISIONS D50): reads train / val / calib only, judged on val -> selector.pt, report.json, predictions.npz — ARGS="--name pilotc-s3 --out /abs/dir [--subsets 500] [--epochs N] [--sizes 7,14,28]"
 	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) NAS_DATASETS="$(NAS_DATASETS)" bash scripts/selector_pilot.sh $(ARGS)
