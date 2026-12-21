@@ -173,7 +173,6 @@ synergy/      task generator, splits, executor (flow matching + fusion), selecto
 isaac/        Isaac Sim scenes and the Unitree Z1 assets
 groot/        GR00T N1.7 baseline: serving, LIBERO evaluation, edge compression
 notebooks/    walkthrough notebooks, from the first environment to the end-to-end loop and the edge budget
-paper/        preregistration material, literature watch, verified references
 base/         shared Blackwell (sm_120) base image that every stack builds on
 ```
 
