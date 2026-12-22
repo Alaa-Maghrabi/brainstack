@@ -619,7 +619,7 @@ else
     printf '%s\n' "$spi_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
 fi
 
-# The push teacher's distillation (DECISIONS D56, isaaclab/push_distill*.py, push_script.py): the
+# The push teacher's distillation (DECISIONS D57, isaaclab/push_distill*.py, push_script.py): the
 # committed schedule, checkpoint rule, gate, split guards and wrapper argv (host, no torch); then the
 # batched scripted push against the generator's, the policy adapter, the DAgger rollout and the fit
 # (torch, CPU).

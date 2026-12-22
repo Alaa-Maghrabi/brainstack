@@ -1,4 +1,4 @@
-"""Pilot A push teacher by DAgger from the scripted push (DECISIONS.md D56; Kit, GPU).
+"""Pilot A push teacher by DAgger from the scripted push (DECISIONS.md D57; Kit, GPU).
 
     isaaclab.sh -p push_distill.py --mode expert --seed S --out /checkpoints/<x>.json --headless
         the scripted expert alone, one episode per env, scored like a teacher

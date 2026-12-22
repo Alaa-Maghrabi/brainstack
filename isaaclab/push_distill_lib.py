@@ -1,4 +1,4 @@
-"""Pilot A push teacher distilled from the scripted push with DAgger (DECISIONS.md D56). No Kit.
+"""Pilot A push teacher distilled from the scripted push with DAgger (DECISIONS.md D57). No Kit.
 
 The expert is `push_script.PushScript` (the generator's scripted push, D50). The student is the
 push env's own PPO actor (`primitive_envs.PushPPORunnerCfg`: the env's 59-value policy
@@ -30,7 +30,7 @@ EXPERT_LABEL = "scripted"
 COMMAND = "primitive"
 ARM_TERM = "arm_action"
 
-# ---- DAgger schedule (D56(c)); a run with any other value is marked `default_schedule: false`
+# ---- DAgger schedule (D57(c)); a run with any other value is marked `default_schedule: false`
 ITERATIONS = 10  # episode seed i for iteration i: train seeds 0..9
 NUM_ENVS = 4096
 ENV_SEED = 0  # object size and friction per env
@@ -49,7 +49,7 @@ SCHEDULE = {
     "lr": LR,
 }
 
-# ---- choice and gate (D56(d), (e))
+# ---- choice and gate (D57(d), (e))
 SELECT_SEED = 1_500_000  # val, another block than the gate's: the checkpoint is chosen here
 GATE_SEED = 1_000_000  # val, the block of every Pilot A teacher: scored once, chosen nothing
 EPISODES = 4096

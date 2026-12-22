@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Pilot A push teacher distilled from the scripted push with DAgger (DECISIONS.md D56;
+# Pilot A push teacher distilled from the scripted push with DAgger (DECISIONS.md D57;
 # isaaclab/push_distill*.py, isaaclab/push_script.py). GPU: a detached job, one at a time
 # (robolab-job start NAME --gpu --dir <repo> -- make isaaclab.push.distill MODE=...).
 #

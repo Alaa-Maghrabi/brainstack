@@ -1,5 +1,5 @@
 """The generator's scripted push (`synergy/generator.py` `PrimitiveExpert._push`, D50) for all envs
-at once: the expert that the Pilot A push teacher is distilled from (DECISIONS.md D56).
+at once: the expert that the Pilot A push teacher is distilled from (DECISIONS.md D57).
 
 Four phases per env: 0 go above the point behind the object while turning the hand upright and
 square to the push line, 1 go down behind the object, 2 push along the line while steering the

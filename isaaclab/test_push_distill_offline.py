@@ -1,4 +1,4 @@
-"""Offline (no GPU, no Kit) checks of the push teacher's distillation (DECISIONS.md D56).
+"""Offline (no GPU, no Kit) checks of the push teacher's distillation (DECISIONS.md D57).
 
     python3 isaaclab/test_push_distill_offline.py                         # host: no torch
     isaaclab.sh -p /opt/brainstack-tree/isaaclab/test_push_distill_offline.py --require-isaaclab
