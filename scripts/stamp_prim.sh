@@ -79,7 +79,7 @@ case "$mode" in
             *) die "--primitive must be press or tilt (got '$PRIMITIVE')" ;;
         esac
         [[ -n $REWARD ]] || { if [[ $mode == train ]]; then REWARD=handwritten-stamp-v1; else REWARD=unknown; fi; }
-        [[ "$REWARD" =~ ^[A-Za-z0-9_.-]+$ ]] || die "--reward must be [A-Za-z0-9_.-]+ (got '$REWARD')" ;;
+        [[ "$REWARD" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "--reward must be [A-Za-z0-9_.:-]+ (got '$REWARD')" ;;
     *)  [[ "$LABEL" =~ ^[A-Za-z0-9_-]+$ ]] || die "--label must be [A-Za-z0-9_-]+ (got '$LABEL')" ;;
 esac
 if [[ $mode == eval ]]; then

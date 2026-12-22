@@ -186,6 +186,8 @@ class WrapperTest(unittest.TestCase):
              "stamp_eval_tilt_a_seed1000000_n4096.json"),
             (("eval", "--primitive", "press", "--executor", "/checkpoints/e.pt", "--sha256", SHA),
              "--executor /checkpoints/e.pt"),
+            (("eval", "--primitive", "press", "--checkpoint", "/checkpoints/a.pt", "--sha256", SHA,
+              "--reward", "eureka:13a01192d7d6"), "--reward eureka:13a01192d7d6"),
             (("stamp", "--label", "x", "--teacher", f"press=/checkpoints/a.pt:{SHA}"), "--mode stamp"),
             (("fit", "--label", "x"), "executor/stamp/x"),
         ):  # fmt: skip
