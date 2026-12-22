@@ -188,7 +188,10 @@ class WrapperTest(unittest.TestCase):
              "--executor /checkpoints/e.pt"),
             (("eval", "--primitive", "press", "--checkpoint", "/checkpoints/a.pt", "--sha256", SHA,
               "--reward", "eureka:13a01192d7d6"), "--reward eureka:13a01192d7d6"),
+            (("eval", "--primitive", "press", "--scripted", "--out", "/checkpoints/s.json"),
+             "--out /checkpoints/s.json --commit"),
             (("stamp", "--label", "x", "--teacher", f"press=/checkpoints/a.pt:{SHA}"), "--mode stamp"),
+            (("stamp", "--label", "x", "--teacher", "press=scripted"), "--teacher press=scripted"),
             (("fit", "--label", "x"), "executor/stamp/x"),
         ):  # fmt: skip
             r = self.sh(*argv, "--dry-run")
@@ -204,6 +207,9 @@ class WrapperTest(unittest.TestCase):
             ("eval", "--primitive", "press", "--checkpoint", "/checkpoints/a.pt"),
             ("eval", "--primitive", "press", *ck, "--executor", "/checkpoints/e.pt"),
             ("eval", "--primitive", "press", "--checkpoint", "a.pt", "--sha256", SHA),
+            ("eval", "--primitive", "tilt", "--scripted", "--out", "/checkpoints/s.json"),
+            ("eval", "--primitive", "press", "--scripted"),
+            ("eval", "--primitive", "press", "--scripted", *ck, "--out", "/checkpoints/s.json"),
             ("fit",),
             ("fit", "--label", "x", "--split", "val"),
         ):
@@ -583,6 +589,70 @@ class ExecutorTest(unittest.TestCase):
             stamp_exec.teachers(["press=/a.pt", "tilt=/b.pt"], "stamp")  # no sha256
         with self.assertRaises(ValueError):
             stamp_exec.teachers([f"press=/a.pt:{SHA}"], "cube")
+        with self.assertRaises(ValueError):  # only the press has a script
+            stamp_exec.teachers(["press=scripted", "tilt=scripted"], "stamp")
+        with self.assertRaisesRegex(ValueError, "needs the teachers"):
+            stamp_exec.teachers(["press=scripted"], "stamp")
+
+
+@unittest.skipUnless(torch is not None, "needs torch")
+class PressScriptTest(unittest.TestCase):
+    """The batched press law is `synergy/held_tool.py`'s, env by env (D55)."""
+
+    def test_it_is_the_host_law_step_by_step(self):
+        import stamp_press_script as sp
+        from synergy import held_tool
+
+        tool = {"foot": "round", "foot_radius": ROUND.foot_radius, "ball_depth": ROUND.ball_depth}
+        rng = np.random.default_rng(0)
+        n, dt = 6, 0.02
+        law = sp.PressScript(n, dt, ROUND.foot_radius)
+        band = np.array([[6.0, 12.0]] * n)
+        point = np.array([[0.5, 0.0, 0.02]] * n)
+        start = point + np.array([0.03, -0.02, 0.10]) + rng.uniform(-0.01, 0.01, (n, 3))
+        hosts, down = [], held_tool.TOOL_DOWN
+        for i in range(n):
+            h = held_tool.HeldToolExpert(tool, dt)
+            h.params = {"press": dict(zip(primitives.PARAMS["press"], (*point[i], *band[i])))}
+            h.goal_quat, h.foot_in_hand = down.copy(), np.zeros(3)
+            hosts.append(h)
+        centre = start.copy()
+        for step in range(200):
+            force = np.where(
+                centre[:, 2] - ROUND.foot_radius - point[:, 2] < 0.001, rng.uniform(0, 20, n), 0.0
+            )
+            got = law.target(
+                *(torch.as_tensor(x) for x in (centre, point, force, band[:, 0], band[:, 1]))
+            )
+            for i, h in enumerate(hosts):
+                state = types.SimpleNamespace(
+                    obj_pos=centre[i] - np.array([0, 0, ROUND.ball_depth]),
+                    obj_quat=np.array([0.0, 0, 0, 1]),
+                    press_force=float(force[i]),
+                )
+                want = h._press(state, h.params["press"])  # foot_in_hand = 0: the centre's goal
+                np.testing.assert_allclose(got[i].numpy(), want, atol=1e-9, err_msg=f"step {step}")
+            centre = centre + np.clip(
+                got.numpy() - centre, -0.003, 0.003
+            )  # the foot follows slowly
+        self.assertTrue((law.height.numpy() < sp.HOVER).any())  # the force loop was reached
+
+    def test_reset_restarts_one_env_only(self):
+        import stamp_press_script as sp
+
+        law = sp.PressScript(2, 0.02, 0.012)
+        z = lambda h: torch.tensor([[0.5, 0.0, 0.02 + 0.012 + h]] * 2, dtype=torch.float64)  # noqa: E731
+        point, f = (
+            torch.tensor([[0.5, 0.0, 0.02]] * 2, dtype=torch.float64),
+            torch.zeros(2, dtype=torch.float64),
+        )
+        law.target(z(0.10), point, f, f + 6, f + 12)
+        law.target(z(0.10), point, f, f + 6, f + 12)
+        before = law.height.clone()
+        law.reset(torch.tensor([True, False]))
+        law.target(z(0.05), point, f, f + 6, f + 12)
+        self.assertAlmostEqual(float(law.height[0]), 0.05 - sp.DESCENT * 0.02, places=9)
+        self.assertAlmostEqual(float(law.height[1]), float(before[1]) - sp.DESCENT * 0.02, places=9)
 
 
 def main() -> int:

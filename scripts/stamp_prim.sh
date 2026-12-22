@@ -10,6 +10,8 @@
 #       Success = exit 0 AND a model_*.pt written by THIS run (STAMP_PRIM_TRAIN_OK).
 #   scripts/stamp_prim.sh eval --primitive press|tilt --sha256 HEX
 #                              (--checkpoint /checkpoints/<x>.pt | --executor /checkpoints/<x>.pt)
+#   scripts/stamp_prim.sh eval --primitive press --scripted --out /checkpoints/<y>.json
+#       T7's scripted press law as the candidate teacher (D55), same gate; no file, no hash.
 #                              [--reward LABEL] [--episodes 4096] [--seed 1000000] [--out /checkpoints/<y>.json]
 #       One primitive alone, env i = seed + i after the clean reset. STAMP_PRIM_EVAL_OK = it ran; a
 #       teacher's summary carries the gate's verdict. Default --out: beside the checkpoint,
@@ -41,13 +43,14 @@ mode="${1:-}"
 [[ $# -gt 0 ]] && shift
 case "$mode" in
     train|eval|cube|stamp|fit) ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
     *) die "usage: scripts/stamp_prim.sh train|eval|cube|stamp|fit [options] (got '$mode')" ;;
 esac
 
 PRIMITIVE="" REWARD="" CHECKPOINT="" EXECUTOR="" SHA="" EPISODES=4096 SEED=1000000 OUT="" LABEL=""
 TIMEOUT=7200
 DRY_RUN=0
+SCRIPTED=0
 extra=()
 while [[ $# -gt 0 ]]; do
     case "$mode:$1" in
@@ -58,6 +61,7 @@ while [[ $# -gt 0 ]]; do
         eval:--checkpoint) CHECKPOINT="${2:-}"; shift 2 ;;
         eval:--executor)   EXECUTOR="${2:-}"; shift 2 ;;
         eval:--sha256)     SHA="${2:-}"; shift 2 ;;
+        eval:--scripted)   SCRIPTED=1; shift ;;
         eval:--episodes)   EPISODES="${2:-}"; shift 2 ;;
         eval:--seed)       SEED="${2:-}"; shift 2 ;;
         eval:--out)        OUT="${2:-}"; shift 2 ;;
@@ -85,8 +89,12 @@ esac
 if [[ $mode == eval ]]; then
     policy="$CHECKPOINT$EXECUTOR"
     [[ -z $CHECKPOINT || -z $EXECUTOR ]] || die "exactly one of --checkpoint and --executor"
-    [[ "$policy" =~ ^/checkpoints/[A-Za-z0-9_./:-]+\.pt$ ]] || die "the policy must be /checkpoints/<path>.pt (got '$policy')"
-    [[ "$SHA" =~ ^[0-9a-f]{64}$ ]] || die "--sha256 must be 64 lower-case hex digits (got '$SHA')"
+    if [[ $SCRIPTED -eq 1 ]]; then
+        [[ -z $policy && -z $SHA && $PRIMITIVE == press && -n $OUT ]] || die "--scripted: press only, with --out, without a checkpoint or hash"
+    else
+        [[ "$policy" =~ ^/checkpoints/[A-Za-z0-9_./:-]+\.pt$ ]] || die "the policy must be /checkpoints/<path>.pt (got '$policy')"
+        [[ "$SHA" =~ ^[0-9a-f]{64}$ ]] || die "--sha256 must be 64 lower-case hex digits (got '$SHA')"
+    fi
     [[ "$EPISODES" =~ ^[0-9]+$ && "$EPISODES" -gt 0 ]] || die "--episodes: not a positive integer: '$EPISODES'"
     # synergy/splits.py: train [0, 1e6), val [1e6, 2e6); everything above is calib or a test split
     [[ "$SEED" =~ ^[0-9]+$ && "$SEED" -lt 2000000 ]] || die "--seed $SEED is outside the train and val blocks"
@@ -140,9 +148,10 @@ exit "$rc"'
     eval)
         marker=STAMP_PRIM_EVAL_OK
         args+=("$IMAGE" "$TREE/isaaclab/stamp_prim_eval.py" --headless --primitive "$PRIMITIVE"
-               --sha256 "$SHA" --reward "$REWARD" --episodes "$EPISODES" --seed "$SEED"
-               --out "$OUT" --commit "$commit")
-        if [[ -n $CHECKPOINT ]]; then args+=(--checkpoint "$CHECKPOINT"); else args+=(--executor "$EXECUTOR"); fi ;;
+               --reward "$REWARD" --episodes "$EPISODES" --seed "$SEED" --out "$OUT" --commit "$commit")
+        if [[ $SCRIPTED -eq 1 ]]; then args+=(--scripted)
+        elif [[ -n $CHECKPOINT ]]; then args+=(--checkpoint "$CHECKPOINT" --sha256 "$SHA")
+        else args+=(--executor "$EXECUTOR" --sha256 "$SHA"); fi ;;
     *)
         marker=STAMP_EXEC_OK
         args+=("$IMAGE" "$TREE/isaaclab/stamp_exec.py" --mode "$mode"

@@ -298,3 +298,45 @@ def upright_band_centre(env, std: float) -> torch.Tensor:
 
 def upright_post_condition(env) -> torch.Tensor:
     return upright(env) * post_condition(env)
+
+
+# ------------------------------------------------------------------ the scripted press (D55)
+class ScriptedPress:
+    """`stamp_press_script.PressScript` on the env, as an rsl_rl-style policy: `__call__(obs)` ->
+    RAW action (N, 7), `reset(dones)`. Hand tool-down, gripper closed. In a mixed env the tilt
+    envs get an action too; the caller does not use it."""
+
+    def __init__(self, env):
+        import stamp_press_script as script
+
+        self.env, self.script = env, script
+        p = stamp_mdp.params_of(env)
+        self.depth = p.ball_depth
+        self.law = script.PressScript(env.num_envs, env.step_dt, p.foot_radius, env.device)
+        self.foot_in_hand = torch.zeros(env.num_envs, 3, device=env.device)
+        self.down = torch.tensor(stamp_lab.TOOL_DOWN, device=env.device).repeat(env.num_envs, 1)
+
+    def reset(self, dones=None) -> None:
+        self.law.reset(None if dones is None else dones.bool().to(self.env.device))
+
+    def __call__(self, _obs=None) -> torch.Tensor:
+        from isaaclab.utils.math import quat_apply_inverse
+
+        env, term = self.env, term_of(self.env)
+        origins = _t(env.scene.env_origins)
+        ee = env.scene["ee_frame"].data
+        ee_pos, ee_quat = _t(ee.target_pos_w)[:, 0, :], _t(ee.target_quat_w)[:, 0, :]
+        centre = foot_w(env)
+        centre[:, 2] += self.law.radius
+        fresh = self.law.fresh.clone()
+        self.foot_in_hand[fresh] = quat_apply_inverse(ee_quat, centre - ee_pos)[fresh]
+        point = term.press_cmd[:, :3] + _t(term.robot.data.root_pos_w)[:, :3]
+        goal = self.law.target(
+            centre,
+            point,
+            prim_state(env)["normal_force"],
+            term.press_cmd[:, 3],
+            term.press_cmd[:, 4],
+        )
+        tcp = goal - quat_apply(self.down, self.foot_in_hand) - origins
+        return stamp_mdp.tcp_action(env, tcp, self.down, self.script.MAX_DPOS, self.script.MAX_DROT)

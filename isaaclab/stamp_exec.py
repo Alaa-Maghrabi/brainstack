@@ -2,6 +2,7 @@
 
     isaaclab.sh -p stamp_exec.py --headless --mode cube  --dir D --teacher transport=P --teacher tilt=P
     isaaclab.sh -p stamp_exec.py --headless --mode stamp --dir D --teacher press=P:SHA --teacher tilt=P:SHA
+                                                          (press=scripted: T7's scripted press law, D55)
     isaaclab.sh -p stamp_exec.py --mode fit --dir D                                   (no simulator)
 
 cube    D38's DAgger run (transport + tilt, hash-checked against isaaclab/README.md) -> D/cube.pt
@@ -33,6 +34,7 @@ import primitive_lab as lab  # noqa: E402
 import stamp_prim_lab as plab  # noqa: E402
 
 MARK = "STAMP_EXEC"
+SCRIPTED = "scripted"  # `stamp_press_script.LABEL`: a press teacher without a file (D55)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -56,6 +58,9 @@ def teachers(specs: list[str], mode: str) -> dict:
     for spec in specs:
         prim, _, rest = spec.partition("=")
         path, _, sha = rest.partition(":")
+        if mode == "stamp" and (prim, rest) == ("press", SCRIPTED):
+            out[prim] = (SCRIPTED, None)
+            continue
         if prim not in want or not path or (mode == "stamp") != bool(sha):
             raise ValueError(f"--teacher for {mode}: got {spec!r}")
         out[prim] = (path, primitive_eval.verify_checkpoint(path, sha or dl.teacher_sha256(prim)))
@@ -138,6 +143,12 @@ def load_actor(path, device):
     return torch.nn.Sequential(*parts[:-1]).to(device).eval().requires_grad_(False)
 
 
+def scripted_press(env):
+    import stamp_prim_mdp
+
+    return stamp_prim_mdp.ScriptedPress(env)
+
+
 def _finish(args, dataset, record, t0, vocab) -> int:
     import stamp_exec_lib as sl
 
@@ -211,6 +222,9 @@ class StampSceneEnv:
 
     def reset(self):
         self.stamp.clean_reset(self.env)
+        for policy in self.policies.values():
+            if hasattr(policy, "reset"):  # the scripted press starts its episode again
+                policy.reset()
 
     def observe(self):
         return self.mdp.shared_observation(self.env)
@@ -245,7 +259,10 @@ def _stamp(env_cfg, agents, args) -> int:
     env = gym.make(plab.TASKS["tilt"], cfg=env_cfg).unwrapped
     if any(a.clip_actions is not None for a in agents.values()):
         raise RuntimeError("the stamp teachers clip their actions: not handled here")
-    policies = {p: load_actor(path, env.device) for p, (path, _) in args.teachers.items()}
+    policies = {
+        p: scripted_press(env) if path == SCRIPTED else load_actor(path, env.device)
+        for p, (path, _) in args.teachers.items()
+    }
     scene = StampSceneEnv(env, policies)
     prior, _ = sl.load_rows(os.path.join(args.dir, "cube.pt"))
     cfg = dagger.DaggerConfig(
