@@ -619,6 +619,30 @@ else
     printf '%s\n' "$spi_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
 fi
 
+# The push teacher's distillation (DECISIONS D56, isaaclab/push_distill*.py, push_script.py): the
+# committed schedule, checkpoint rule, gate, split guards and wrapper argv (host, no torch); then the
+# batched scripted push against the generator's, the policy adapter, the DAgger rollout and the fit
+# (torch, CPU).
+if pd_out="$(timeout 300 python3 isaaclab/test_push_distill_offline.py 2>&1)"; then
+    pass "primitive: test_push_distill_offline.py (host) ok — $(suite_summary "$pd_out")"
+else
+    fail "primitive: test_push_distill_offline.py (host) failed"
+    printf '%s\n' "$pd_out" | sed 's/^/    /' | tail -25
+fi
+if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
+    skip "primitive: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — scripted push + DAgger with torch"
+elif pdi_out="$(timeout 600 docker run --rm --platform linux/amd64 \
+        -v "$repo_root/isaaclab:/opt/brainstack-tree/isaaclab:ro" -v "$repo_root/isaac:/opt/brainstack-tree/isaac:ro" \
+        -v "$repo_root/synergy:/opt/brainstack-tree/synergy:ro" \
+        "$ISAACLAB_IMAGE" /opt/brainstack-tree/isaaclab/test_push_distill_offline.py --require-isaaclab 2>&1)" \
+     && printf '%s\n' "$pdi_out" | grep -qE '^push distill offline: 0 failed, [0-9]+ passed'; then
+    # the only in-image skips are the wrapper cases (scripts/ is not mounted)
+    pass "primitive: test_push_distill_offline.py in-image (scripted push, DAgger, fit) ok — $(suite_summary "$pdi_out")"
+else
+    fail "primitive: test_push_distill_offline.py in-image failed in $ISAACLAB_IMAGE"
+    printf '%s\n' "$pdi_out" | grep -v 'DeprecationWarning\|f1(\*args' | sed 's/^/    /' | tail -25
+fi
+
 # --------------------------------------------------------------------------- #
 # 3k. compound — the T7 generator family, held start states and compound evaluator (synergy/
 #     compound_eval.py, compound_run.py, held_tool.py): offered for train / val only, press + tilt

@@ -88,6 +88,7 @@ ISAAC_PYTHON   ?= $(HOME)/miniforge3/envs/unitree_sim_env/bin/python
         isaaclab.pour.test isaaclab.pour.track \
         isaaclab.wipe.test isaaclab.wipe.track \
         isaaclab.stamp.test isaaclab.stamp.prim isaaclab.stamp.prim.test \
+        isaaclab.push.distill isaaclab.push.distill.test \
         synergy.test synergy.gen synergy.compound synergy.compound.test synergy.policy synergy.track synergy.plan synergy.status synergy.validate synergy.coactive synergy.selector.pilot synergy.selector.track \
         eureka.test eureka.gen eureka.train eureka.select eureka.full eureka.stock eureka.report eureka.status \
         notebooks notebooks.build notebooks.stop notebooks.status notebooks.url notebooks.test \
@@ -538,6 +539,16 @@ isaaclab.stamp.prim.test: ## Offline checks of the single-primitive stamp envs a
 		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
 		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
 		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_stamp_prim_offline.py --require-isaaclab
+
+isaaclab.push.distill: ## Pilot A push teacher distilled from the scripted push with DAgger (DECISIONS D56, GPU): MODE=expert (the scripted expert alone, scored like a teacher) ARGS="--out /checkpoints/<x>.json [--seed 1000000] [--reseed]"; MODE=train (DAgger on train seeds -> $$NAS_CHECKPOINTS/isaaclab/push_distill/<label>/model_<i>.pt) ARGS="--label NAME"; MODE=select (every checkpoint on the val selection block 1,500,000, select.json names the kept one) ARGS="--label NAME"; the gate run is make isaaclab.prim.eval PRIM=push ARGS="--checkpoint <kept> --checkpoint-sha256 HEX --reward distilled-scripted"
+	@ISAACLAB_IMAGE=$(ISAACLAB_IMAGE) bash scripts/push_distill.sh "$(MODE)" $(ARGS)
+
+isaaclab.push.distill.test: ## Offline checks of the push distillation (no GPU): the committed schedule, checkpoint rule, gate and split guards, wrapper argv — host; then the batched scripted push against the generator's, the policy adapter, the DAgger rollout and the fit with torch on CPU in the image on the TREE
+	python3 isaaclab/test_push_distill_offline.py
+	docker run --rm --platform linux/amd64 \
+		-v $(CURDIR)/isaaclab:/opt/brainstack-tree/isaaclab:ro -v $(CURDIR)/isaac:/opt/brainstack-tree/isaac:ro \
+		-v $(CURDIR)/synergy:/opt/brainstack-tree/synergy:ro \
+		$(ISAACLAB_IMAGE) /opt/brainstack-tree/isaaclab/test_push_distill_offline.py --require-isaaclab
 
 isaaclab.shell: ## Interactive shell in the Isaac Lab image (GPU attached)
 	docker run --rm -it --platform linux/amd64 --gpus all \
