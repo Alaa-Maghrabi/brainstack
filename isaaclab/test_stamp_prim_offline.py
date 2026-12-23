@@ -575,6 +575,24 @@ class ExecutorTest(unittest.TestCase):
             sl.collect_takeover(scene, _tiny(), cfg, 1.0, torch.Generator().manual_seed(1), data)
         self.assertEqual((len(scene.log), len(data)), (0, 0))
 
+    def test_rows_of_another_split_are_not_loaded(self):
+        import stamp_exec_lib as sl
+
+        rows = {
+            "obs": torch.zeros(1, 56),
+            "k": torch.zeros(1, dtype=torch.long),
+            "theta": torch.zeros(1, primitives.PARAM_DIM),
+            "action": torch.zeros(1, 16, 7),
+        }
+        with tempfile.TemporaryDirectory() as d:
+            for split in ("val", "train", None):
+                meta = {} if split is None else {"split": split}
+                torch.save({**rows, "meta": meta}, f"{d}/{split}.pt")
+            self.assertEqual(len(sl.load_rows(f"{d}/train.pt")[0]), 1)
+            for other in ("val", None):
+                with self.assertRaises(splits.SplitLeakError):
+                    sl.load_rows(f"{d}/{other}.pt")
+
     def test_chunk_policy_replans_per_env(self):
         import stamp_exec_lib as sl
 
