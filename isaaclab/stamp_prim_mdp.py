@@ -306,10 +306,12 @@ class ScriptedPress:
     RAW action (N, 7), `reset(dones)`. Hand tool-down, gripper closed. In a mixed env the tilt
     envs get an action too; the caller does not use it."""
 
-    def __init__(self, env):
+    def __init__(self, env, reference: str = "free"):
         import stamp_press_script as script
 
-        self.env, self.script = env, script
+        if reference not in script.REFERENCES:
+            raise ValueError(f"reference must be one of {script.REFERENCES}, got {reference!r}")
+        self.env, self.script, self.reference = env, script, reference
         p = stamp_mdp.params_of(env)
         self.depth = p.ball_depth
         self.law = script.PressScript(env.num_envs, env.step_dt, p.foot_radius, env.device)
@@ -319,7 +321,24 @@ class ScriptedPress:
     def reset(self, dones=None) -> None:
         self.law.reset(None if dones is None else dones.bool().to(self.env.device))
 
-    def __call__(self, _obs=None) -> torch.Tensor:
+    def _rebase(self, mask) -> None:
+        """For the envs in `mask` the law goes on from the height the arm's HELD target (D34,
+        root frame) commands now. An arm that has no held target yet (right after a reset) is
+        left alone: the law reads its start from the measured foot."""
+        arm = self.env.action_manager.get_term("arm_action").hold_state()
+        lever_z = quat_apply(self.down, self.foot_in_hand)[:, 2]
+        height = arm["pos"][:, 2] + lever_z - term_of(self.env).press_cmd[:, 2] - self.law.radius
+        self.law.rebase(height, mask & ~arm["anchor"])
+
+    def takeover(self, mask) -> None:
+        """The law is about to drive the envs in `mask` (N,) bool, after another controller may
+        have. `held` (D64): it goes on from the command as it is; with the law itself driving
+        before, that is the height it already has. `free` (D55): nothing."""
+        if self.reference == "held":
+            self._rebase(mask.bool().to(self.env.device) & ~self.law.fresh)
+
+    def __call__(self, _obs=None, active=None) -> torch.Tensor:
+        """`active` (N,) bool: the law is stepped for those envs only (`PressScript.target`)."""
         from isaaclab.utils.math import quat_apply_inverse
 
         env, term = self.env, term_of(self.env)
@@ -329,7 +348,11 @@ class ScriptedPress:
         centre = foot_w(env)
         centre[:, 2] += self.law.radius
         fresh = self.law.fresh.clone()
+        if active is not None:
+            fresh &= active.bool().to(env.device)
         self.foot_in_hand[fresh] = quat_apply_inverse(ee_quat, centre - ee_pos)[fresh]
+        if self.reference == "held":  # a first step after another controller has driven
+            self._rebase(fresh)
         point = term.press_cmd[:, :3] + _t(term.robot.data.root_pos_w)[:, :3]
         goal = self.law.target(
             centre,
@@ -337,6 +360,7 @@ class ScriptedPress:
             prim_state(env)["normal_force"],
             term.press_cmd[:, 3],
             term.press_cmd[:, 4],
+            active=active,
         )
         tcp = goal - quat_apply(self.down, self.foot_in_hand) - origins
         return stamp_mdp.tcp_action(env, tcp, self.down, self.script.MAX_DPOS, self.script.MAX_DROT)

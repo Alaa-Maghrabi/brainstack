@@ -21,7 +21,8 @@
 #   scripts/stamp_prim.sh fit   --label NAME
 #       The executors' data (cube scene, then stamp scene) and the two fits (null target dropout
 #       and idle), all in /checkpoints/isaaclab/executor/stamp/NAME/. More options go to
-#       isaaclab/stamp_exec.py: --num_envs, --iterations, --train-steps, --fit-steps, --seed.
+#       isaaclab/stamp_exec.py: --num_envs, --iterations, --train-steps, --fit-steps, --seed;
+#       stamp: --press-reference free|held (D64); fit: --fit d49|d64b (D64).
 #       STAMP_EXEC_OK.
 #
 #   every mode: [--timeout SEC] [--dry-run]
@@ -68,7 +69,7 @@ while [[ $# -gt 0 ]]; do
         eval:*)            die "unknown argument for eval: $1" ;;
         train:*)           extra+=("$1"); shift ;;
         *:--label)         LABEL="${2:-}"; shift 2 ;;
-        *:--teacher|*:--num_envs|*:--iterations|*:--train-steps|*:--fit-steps|*:--seed)
+        *:--teacher|*:--num_envs|*:--iterations|*:--train-steps|*:--fit-steps|*:--seed|stamp:--press-reference|fit:--fit)
             extra+=("$1" "${2:-}"); shift 2 ;;
         *) die "unknown argument for $mode: $1" ;;
     esac

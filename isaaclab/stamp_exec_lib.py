@@ -6,7 +6,8 @@
   * `distil_cube`        cube-scene rows: D38's DAgger run (`executor_distill_lib`), its data kept
   * `save_rows` / `load_rows`   a scene's rows on disk
   * `fit`                one executor from a FIXED aggregate: same initial weights, normalisation,
-                         batches and steps for every `null_target`
+                         batches and steps for every `null_target`. `FITS` names the two recipes:
+                         `d49` (D49(h)) and `d64b` (D64's second variant)
   * `ChunkPolicy`        an executor alone on one primitive, as an rsl_rl-style policy
 
 Every aggregate is checked by `stamp_prim_lab.check_alone`: press and tilt are never co-active.
@@ -14,6 +15,7 @@ Every aggregate is checked by `stamp_prim_lab.check_alone`: press and tilt are n
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -45,6 +47,15 @@ TAKEOVER = {  # D49(g)
     "seed": 0,
 }
 BETA_MIN = 0.5  # the teacher acts on at least this share of the chunks
+TOUCH_N = 0.2  # N, `force.CONTACT_THRESHOLD`: a press row "starts touching" above this
+# The fit's recipes. `d49`: D49(h), constant learning rate, every row drawn alike. `d64b` (D64,
+# second variant): three times the steps, the learning rate falling to 0 along a half cosine, and
+# the press rows that start touching drawn `touch_weight` times as often as any other row.
+FITS = {
+    "d49": {"steps": FIT_STEPS, "schedule": "constant", "touch_weight": 1},
+    "d64b": {"steps": 3 * FIT_STEPS, "schedule": "cosine", "touch_weight": 4},
+}
+SCHEDULES = ("constant", "cosine")
 
 
 def teacher_share(iteration: int, cfg=None) -> float:
@@ -56,6 +67,7 @@ def teacher_share(iteration: int, cfg=None) -> float:
 def collect_takeover(env, net, cfg, share: float, generator, dataset) -> dict:
     """One batch of episodes into `dataset` -> counts. `env` (`stamp_exec.StampSceneEnv`, or the
     tests' fake): `reset()`, `observe()` (N, 56), `k()` (N,), `theta()` (N, T), `held()` (N,) bool,
+    `begin_chunk(teach)` the envs (N,) bool whose teacher drives the coming chunk,
     `teacher_raw()` (N, 7) each env's own teacher at its present state, `step(raw)`."""
     h = net.cfg.horizon
     env.reset()
@@ -66,6 +78,7 @@ def collect_takeover(env, net, cfg, share: float, generator, dataset) -> dict:
     for _ in range(cfg.chunks_per_episode):
         teach = (torch.rand(cfg.n_envs, generator=generator) < share).to(dev)
         obs, held = env.observe(), env.held()
+        env.begin_chunk(teach)
         mine = torch.zeros(cfg.n_envs, h, lab.ACTION_DIM, device=dev)
         if not bool(teach.all()):
             rows = (~teach).nonzero().squeeze(-1)
@@ -175,12 +188,73 @@ def load_rows(path) -> tuple[dagger.Dataset, dict]:
 
 
 # ------------------------------------------------------------------ the two fits
-def fit(dataset, null_target: str, steps: int = FIT_STEPS, seed: int = 0, device="cpu", **cfg_kw):
+def touching_press_rows(dataset, vocab) -> torch.Tensor:
+    """(M,) indices of the press rows whose chunk starts with the stamp on the surface: the
+    surface's force in the row's observation is above `TOUCH_N`."""
+    obs, k, _theta, _action = dataset.tensors()
+    force = torch.linalg.norm(obs[:, observation.SLICES["contact_force"]].float(), dim=-1)
+    return ((k == vocab.index("press")) & (force > TOUCH_N)).nonzero().squeeze(-1)
+
+
+def draw_pool(dataset, vocab, touch_weight: int) -> torch.Tensor:
+    """Row indices a batch is drawn from, uniformly: every row once, and the touching press rows
+    `touch_weight` times in all."""
+    if int(touch_weight) != touch_weight or touch_weight < 1:
+        raise ValueError(f"touch_weight must be a whole number >= 1, got {touch_weight!r}")
+    rows = torch.arange(len(dataset))
+    extra = touching_press_rows(dataset, vocab).repeat(int(touch_weight) - 1)
+    return torch.cat([rows, extra])
+
+
+def learning_rate(schedule: str, lr: float, step: int, steps: int) -> float:
+    """The learning rate of optimiser step `step` (0-based) of `steps`."""
+    if schedule not in SCHEDULES:
+        raise ValueError(f"schedule must be one of {SCHEDULES}, got {schedule!r}")
+    if schedule == "constant":
+        return float(lr)
+    return float(lr) * 0.5 * (1.0 + math.cos(math.pi * step / steps))
+
+
+def train_drawn(net, dataset, cfg, generator, optimiser, pool, schedule: str) -> float:
+    """`dagger.train` with the batch drawn from `pool` and the learning rate of `schedule`; the
+    mean loss of the last tenth."""
+    dev = net.action_scale.device
+    obs, k, theta, action = (x.to(dev) for x in dataset.tensors())
+    n, tail = len(pool), []
+    net.train()
+    for i in range(cfg.train_steps):
+        for group in optimiser.param_groups:
+            group["lr"] = learning_rate(schedule, cfg.lr, i, cfg.train_steps)
+        idx = pool[torch.randint(n, (min(cfg.batch_size, n),), generator=generator)].to(dev)
+        loss = model.flow_matching_loss(net, action[idx], obs[idx], k[idx], theta[idx], generator)
+        optimiser.zero_grad(set_to_none=True)
+        loss.backward()
+        optimiser.step()
+        if i >= cfg.train_steps - max(1, cfg.train_steps // 10):
+            tail.append(float(loss.detach()))
+    net.eval()
+    return sum(tail) / len(tail)
+
+
+def fit(
+    dataset,
+    null_target: str,
+    steps: int = FIT_STEPS,
+    seed: int = 0,
+    device="cpu",
+    *,
+    schedule: str = "constant",
+    touch_weight: int = 1,
+    vocab=None,
+    **cfg_kw,
+):
     """One executor from a fixed aggregate -> (net, mean loss of the last tenth). Called with the
-    same `dataset`, `steps` and `seed`, two nulls differ in `null_target` only."""
+    same `dataset`, `steps`, `seed`, `schedule` and `touch_weight`, two nulls differ in
+    `null_target` only. The defaults are D49(h)'s fit, step for step."""
     cfg = dagger.DaggerConfig(
         **{**TAKEOVER, "iterations": 1, "train_steps": int(steps), "seed": int(seed)}
     )
+    learning_rate(schedule, cfg.lr, 0, cfg.train_steps)
     torch.manual_seed(cfg.seed)
     net = model.ExecutorNet(
         model.ExecutorConfig(obs_dim=observation.OBS_DIM, null_target=null_target, **cfg_kw)
@@ -188,7 +262,12 @@ def fit(dataset, null_target: str, steps: int = FIT_STEPS, seed: int = 0, device
     obs, _k, theta, action = dataset.tensors()
     net.set_normalisation(action, obs, theta)
     generator = torch.Generator().manual_seed(cfg.seed)
-    loss = dagger.train(net, dataset, cfg, generator, torch.optim.Adam(net.parameters(), lr=cfg.lr))
+    optimiser = torch.optim.Adam(net.parameters(), lr=cfg.lr)
+    if schedule == "constant" and touch_weight == 1:
+        loss = dagger.train(net, dataset, cfg, generator, optimiser)
+    else:
+        pool = draw_pool(dataset, vocab if vocab is not None else net.cfg.primitives, touch_weight)
+        loss = train_drawn(net, dataset, cfg, generator, optimiser, pool, schedule)
     return net.eval(), loss
 
 

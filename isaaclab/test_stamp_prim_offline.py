@@ -193,6 +193,9 @@ class WrapperTest(unittest.TestCase):
             (("stamp", "--label", "x", "--teacher", f"press=/checkpoints/a.pt:{SHA}"), "--mode stamp"),
             (("stamp", "--label", "x", "--teacher", "press=scripted"), "--teacher press=scripted"),
             (("fit", "--label", "x"), "executor/stamp/x"),
+            (("stamp", "--label", "x", "--teacher", "press=scripted", "--press-reference", "held"),
+             "--teacher press=scripted --press-reference held"),
+            (("fit", "--label", "x", "--fit", "d64b"), "--fit d64b"),
         ):  # fmt: skip
             r = self.sh(*argv, "--dry-run")
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -212,6 +215,9 @@ class WrapperTest(unittest.TestCase):
             ("eval", "--primitive", "press", "--scripted", *ck, "--out", "/checkpoints/s.json"),
             ("fit",),
             ("fit", "--label", "x", "--split", "val"),
+            ("fit", "--label", "x", "--press-reference", "held"),  # a data option
+            ("stamp", "--label", "x", "--fit", "d64b"),  # a fit option
+            ("cube", "--label", "x", "--press-reference", "held"),
         ):
             self.assertEqual(self.sh(*argv, "--dry-run").returncode, 2, argv)
 
@@ -438,7 +444,7 @@ class _Scene:
         from synergy.executor import observation
 
         self.n, self.device, self.t, self.dim = n, "cpu", 0, observation.OBS_DIM
-        self.log = []
+        self.log, self.chunks = [], []
 
     def reset(self):
         self.t = 0
@@ -458,6 +464,9 @@ class _Scene:
 
     def held(self):
         return torch.ones(self.n, dtype=torch.bool)
+
+    def begin_chunk(self, teach):
+        self.chunks.append((self.t, teach.clone()))
 
     def teacher_raw(self):
         out = torch.zeros(self.n, 7)
@@ -500,6 +509,106 @@ class ExecutorTest(unittest.TestCase):
             torch.testing.assert_close(action[row, :, 0], want)
             self.assertEqual(int(k[row]), int(scene.k()[env]))
         self.assertEqual(sl.counts(data, primitives.VOCAB)["coactive_rows"], 0)
+        # D64: the scene is told who drives each chunk, before the chunk's first step
+        self.assertEqual([t for t, _ in scene.chunks], [0, 16, 32])
+        told = {(t, env) for t, teach in scene.chunks for env in teach.nonzero().flatten().tolist()}
+        self.assertEqual(told, {(int(o[0]), int(o[1])) for o in obs})
+
+    def test_the_scene_steps_a_held_press_only_where_it_drives(self):
+        """D64: `takeover` at the chunk's start and `active` at every step, press envs only; a
+        press with the `free` reference (D55) and a learned press are called as before."""
+        import stamp_exec
+
+        class Press:
+            def __init__(self, reference):
+                self.reference, self.seen = reference, []
+
+            def takeover(self, mask):
+                self.seen.append(("takeover", mask.tolist()))
+
+            def __call__(self, x, **kw):
+                self.seen.append(("call", {k: v.tolist() for k, v in kw.items()}))
+                return torch.zeros(4, 7)
+
+        tilts = torch.tensor([False, True, False, True])
+        teach = torch.tensor([True, True, False, False])
+        for reference, kw in (("held", {"active": [True, False, False, False]}), ("free", {})):
+            scene = stamp_exec.StampSceneEnv.__new__(stamp_exec.StampSceneEnv)
+            scene.env, scene.device, scene.torch, scene.tilts = None, "cpu", torch, tilts
+            scene.mdp = types.SimpleNamespace(press_input=lambda e: None, tilt_input=lambda e: None)
+            press = Press(reference)
+            scene.policies = {"press": press, "tilt": lambda x: torch.ones(4, 7)}
+            scene.begin_chunk(teach)
+            out = scene.teacher_raw()
+            want = [("takeover", [True, False, False, False]), ("call", kw)]
+            self.assertEqual(press.seen, want)
+            self.assertEqual(out[:, 0].tolist(), [0.0, 1.0, 0.0, 1.0])
+        scene.policies["press"] = lambda x: torch.zeros(4, 7)  # a learned teacher: no state
+        scene.begin_chunk(teach)
+        self.assertEqual(scene.teacher_raw()[:, 0].tolist(), [0.0, 1.0, 0.0, 1.0])
+
+    def test_the_fit_recipes(self):
+        """D49(h)'s fit is `dagger.train` step for step; D64's second recipe draws the touching
+        press rows four times as often and lets the learning rate fall to 0."""
+        import stamp_exec_lib as sl
+        from synergy.executor import dagger, model, observation
+
+        self.assertEqual(
+            sl.FITS,
+            {
+                "d49": {"steps": 40_000, "schedule": "constant", "touch_weight": 1},
+                "d64b": {"steps": 120_000, "schedule": "cosine", "touch_weight": 4},
+            },
+        )
+        self.assertEqual(sl.learning_rate("constant", 1e-3, 7, 10), 1e-3)
+        got = [sl.learning_rate("cosine", 1e-3, i, 10) for i in (0, 5, 10)]
+        np.testing.assert_allclose(got, [1e-3, 5e-4, 0.0], atol=1e-12)
+        with self.assertRaises(ValueError):
+            sl.learning_rate("linear", 1e-3, 0, 10)
+        g = torch.Generator().manual_seed(3)
+        n, data = 24, dagger.Dataset()
+        k = torch.tensor([primitives.VOCAB.index(p) for p in ("press", "tilt", "transport")] * 8)
+        obs = torch.randn(n, 56, generator=g)
+        obs[:, observation.SLICES["contact_force"]] = 0.0
+        obs[:12, observation.SLICES["contact_force"].start + 2] = 5.0  # rows 0..11 touch
+        obs[0, observation.SLICES["contact_force"].start + 2] = sl.TOUCH_N  # at the limit: not
+        data.add(obs, k, torch.zeros(n, primitives.PARAM_DIM), torch.randn(n, 16, 7, generator=g))
+        touching = sl.touching_press_rows(data, primitives.VOCAB)
+        self.assertEqual(touching.tolist(), [3, 6, 9])  # press rows only, above the limit
+        pool = sl.draw_pool(data, primitives.VOCAB, 4)
+        self.assertEqual(len(pool), n + 3 * 3)
+        self.assertEqual([int((pool == i).sum()) for i in (0, 1, 3, 12)], [1, 1, 4, 1])
+        self.assertEqual(sl.draw_pool(data, primitives.VOCAB, 1).tolist(), list(range(n)))
+        for bad in (0, 1.5):
+            with self.assertRaises(ValueError):
+                sl.draw_pool(data, primitives.VOCAB, bad)
+        # the default recipe: the weights of a plain `dagger.train` from the same seed
+        net, _ = sl.fit(data, "dropout", steps=5)
+        cfg = dagger.DaggerConfig(**{**sl.TAKEOVER, "iterations": 1, "train_steps": 5, "seed": 0})
+        torch.manual_seed(0)
+        ref = model.ExecutorNet(model.ExecutorConfig(obs_dim=observation.OBS_DIM))
+        o, _k, th, a = data.tensors()
+        ref.set_normalisation(a, o, th)
+        gen = torch.Generator().manual_seed(0)
+        dagger.train(ref, data, cfg, gen, torch.optim.Adam(ref.parameters(), lr=cfg.lr))
+        for (name, x), (_, y) in zip(net.named_parameters(), ref.named_parameters()):
+            torch.testing.assert_close(x, y, rtol=0, atol=0, msg=name)
+        # the second recipe: other weights, the same normalisation, and its last step moves nothing
+        other, _ = sl.fit(data, "dropout", steps=5, schedule="cosine", touch_weight=4)
+        self.assertFalse(
+            all(torch.equal(x, y) for x, y in zip(net.parameters(), other.parameters()))
+        )
+        for (name, x), (_, y) in zip(net.named_buffers(), other.named_buffers()):
+            torch.testing.assert_close(x, y, msg=name)
+        seen = []
+        real = sl.learning_rate
+        with mock.patch.object(sl, "learning_rate", lambda *a: seen.append(real(*a)) or seen[-1]):
+            sl.fit(data, "idle", steps=4, schedule="cosine", touch_weight=2)
+        np.testing.assert_allclose(
+            seen[1:], [1e-3 * 0.5 * (1 + np.cos(np.pi * i / 4)) for i in range(4)]
+        )
+        with self.assertRaises(ValueError):
+            sl.fit(data, "idle", steps=4, schedule="step")
 
     def test_takeover_run_save_load_and_the_two_fits(self):
         import stamp_exec_lib as sl
@@ -699,6 +808,151 @@ class PressScriptTest(unittest.TestCase):
         law.target(z(0.05), point, f, f + 6, f + 12)
         self.assertAlmostEqual(float(law.height[0]), 0.05 - sp.DESCENT * 0.02, places=9)
         self.assertAlmostEqual(float(law.height[1]), float(before[1]) - sp.DESCENT * 0.02, places=9)
+
+    def test_an_env_the_law_does_not_drive_is_not_stepped(self):
+        """D64: with `active`, the other envs keep their height and their start."""
+        import stamp_press_script as sp
+
+        self.assertEqual(sp.REFERENCES, ("free", "held"))
+        z = lambda h: torch.tensor([[0.5, 0.0, 0.02 + 0.012 + h]] * 3, dtype=torch.float64)  # noqa: E731
+        point = torch.tensor([[0.5, 0.0, 0.02]] * 3, dtype=torch.float64)
+        f = torch.tensor([9.0, 2.0, 2.0], dtype=torch.float64)
+        lo, hi = (
+            torch.full((3,), 6.0, dtype=torch.float64),
+            torch.full((3,), 12.0, dtype=torch.float64),
+        )
+        law, ref = sp.PressScript(3, 0.02, 0.012), sp.PressScript(3, 0.02, 0.012)
+        for x in (law, ref):
+            x.target(z(0.004), point, f, lo, hi)  # all three start in the force loop
+        law.reset(torch.tensor([False, False, True]))
+        before = law.height.clone()
+        active = torch.tensor([True, False, False])
+        for _ in range(5):
+            got = law.target(z(0.004), point, f, lo, hi, active=active)
+            want = ref.target(z(0.004), point, f, lo, hi)
+            self.assertEqual(float(got[0, 2]), float(want[0, 2]))  # the driven env: the same law
+        self.assertEqual(float(law.height[0]), float(ref.height[0]))
+        self.assertEqual(law.height[1:].tolist(), before[1:].tolist())
+        self.assertEqual(law.fresh.tolist(), [False, False, True])  # env 2 has still not started
+        self.assertNotEqual(float(ref.height[1]), float(before[1]))  # without `active` it moves
+
+    def test_rebase_goes_on_from_the_given_height(self):
+        """D64: after `rebase` the next step is the force law's step from THAT height, also for an
+        env that had not started; the other envs are untouched."""
+        import stamp_press_script as sp
+
+        z = lambda h: torch.tensor([[0.5, 0.0, 0.02 + 0.012 + h]] * 3, dtype=torch.float64)  # noqa: E731
+        point = torch.tensor([[0.5, 0.0, 0.02]] * 3, dtype=torch.float64)
+        f = torch.tensor([2.0, 2.0, 2.0], dtype=torch.float64)  # 7 N below the middle of 6..12
+        lo, hi = (
+            torch.full((3,), 6.0, dtype=torch.float64),
+            torch.full((3,), 12.0, dtype=torch.float64),
+        )
+        law = sp.PressScript(3, 0.02, 0.012)
+        law.target(z(0.004), point, f, lo, hi)
+        law.reset(torch.tensor([False, True, False]))
+        before = law.height.clone()
+        law.rebase(torch.tensor([-0.003, -0.005, 0.5]), torch.tensor([True, True, False]))
+        self.assertEqual(law.fresh.tolist(), [False, False, False])
+        self.assertEqual(float(law.height[2]), float(before[2]))
+        out = law.target(z(0.004), point, f, lo, hi)
+        step = min(sp.FORCE_GAIN * 7.0, sp.PRESS_SPEED) * 0.02  # down: the force is too low
+        np.testing.assert_allclose(
+            law.height[:2].numpy(), [-0.003 - step, -0.005 - step], atol=1e-12
+        )
+        np.testing.assert_allclose(
+            out[:2, 2].numpy(), 0.02 + 0.012 + law.height[:2].numpy(), atol=1e-12
+        )
+
+
+@NEED_IMAGE
+class ScriptedPressTest(unittest.TestCase):
+    """`stamp_prim_mdp.ScriptedPress` after another controller has moved the arm's command (D64)."""
+
+    def setUp(self):
+        self.n = 3
+        env, term, state, pmdp, self.patch = _env("press", self.n)
+        term._resample_command(torch.arange(self.n))
+        # tool-down hand, the foot 4 mm above the press point: the force loop from the first step
+        tcp_z = ROUND.surface_top + 0.004 + ROUND.foot_radius + ROUND.ball_depth
+        obj, ee = env.scene["object"].data, types.SimpleNamespace()
+        obj.root_pos_w[:] = torch.tensor([*ROUND.press_xy, tcp_z])
+        state["ee_pos"][:] = obj.root_pos_w  # held: the force counts
+        ee.target_pos_w = obj.root_pos_w.clone()[:, None, :]
+        ee.target_quat_w = torch.tensor([list(stamp_lab.TOOL_DOWN)]).repeat(self.n, 1)[:, None, :]
+        obj.root_quat_w[:] = ee.target_quat_w[:, 0]
+        scene = env.scene
+        type(scene).__getitem__ = lambda s, k: (
+            types.SimpleNamespace(data=ee)
+            if k == "ee_frame"
+            else {"object": term.obj, "robot": term.robot}[k]
+        )
+        scene.env_origins = torch.zeros(self.n, 3)
+        self.hold = {
+            "pos": ee.target_pos_w[:, 0].clone(),
+            "quat": ee.target_quat_w[:, 0].clone(),
+            "anchor": torch.zeros(self.n, dtype=torch.bool),
+        }
+        arm = types.SimpleNamespace(hold_state=lambda: {k: v.clone() for k, v in self.hold.items()})
+        env.action_manager = types.SimpleNamespace(get_term=lambda name: arm)
+        lo, hi = term.press_cmd[:, 3], term.press_cmd[:, 4]
+        state["normal_force"] = 0.5 * (lo + hi) - 4.0  # 4 N below the middle: the law goes down
+        self.env, self.term, self.pmdp, self.tcp_z = env, term, pmdp, tcp_z
+
+    def run_press(self, reference, student_dz):
+        """The law drives 3 steps (the arm follows its command), then another controller moves the
+        command of env 0 by `student_dz` over 5 steps, then the law takes all envs over again.
+        -> (the law's TCP command at the take-over, the arm's command before it), z each."""
+        import stamp_press_script as sp
+
+        press = self.pmdp.ScriptedPress(self.env, reference)
+        everyone = torch.ones(self.n, dtype=torch.bool)
+        mine = torch.tensor([False, True, True])
+        goal = lambda env, tcp, quat, a, b: tcp  # noqa: E731  (the TCP the law asks for)
+        with self.patch, mock.patch.object(self.pmdp.stamp_mdp, "tcp_action", goal):
+            press.reset()
+            press.takeover(everyone)
+            for _ in range(3):
+                self.hold["pos"][:] = press(None, active=everyone if reference == "held" else None)
+            for _ in range(5):
+                tcp = press(None, active=mine if reference == "held" else None)
+                self.hold["pos"][mine] = tcp[mine]
+                self.hold["pos"][0, 2] += student_dz / 5
+            before = self.hold["pos"][:, 2].clone()
+            press.takeover(everyone)
+            tcp = press(None, active=everyone if reference == "held" else None)
+        self.step = sp.FORCE_GAIN * 4.0 * self.env.step_dt
+        return tcp[:, 2], before
+
+    def test_held_goes_on_from_the_arms_command(self):
+        got, before = self.run_press("held", 0.003)
+        # every env, also the one the student lifted by 3 mm: one force-law step below the command
+        np.testing.assert_allclose((before - got).numpy(), [self.step] * self.n, atol=1e-7)
+
+    def test_free_jumps_back_to_where_the_law_integrated(self):
+        got, before = self.run_press("free", 0.003)
+        np.testing.assert_allclose((before - got)[1:].numpy(), [self.step] * 2, atol=1e-7)
+        # env 0: the 3 mm the student moved, the 5 steps the law went on integrating meanwhile,
+        # and this step
+        self.assertAlmostEqual(float(before[0] - got[0]), 0.003 + 6 * self.step, places=6)
+
+    def test_an_arm_without_a_held_target_starts_from_the_measured_foot(self):
+        self.hold["anchor"][:] = True
+        self.hold["pos"][:, 2] += 0.5  # stale: the arm re-reads its pose at the next step
+        press = self.pmdp.ScriptedPress(self.env, "held")
+        goal = lambda env, tcp, quat, a, b: tcp  # noqa: E731
+        with self.patch, mock.patch.object(self.pmdp.stamp_mdp, "tcp_action", goal):
+            press.reset()
+            press.takeover(torch.ones(self.n, dtype=torch.bool))
+            tcp = press(None, active=torch.ones(self.n, dtype=torch.bool))
+        np.testing.assert_allclose(
+            press.law.height.numpy(), [0.004 - 0.0015 * 4 * 0.02] * self.n, atol=1e-6
+        )
+        np.testing.assert_allclose(tcp[:, 2].numpy(), self.tcp_z - 0.0015 * 4 * 0.02, atol=1e-6)
+
+    def test_an_unknown_reference_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.pmdp.ScriptedPress(self.env, "anchored")
 
 
 def main() -> int:

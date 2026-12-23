@@ -3,7 +3,8 @@
     isaaclab.sh -p stamp_exec.py --headless --mode cube  --dir D --teacher transport=P --teacher tilt=P
     isaaclab.sh -p stamp_exec.py --headless --mode stamp --dir D --teacher press=P:SHA --teacher tilt=P:SHA
                                                           (press=scripted: T7's scripted press law, D55)
-    isaaclab.sh -p stamp_exec.py --mode fit --dir D                                   (no simulator)
+                                                          [--press-reference held]   (D64)
+    isaaclab.sh -p stamp_exec.py --mode fit --dir D [--fit d64b]                      (no simulator)
 
 cube    D38's DAgger run (transport + tilt, hash-checked against isaaclab/README.md) -> D/cube.pt
 stamp   press + tilt on the held stamp, half the envs each, teacher and student taking turns
@@ -45,7 +46,16 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--num_envs", type=int, default=4096)
     p.add_argument("--iterations", type=int, default=10)
     p.add_argument("--train-steps", type=int, default=4000, help="per iteration (cube, stamp)")
-    p.add_argument("--fit-steps", type=int, default=40_000)
+    p.add_argument("--fit-steps", type=int, default=None, help="default: the recipe's")
+    p.add_argument(
+        "--fit", default="d49", choices=("d49", "d64b"), help="`stamp_exec_lib.FITS` (fit)"
+    )
+    p.add_argument(
+        "--press-reference",
+        default="free",
+        choices=("free", "held"),
+        help="the scripted press while the student drives: `stamp_press_script.REFERENCES` (stamp)",
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--commit", default="unknown")
     return p
@@ -143,10 +153,10 @@ def load_actor(path, device):
     return torch.nn.Sequential(*parts[:-1]).to(device).eval().requires_grad_(False)
 
 
-def scripted_press(env):
+def scripted_press(env, reference: str = "free"):
     import stamp_prim_mdp
 
-    return stamp_prim_mdp.ScriptedPress(env)
+    return stamp_prim_mdp.ScriptedPress(env, reference)
 
 
 def _finish(args, dataset, record, t0, vocab) -> int:
@@ -158,6 +168,7 @@ def _finish(args, dataset, record, t0, vocab) -> int:
         "seed": args.seed,
         "git_commit": args.commit,
         "teachers": {p: {"path": str(a), "sha256": b} for p, (a, b) in args.teachers.items()},
+        "press_reference": args.press_reference if args.mode == "stamp" else None,
         "counts": sl.counts(dataset, vocab),
         "record": record,
         "wall_s": round(time.time() - t0, 1),
@@ -217,6 +228,7 @@ class StampSceneEnv:
         self.env, self.mdp, self.stamp = env, stamp_prim_mdp, stamp_mdp
         self.policies, self.device, self.torch = policies, env.device, torch
         self.tilts = stamp_prim_mdp.is_tilt(env)
+        self.teach = None  # (N,) bool: the envs whose teacher drives the present chunk
         vocab = dagger_vocab()
         self._k = torch.where(self.tilts, vocab.index("tilt"), vocab.index("press"))
 
@@ -238,8 +250,19 @@ class StampSceneEnv:
     def held(self):
         return primitive_eval.held(self.stamp.sim_state(self.env))
 
+    def begin_chunk(self, teach):
+        """A scripted press with the `held` reference goes on from the arm's command where it
+        takes over, and is stepped only where it drives (D64). A learned teacher has no state."""
+        self.teach = teach.bool().to(self.device)
+        if hasattr(self.policies["press"], "takeover"):
+            self.policies["press"].takeover(self.teach & ~self.tilts)
+
     def teacher_raw(self):
-        press = self.policies["press"](self.mdp.press_input(self.env))
+        press = self.policies["press"]
+        if getattr(press, "reference", None) == "held":
+            press = press(self.mdp.press_input(self.env), active=self.teach & ~self.tilts)
+        else:
+            press = press(self.mdp.press_input(self.env))
         tilt = self.policies["tilt"](self.mdp.tilt_input(self.env))
         return self.torch.where(self.tilts[:, None], tilt, press)
 
@@ -260,7 +283,9 @@ def _stamp(env_cfg, agents, args) -> int:
     if any(a.clip_actions is not None for a in agents.values()):
         raise RuntimeError("the stamp teachers clip their actions: not handled here")
     policies = {
-        p: scripted_press(env) if path == SCRIPTED else load_actor(path, env.device)
+        p: scripted_press(env, args.press_reference)
+        if path == SCRIPTED
+        else load_actor(path, env.device)
         for p, (path, _) in args.teachers.items()
     }
     scene = StampSceneEnv(env, policies)
@@ -302,10 +327,17 @@ def _fit(args) -> int:
         rows[scene], metas[scene] = sl.load_rows(os.path.join(args.dir, f"{scene}.pt"))
     data = sl.merge(rows["cube"], rows["stamp"])
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    recipe = dict(sl.FITS[args.fit])
+    if args.fit_steps is not None:
+        recipe["steps"] = args.fit_steps
     out = {
         "git_commit": args.commit,
         "seed": args.seed,
-        "fit_steps": args.fit_steps,
+        "fit": args.fit,
+        "fit_steps": recipe["steps"],
+        "fit_schedule": recipe["schedule"],
+        "touch_weight": recipe["touch_weight"],
+        "touching_press_rows": len(sl.touching_press_rows(data, dagger_vocab())),
         "split": dl.DISTILL_SPLIT,
         "counts": sl.counts(data, dagger_vocab()),
         "scenes": metas,
@@ -314,7 +346,16 @@ def _fit(args) -> int:
     }
     for null in sl.NULLS:
         t = time.time()
-        net, loss = sl.fit(data, null, args.fit_steps, args.seed, device)
+        net, loss = sl.fit(
+            data,
+            null,
+            recipe["steps"],
+            args.seed,
+            device,
+            schedule=recipe["schedule"],
+            touch_weight=recipe["touch_weight"],
+            vocab=dagger_vocab(),
+        )
         path = os.path.join(args.dir, null, "executor.pt")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         meta = {
@@ -322,6 +363,8 @@ def _fit(args) -> int:
             "seed": args.seed,
             "git_commit": args.commit,
             "null_target": null,
+            "fit": {"recipe": args.fit, **recipe},
+            "press_reference": metas["stamp"].get("press_reference"),
             "teachers": {s: m["teachers"] for s, m in metas.items()},
             "device": "rtx5090" if device == "cuda" else "cpu",
         }
