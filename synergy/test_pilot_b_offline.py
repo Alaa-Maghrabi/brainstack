@@ -21,6 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from synergy import compound_eval as ce  # noqa: E402
+from synergy import compound_policy_run as cpr  # noqa: E402
 from synergy import pilot_b as pb  # noqa: E402
 from synergy import splits, stats  # noqa: E402
 
@@ -30,13 +31,24 @@ IDS = [f"s{k:03d}" for k in range(N)]
 COMMIT = "abc123abc123"
 
 
+def policy_of(run: str) -> str:
+    return "scripted" if run == "scripted" else f"executor null={run} sha256={pb.CHECKPOINTS[run]}"
+
+
+def edit_rows(run_dir, change) -> None:
+    """Rewrite one run's rows.jsonl with ``change(rows)``."""
+    f = Path(run_dir) / "rows.jsonl"
+    rows = change([json.loads(x) for x in f.read_text().splitlines()])
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
 def row(k: int, arm: str, success: int, **edit) -> dict:
     out = {
         "start_state_id": IDS[k], "seed": SEED0 + k, "split": "val", "family": ce.FAMILY, "arm": arm,
         "policy_kind": "scripted" if arm == "scripted" else "executor", "success": success,
         "ever": success, "approach_done": 1, "press_at_end": success, "tilt_at_end": success,
         "held_at_end": 1, "steps": 200, "phase_steps": ce.PHASE_STEPS, "tilt_error_deg": 1.0,
-        "press_force_n": 10.0, "git_commit": COMMIT, "device": "cuda:0", "policy": "p",
+        "press_force_n": 10.0, "git_commit": COMMIT, "device": "cuda:0", "policy": "scripted",
     }  # fmt: skip
     return {**out, **edit}
 
@@ -70,10 +82,10 @@ def write_run(root: Path, run: str, wins: dict, dropped=(), **edit) -> Path:
     d.mkdir(parents=True)
     arms = ("scripted",) if run == "scripted" else pb.EXECUTOR_ARMS
     kept = [k for k in range(N) if k not in dropped]
-    rows = [row(k, a, int(k in wins.get(a, ()))) for k in kept for a in arms]
+    rows = [row(k, a, int(k in wins.get(a, ())), policy=policy_of(run)) for k in kept for a in arms]
     summary = {
         "git_commit": COMMIT, "device": "cuda:0", "split": "val",
-        "policy": "scripted" if run == "scripted" else f"executor null={run} sha256=ff",
+        "policy": policy_of(run),
         "start_state_ids": [IDS[k] for k in kept], "arms": list(arms), "rows": len(rows),
         "dropped": [{"start_state_id": IDS[k], "seed": SEED0 + k, "arm": arms[0]} for k in dropped],
     }  # fmt: skip
@@ -114,7 +126,8 @@ class Design(unittest.TestCase):
         self.assertEqual(pb.SEQUENCING, ("sequencing@dropout", "sequencing@idle"))
         self.assertEqual(pb.ARMS["F2@idle"], ("idle", "F2"))
         self.assertEqual(pb.ARMS["scripted"], ("scripted", "scripted"))
-        self.assertEqual(sum(pb.WEIGHTS["F1"].values()), 1.0)
+        self.assertEqual(pb.WEIGHTS["F1"], {"press": 0.5, "tilt": 0.5})  # D62: B1
+        self.assertEqual(set(pb.WEIGHTS), set(pb.OPERATORS))
         # with weights that sum to 1, F2 is F1: its weights must not
         self.assertEqual(pb.WEIGHTS["F2"], {"press": 1.0, "tilt": 1.0})
         self.assertEqual(pb.WEIGHTS["F3"], {"press": 1.0, "tilt": 1.0})
@@ -248,15 +261,36 @@ class Runs(unittest.TestCase):
                 pb.load(runs(d, {}, {"idle": (0, 1), "dropout": (2,)}), "val")
 
     def test_runs_that_do_not_belong_together_are_refused(self):
+        other = f"executor null=dropout sha256={pb.CHECKPOINTS['idle']}"  # only the null is wrong
+        other_file = "executor null=idle sha256=" + "0" * 64
+        short = policy_of("dropout")[:-1]
         cases = {
             "another commit": {"idle": {"git_commit": "fff", "summary": {"git_commit": "fff"}}},
-            "the other null": {"idle": {"summary": {"policy": "executor null=dropout sha256=f"}}},
+            "the other null": {"idle": {"policy": other, "summary": {"policy": other}}},
+            "another checkpoint": {
+                "idle": {"policy": other_file, "summary": {"policy": other_file}}
+            },
+            "another checkpoint, dropout": {
+                "dropout": {"policy": short, "summary": {"policy": short}}
+            },
+            "rows of another commit": {"idle": {"git_commit": "fff"}},
+            "a summary of another commit": {"scripted": {"summary": {"git_commit": "fff"}}},
+            "rows of another device": {"dropout": {"device": "cpu"}},
+            "rows of another policy": {"idle": {"policy": policy_of("dropout")}},
+            "a summary of another policy": {"scripted": {"summary": {"policy": "other"}}},
             "other weights": {"idle": {"summary": {"weights": {"F1": {}}}}},
             "other arms": {"dropout": {"summary": {"arms": ["F1"]}}},
         }
         for why, edit in cases.items():
             with tempfile.TemporaryDirectory() as d, self.assertRaises(ValueError, msg=why):
                 pb.load(runs(d, **edit), "val")
+        with tempfile.TemporaryDirectory() as d:  # ONE row of another commit / policy is enough
+            for key in ("git_commit", "device", "policy"):
+                dirs = runs(Path(d) / key)
+                pb.load(dirs, "val")
+                edit_rows(dirs["idle"], lambda rows, key=key: [{**rows[0], key: "x"}, *rows[1:]])
+                with self.assertRaises(ValueError, msg=key):
+                    pb.load(dirs, "val")
         dirty = {r: {"git_commit": "abc-dirty", "summary": {"git_commit": "abc-dirty"}}
                  for r in pb.RUNS}  # fmt: skip
         with tempfile.TemporaryDirectory() as d, self.assertRaises(ValueError):
@@ -282,6 +316,59 @@ class Runs(unittest.TestCase):
             pb.load_run(dirs["idle"], "val", pb.EXECUTOR_ARMS)  # a valid run by itself
             with self.assertRaises(ValueError):
                 pb.load(dirs, "val")
+
+    def test_the_executors_are_the_ones_of_d61(self):
+        self.assertEqual(pb.CHECKPOINTS, {
+            "dropout": "5eb40dcf8cbeb1472cf11f9af0387249f8a10937ded76a6a89344126c87ca641",
+            "idle": "352107b7f66763dfe766b7d63282de0f080c3e90e40bb4d80d8755ec1def8fee",
+        })  # fmt: skip
+        with tempfile.TemporaryDirectory() as d:
+            rep = pb.report(runs(d), "val")
+        self.assertEqual(rep["policies"], {r: policy_of(r) for r in pb.RUNS})
+
+    def test_success_and_ever_are_different_columns(self):  # D62: D1, E4
+        with tempfile.TemporaryDirectory() as d:
+            dirs = runs(d, {"idle": {"F2": range(5)}})
+            edit_rows(
+                dirs["idle"],
+                lambda rows: [{**r, "ever": 1} if r["arm"] == "F2" else r for r in rows],
+            )
+            rep = pb.report(dirs, "val")
+        line = next(r for r in rep["table"] if r["arm"] == "F2@idle")
+        self.assertEqual((line["successes"], line["ever"]), (5, N))
+
+    def test_rows_are_paired_by_start_not_by_file_order(self):  # D62: D2
+        with tempfile.TemporaryDirectory() as d:
+            dirs = runs(d, {"idle": {"F2": range(5)}, "dropout": {"F2": range(5)}})
+            edit_rows(dirs["idle"], lambda rows: rows[::-1])
+            data = pb.load(dirs, "val")
+            for name in pb.ARMS:
+                self.assertEqual(
+                    [r["start_state_id"] for r in pb.arm_rows(data, name)], data["ids"]
+                )
+            out = pb.outcomes(data)
+        np.testing.assert_array_equal(out["F2@idle"], out["F2@dropout"])
+        self.assertEqual(out["F2@idle"].tolist(), [1.0] * 5 + [0.0] * (N - 5))
+
+    def test_the_interval_is_of_the_starts_used(self):  # D62: E1
+        with tempfile.TemporaryDirectory() as d:
+            rep = pb.report(runs(d, {"idle": {"F2": range(10)}}, {"scripted": (39,)}), "val")
+        line = next(r for r in rep["table"] if r["arm"] == "F2@idle")
+        self.assertEqual(
+            (rep["starts_asked"], rep["starts_used"], line["episodes"]), (N, N - 1, N - 1)
+        )
+        self.assertEqual(line["wilson95"], list(stats.wilson_ci(10, N - 1)))
+        self.assertNotEqual(line["wilson95"], list(stats.wilson_ci(10, N)))
+
+    def test_the_file_keeps_press_and_tilt_apart(self):  # D62: T7
+        full = lambda x: np.full((16, 7), x, np.float32)  # noqa: E731
+        chunk = {"executed": 3, "network_calls": 8, "rows_per_call": 3, "fused": full(3.0),
+                 "weights": {"tilt": 0.75, "press": 0.25}, "alone": {"tilt": full(2.0), "press": full(1.0)}}  # fmt: skip
+        got = cpr.pack_traces({("a", "F2"): [chunk]}, ["a"])
+        self.assertEqual(
+            [float(got[k][0, 0, 0]) for k in ("press", "tilt", "fused")], [1.0, 2.0, 3.0]
+        )
+        self.assertEqual(got["weights"].tolist(), [[0.25, 0.75]])
 
     def test_a_chunk_that_cost_something_else_is_refused(self):
         with tempfile.TemporaryDirectory() as d:

@@ -47,6 +47,11 @@ from synergy import compound_eval, stats  # noqa: E402
 EXECUTORS = ("dropout", "idle")  # the null target of training; also the order of preference
 RUNS = (*EXECUTORS, "scripted")
 EXECUTOR_ARMS = ("F1", "F2", "F3", "sequencing", "press_only", "tilt_only")
+# sha256 of executor.pt of `pilotb1`, the two executors D61(b) names; a run of another file is refused
+CHECKPOINTS = {
+    "dropout": "5eb40dcf8cbeb1472cf11f9af0387249f8a10937ded76a6a89344126c87ca641",
+    "idle": "352107b7f66763dfe766b7d63282de0f080c3e90e40bb4d80d8755ec1def8fee",
+}
 OPERATORS = compound_eval.OPERATORS
 PRIMITIVES = ("press", "tilt")
 # fixed weights of the co-active stage, every chunk, every start; not tuned
@@ -91,6 +96,9 @@ def load_run(path, split: str, arms) -> dict:
         raise ValueError(f"{path}: not a {split} run")
     if set(summary["arms"]) != set(arms) or {r["arm"] for r in rows} != set(arms):
         raise ValueError(f"{path}: arms {summary['arms']}, expected {sorted(arms)}")
+    for key in ("git_commit", "device", "policy"):  # a row of another run does not belong here
+        if {r[key] for r in rows} != {summary[key]}:
+            raise ValueError(f"{path}: rows and summary differ in {key}")
     kept = list(summary["start_state_ids"])
     dropped = [d["start_state_id"] for d in summary["dropped"]]
     for arm in arms:
@@ -128,6 +136,8 @@ def load(dirs: dict, split: str) -> dict:
     for e in EXECUTORS:
         if f"null={e} " not in runs[e]["policy"]:
             raise ValueError(f"run {e!r} used {runs[e]['policy']!r}")
+        if runs[e]["policy"].rsplit("sha256=", 1)[-1] != CHECKPOINTS[e]:
+            raise ValueError(f"run {e!r} is not of D61's executor: {runs[e]['policy']!r}")
         if runs[e]["weights"] != WEIGHTS:
             raise ValueError(f"run {e!r} used the weights {runs[e]['weights']}, not {WEIGHTS}")
         if runs[e]["trace"] is None:

@@ -1252,7 +1252,10 @@ class Trace(unittest.TestCase):
                 policies = executor_policy.factories(
                     tiny_net(null_target=null), arms, SIZE, BOUND, pilot_b.WEIGHTS, traces
                 )
-                prov = {**commit, "policy": f"executor null={null} sha256=ff"}
+                prov = {
+                    **commit,
+                    "policy": f"executor null={null} sha256={pilot_b.CHECKPOINTS[null]}",
+                }
                 sim = Sim() if null == "idle" else FakeStampSim()
                 # an untrained net never ends the approach: here the operators' arms start fused
                 fused = dict.fromkeys(ce.OPERATORS, (("press", "tilt"),))
