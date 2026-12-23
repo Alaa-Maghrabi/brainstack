@@ -7,10 +7,14 @@
 ``--starts TAG`` = /data/synergy/compound/<TAG>_<split>/starts.json, the ids a ``--starts-only`` run
 of ``compound_run`` saved. Every arm starts from the same restored state
 (``compound_eval.evaluate``), train and val only. Writes, and refuses to overwrite,
-/data/synergy/compound/<name>_<split>/{rows,restores}.jsonl and summary.json.
+/data/synergy/compound/<name>_<split>/{rows,restores,dropped}.jsonl and summary.json.
+
+A start whose restore is refused is dropped for every arm and listed in dropped.jsonl and in
+the summary (D58); above ``compound_eval.MAX_DROPPED_FRACTION`` the run fails and writes no row.
 
 It prints no success count and compares no arm: that is for the task that reads the rows.
-Prints ``POLICY_OK`` when every (start, arm) has a complete row, else ``POLICY_FAIL: <why>``.
+Prints ``POLICY_OK`` when every arm has a complete row for every start that was not dropped, else
+``POLICY_FAIL: <why>``.
 """
 
 from __future__ import annotations
@@ -68,16 +72,22 @@ def run(adapter, out: dict, ids, split: str, policies: dict, provenance: dict, l
         log(f"  row {r['start_state_id']} {r['arm']}: {r['steps']} steps, {r['policy_kind']}")
 
     store = start_states.HeldStartStore(out["store"])
+    dropped = []
     rows = compound_eval.evaluate(
-        adapter, store, ids, policies, split=split, provenance=provenance, log=show
+        adapter, store, ids, policies, split=split, provenance=provenance, log=show, dropped=dropped
     )
     compound_eval.write_rows(out["rows"] / "rows.jsonl", rows)
     with open(out["rows"] / "restores.jsonl", "x") as f:
         f.writelines(json.dumps(e) + "\n" for e in adapter.restore_log)
+    with open(out["rows"] / "dropped.jsonl", "x") as f:
+        f.writelines(json.dumps(e) + "\n" for e in dropped)
+    gone = {d["start_state_id"] for d in dropped}
     return {
         **provenance,
         "split": split,
-        "start_state_ids": list(ids),
+        "start_state_ids": [i for i in ids if i not in gone],
+        "dropped": dropped,
+        "max_dropped": compound_eval.max_dropped(len(ids)),
         "arms": list(policies),
         "rows": len(rows),
         "rollout_wall_s": round(time.time() - t0, 1),
@@ -166,10 +176,11 @@ def _run(cfg, args, out, arms, ids) -> int:
 
     summary = run(adapter, out, ids, args.split, policies, provenance, log)
     (out["rows"] / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
-    ok = summary["rows"] == len(ids) * len(arms)
+    kept = len(summary["start_state_ids"])
+    ok = summary["rows"] == kept * len(arms) and kept + len(summary["dropped"]) == len(ids)
     print(
-        f"POLICY_{'OK' if ok else 'FAIL'}: {summary['rows']} rows, {len(ids)} {args.split} starts, "
-        f"{len(arms)} arms, {summary['rollout_wall_s']} s",
+        f"POLICY_{'OK' if ok else 'FAIL'}: {summary['rows']} rows, {kept} of {len(ids)} {args.split} "
+        f"starts ({len(summary['dropped'])} dropped), {len(arms)} arms, {summary['rollout_wall_s']} s",
         flush=True,
     )
     return 0 if ok else 1

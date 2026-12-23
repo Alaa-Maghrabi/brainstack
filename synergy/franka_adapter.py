@@ -325,19 +325,22 @@ class FrankaStampAdapter(FrankaLiftAdapter):
         the un-logged hold steps that close the fingers. A stamp that is not held after them is
         not a valid held start.
 
-        One that settles elsewhere than when it was saved is reset again with the other finger
-        first (``stamp_mdp.clean_reset``), before any arm has acted; ``tries`` is logged, and
-        after ``RESTORE_TRIES`` the restore raises."""
+        One that settles elsewhere than when it was saved is reset again with the next offset
+        of ``RESTORE_FIRST_FINGER`` (``stamp_mdp.clean_reset``), before any arm has acted;
+        ``tries`` and the offset that worked are logged, and after the last one the restore
+        raises (D58: the tolerance is never widened)."""
         self.mdp.set_start_states(self.u, [s])
-        for k in range(self.lab.RESTORE_TRIES):
-            out, errs, settled = self._restore_once(s, 1.0 if k % 2 == 0 else -1.0)
+        offsets = self.lab.RESTORE_FIRST_FINGER
+        for k, first in enumerate(offsets):
+            out, errs, settled = self._restore_once(s, first)
             try:
                 start_states.assert_held_settled(s, settled)
                 break
             except start_states.SettledElsewhere:
-                if k + 1 == self.lab.RESTORE_TRIES:
+                if k + 1 == len(offsets):
                     raise
         self.restore_log.append({"start_state_id": s.id, "errors": errs, "tries": k + 1,
+                                 "first_finger": first,
                                  "in_hand_drift_m": errs["in_hand_drift_m"], "settled": settled})
         return out, errs
 

@@ -171,6 +171,20 @@ def run_arm(adapter, start, arm: str, policy) -> dict:
     }
 
 
+# D58: the only reasons a start state may leave a run, both raised by the restore, before the arm acts
+RESTORE_REFUSALS = (start_states.SettledElsewhere, start_states.InvalidHeldStart)
+MAX_DROPPED_FRACTION = 0.05
+
+
+class TooManyDropped(RuntimeError):
+    """More start states were dropped than D58 allows: the run is not a result."""
+
+
+def max_dropped(n_starts: int) -> int:
+    """How many of ``n_starts`` start states a run may drop."""
+    return int(MAX_DROPPED_FRACTION * n_starts + 1e-9)
+
+
 def evaluate(
     adapter,
     store,
@@ -180,11 +194,18 @@ def evaluate(
     provenance: dict,
     held_out_pairs=None,
     log=None,
+    dropped: list | None = None,
 ) -> list[dict]:
     """Run every arm from every saved start state -> one row per (start state, arm).
 
     ``arms``: {arm name: policy factory}. The arms of one start state run one after the other,
-    so a drift of the process does not line up with an arm."""
+    so a drift of the process does not line up with an arm.
+
+    ``dropped``: a list to fill (D58). A start whose restore is refused (it settles elsewhere, or
+    the stamp is not held: both are found before the arm's first action) then leaves the run for
+    EVERY arm: its earlier rows are removed, its other arms are not run, and it is appended with
+    the arm and the reason. More than ``MAX_DROPPED_FRACTION`` of the starts -> ``TooManyDropped``.
+    Without the list a refused restore raises, as before. Nothing else drops a start."""
     check_split(split)
     held = (
         splits.load_compound_split()["held_out_pairs"] if held_out_pairs is None else held_out_pairs
@@ -206,12 +227,29 @@ def evaluate(
         _check_start(start, split)
     rows = []
     for sid, start in zip(start_ids, starts):
+        mine = []
         for arm, factory in arms.items():
-            out = run_arm(adapter, start, arm, factory(start, adapter.dt))
-            rows.append({"start_state_id": sid, "seed": start.seed, "split": split, "family": FAMILY,
+            try:
+                out = run_arm(adapter, start, arm, factory(start, adapter.dt))
+            except RESTORE_REFUSALS as exc:
+                if dropped is None:
+                    raise
+                dropped.append({"start_state_id": sid, "seed": start.seed, "split": split,
+                                "arm": arm, "rows_removed": len(mine),
+                                "reason": f"{type(exc).__name__}: {exc}"})  # fmt: skip
+                mine = []
+                if len(dropped) > max_dropped(len(start_ids)):
+                    raise TooManyDropped(
+                        f"{len(dropped)} of {len(start_ids)} start states were dropped, more than "
+                        f"{MAX_DROPPED_FRACTION:.0%}: {[d['start_state_id'] for d in dropped]}"
+                    ) from exc
+                break
+            mine.append({"start_state_id": sid, "seed": start.seed, "split": split, "family": FAMILY,
                          "arm": arm, **out, **provenance})  # fmt: skip
-            if log is not None:
-                log(rows[-1])
+        rows += mine
+        if log is not None:
+            for r in mine:
+                log(r)
     return rows
 
 

@@ -293,7 +293,21 @@ class AdapterRestore(unittest.TestCase):
         a, calls = self.adapter(s, lambda n: np.add(s.object_pos, [0, 6e-4, 0]))
         with self.assertRaises(start_states.SettledElsewhere):
             a.restore(s)
-        self.assertEqual((len(calls), a.restore_log), (stamp_lab.RESTORE_TRIES, []))
+        self.assertEqual((calls, a.restore_log), (list(stamp_lab.RESTORE_FIRST_FINGER), []))
+
+    def test_every_try_resets_with_another_offset(self):
+        offsets = stamp_lab.RESTORE_FIRST_FINGER
+        self.assertEqual(offsets[:2], (1.0, -1.0))  # D47's two tries first (D58)
+        self.assertEqual((len(set(offsets)), stamp_lab.RESTORE_TRIES), (len(offsets), len(offsets)))
+        s = held_start(0)
+        other = np.add(s.object_pos, [0, 6e-4, 0])
+        for n in range(1, len(offsets) + 1):
+            a, calls = self.adapter(s, lambda k, n=n: other if k < n else s.object_pos)
+            a.restore(s)
+            self.assertEqual(calls, list(offsets[:n]))
+            self.assertEqual(
+                (a.restore_log[0]["tries"], a.restore_log[0]["first_finger"]), (n, offsets[n - 1])
+            )
 
     def test_a_wrong_read_back_stops_the_restore(self):
         s = held_start(0)
@@ -449,6 +463,68 @@ class Evaluator(unittest.TestCase):
             ce.paired_outcomes(rows, "scripted", "scripted")
         shuffled = ce.paired_outcomes(rows[::-1], "scripted", "tilt_only")
         self.assertEqual(shuffled.start_state_ids, tuple(self.ids))
+
+    def refusing(self, at: dict, error=start_states.SettledElsewhere):
+        """A scene that refuses the restore number `at[seed]` (from 1) of a start."""
+
+        class Sim(FakeStampSim):
+            seen: dict = {}
+
+            def restore(self, s):
+                self.seen[s.seed] = self.seen.get(s.seed, 0) + 1
+                if at.get(s.seed) == self.seen[s.seed]:
+                    raise error(s.id)
+                return super().restore(s)
+
+        return Sim()
+
+    def test_a_refused_start_is_dropped_for_every_arm(self):
+        ids = self.ids + [self.store.save(held_start(k)) for k in range(4, 20)]
+        arms = dict.fromkeys(("scripted", "press_only", "tilt_only"), compound_run.scripted_policy)
+        full = ce.evaluate(FakeStampSim(), self.store, ids, arms, "train", PROVENANCE)
+        self.assertEqual((ce.max_dropped(19), ce.max_dropped(20), ce.max_dropped(200)), (0, 1, 10))
+        for nth, error in ((1, start_states.SettledElsewhere), (3, start_states.InvalidHeldStart)):
+            dropped, shown = [], []
+            sim = self.refusing({7: nth}, error)
+            rows = ce.evaluate(sim, self.store, ids, arms, "train", PROVENANCE,
+                               dropped=dropped, log=shown.append)  # fmt: skip
+            # the start is gone for every arm, the others are what they are without the refusal
+            self.assertEqual(rows, [r for r in full if r["start_state_id"] != ids[7]])
+            self.assertEqual(shown, rows)
+            self.assertEqual(sim.seen[7], nth)  # no arm after the refusal
+            self.assertEqual(len(dropped), 1)
+            d = dropped[0]
+            self.assertEqual(
+                (d["start_state_id"], d["seed"], d["arm"], d["rows_removed"], d["split"]),
+                (ids[7], 7, list(arms)[nth - 1], nth - 1, "train"),
+            )
+            self.assertIn(error.__name__, d["reason"])
+            json.dumps(dropped)
+            p = ce.paired_outcomes(ce.check_rows(rows), "scripted", "press_only")
+            self.assertEqual(list(p.start_state_ids), [i for i in ids if i != ids[7]])
+
+    def test_without_the_list_or_above_the_cap_a_refusal_stops_the_run(self):
+        ids = self.ids + [self.store.save(held_start(k)) for k in range(4, 20)]
+        arms = {"scripted": compound_run.scripted_policy}
+        with self.assertRaises(start_states.SettledElsewhere):
+            ce.evaluate(self.refusing({7: 1}), self.store, ids, arms, "train", PROVENANCE)
+        dropped = []
+        with self.assertRaises(ce.TooManyDropped):  # 2 of 20 is more than 5 %
+            ce.evaluate(self.refusing({7: 1, 9: 1}), self.store, ids, arms, "train", PROVENANCE,
+                        dropped=dropped)  # fmt: skip
+        self.assertEqual([d["seed"] for d in dropped], [7, 9])
+        with self.assertRaises(ce.TooManyDropped):  # 1 of 19
+            ce.evaluate(self.refusing({7: 1}), self.store, ids[:19], arms, "train", PROVENANCE,
+                        dropped=[])  # fmt: skip
+
+        class Broken(FakeStampSim):
+            def restore(self, s):
+                raise ZeroDivisionError("anything else is not a reason to drop a start")
+
+        dropped = []
+        with self.assertRaises(ZeroDivisionError):
+            ce.evaluate(Broken(), self.store, ids, arms, "train", PROVENANCE, dropped=dropped)
+        self.assertEqual(dropped, [])
 
     def test_bad_calls(self):
         for kw in (
@@ -647,6 +723,8 @@ class Executor(unittest.TestCase):
             summary = cpr.run(FakeStampSim(), out, ids, "train", policies, PROVENANCE, lines.append)
             rows = ce.read_rows(out["rows"] / "rows.jsonl")
             self.assertEqual((summary["rows"], len(rows)), (12, 12))
+            self.assertEqual((summary["dropped"], summary["start_state_ids"]), ([], ids))
+            self.assertEqual((out["rows"] / "dropped.jsonl").read_text(), "")
             self.assertEqual({r["policy_kind"] for r in rows}, {"executor"})
             self.assertNotIn("success", json.dumps(summary) + " ".join(lines))
             with self.assertRaises(ValueError):
@@ -656,6 +734,39 @@ class Executor(unittest.TestCase):
         for bad in ("scripted", "F4", "F1,F1"):
             with self.assertRaises(ValueError):
                 cpr.parse_arms(bad)
+
+    def test_a_dropped_start_is_written_down(self):
+        from synergy import compound_policy_run as cpr
+        from synergy import executor_policy
+
+        class Sim(FakeStampSim):
+            seen: dict = {}
+
+            def restore(self, s):
+                self.seen[s.seed] = self.seen.get(s.seed, 0) + 1
+                if (s.seed, self.seen[s.seed]) == (5, 2):
+                    raise start_states.SettledElsewhere(s.id)
+                return super().restore(s)
+
+        arms = ["F2", "press_only"]
+        with tempfile.TemporaryDirectory() as d:
+            made = compound_run.paths(d, "s", "train")
+            compound_run.save_starts(FakeStampSim(), made, "train", 20, 0, log=lambda m: None)
+            out = cpr.paths(d, "s", "exec", "train")
+            ids = cpr.load_ids(out["ids"], "train")
+            policies = executor_policy.factories(tiny_net(), arms, SIZE, BOUND)
+            summary = cpr.run(Sim(), out, ids, "train", policies, PROVENANCE, lambda m: None)
+            rows = ce.read_rows(out["rows"] / "rows.jsonl")
+            gone = [json.loads(x) for x in (out["rows"] / "dropped.jsonl").read_text().splitlines()]
+        self.assertEqual((summary["rows"], len(rows), summary["max_dropped"]), (38, 38, 1))
+        self.assertEqual(summary["dropped"], gone)
+        self.assertEqual(
+            [(g["seed"], g["arm"], g["rows_removed"]) for g in gone], [(5, "press_only", 1)]
+        )
+        self.assertEqual(
+            summary["start_state_ids"], [i for i in ids if i != gone[0]["start_state_id"]]
+        )
+        self.assertNotIn(gone[0]["start_state_id"], {r["start_state_id"] for r in rows})
 
     def test_the_observation_is_the_training_one(self):
         from synergy.executor import observation
@@ -720,6 +831,79 @@ class Executor(unittest.TestCase):
         p.start_stage(self.stage("press"), s)
         p.chunk, p.pos = np.array([[9, -9, 0, 9, 0, -9, 0.6]] * 2, np.float32), 0
         np.testing.assert_allclose(p.act(s), [0.15, -0.15, 0, 0.6, 0, -0.6, 1.0], atol=1e-6)
+
+
+def distinct_state():
+    """A held start in which no two quantities are equal and none is zero."""
+    s = FakeStampSim().restore(held_start(0))[0]
+
+    def unit(*v):
+        return np.array(v) / np.linalg.norm(v)
+
+    return replace(
+        s,
+        ee_pos=np.array([0.41, 0.02, 0.21]),
+        ee_quat=unit(0.99, 0.05, 0.08, 0.03),
+        obj_pos=np.array([0.43, -0.01, 0.24]),
+        obj_quat=unit(0.97, -0.11, 0.04, 0.12),
+        joint_pos=np.arange(1, 10) / 10,
+        joint_vel=-np.arange(1, 10) / 7,
+        contact_force=np.array([0.3, -0.4, 7.0]),
+    )
+
+
+@unittest.skipUnless(torch is not None, "needs torch (the Isaac Lab image)")
+class PolicyFrames(unittest.TestCase):
+    """Each field of the policy's observation, and what a single stage asks the net for
+    (proposed by t_52ecb418 after its mutants of `executor_policy` survived, D56(g))."""
+
+    def policy(self, net=None):
+        from synergy import executor_policy
+
+        return executor_policy.ExecutorPolicy(net or tiny_net(), None, 0, SIZE, BOUND)
+
+    def stage(self, *names):
+        return ce._stage(names, held_start(0).task)
+
+    def test_every_field_is_its_own_quantity(self):
+        from synergy.executor import observation
+
+        s, p = distinct_state(), self.policy()
+        self.assertEqual(p.action_frame, "held")
+        p.start_stage(self.stage("press"), s)
+        got = {k: v[0] for k, v in observation.split(p.observe(s)).items()}
+        want = {
+            "joint_pos": s.joint_pos,
+            "joint_vel": s.joint_vel,
+            "tcp_pos": s.ee_pos,
+            "obj_pos": s.obj_pos,
+            "tcp_rot6": observation.rot6(s.ee_quat),
+            "obj_rot6": observation.rot6(s.obj_quat),
+            "obj_disp": np.zeros(3),
+            "obj_rotvec": np.zeros(3),
+            "contact_force": s.contact_force,
+        }
+        for k, v in want.items():
+            np.testing.assert_allclose(got[k], v, atol=1e-6, err_msg=k)
+
+    def test_a_single_stage_runs_its_own_primitive_from_the_first_step(self):
+        from synergy.executor import sample
+
+        s, net = distinct_state(), tiny_net()
+        for name in ("press", "tilt"):
+            p = self.policy(net)
+            with unittest.mock.patch.object(sample, "sample", wraps=sample.sample) as call:
+                stage = self.stage(name)
+                p.start_stage(stage, s)
+                first = p.act(s)
+            _net, _obs, k, theta = call.call_args.args
+            self.assertEqual(k, primitives.VOCAB.index(name))
+            want = primitives.pack_params({name: stage.params[name]})
+            np.testing.assert_allclose(theta[0].numpy(), want, atol=1e-6)
+            self.assertTrue(np.any(want != 0))
+            np.testing.assert_allclose(
+                first[:6], np.clip(p.chunk[0][:6], -p.bound, p.bound), atol=1e-7
+            )
 
 
 @unittest.skipUnless(POLICY_WRAPPER.is_file(), "scripts/ is not mounted")
