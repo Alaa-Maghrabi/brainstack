@@ -1136,6 +1136,165 @@ class PolicyFrames(unittest.TestCase):
             self.assertEqual(float(self.seen(p, s)["last_command"][6]), applied)
 
 
+@unittest.skipUnless(torch is not None, "needs torch (the Isaac Lab image)")
+class Trace(unittest.TestCase):
+    """D61: what a co-active chunk leaves in the trace, and that tracing changes no action."""
+
+    def run_arm(self, op, net, trace, steps=40, weights=None):
+        from synergy import executor_policy, pilot_b
+
+        s = distinct_state()
+        own = pilot_b.WEIGHTS[op] if weights is None else weights
+        p = executor_policy.ExecutorPolicy(net, op, 7, SIZE, BOUND, own, trace=trace)
+        p.start_stage(ce._stage(("press",), held_start(0).task), s)
+        before = [p.act(s) for _ in range(20)]
+        p.start_stage(ce._stage(("press", "tilt"), held_start(0).task), s)
+        return p, before + [p.act(s) for _ in range(steps)]
+
+    def test_tracing_changes_no_action(self):
+        net = tiny_net()
+        for op in ce.OPERATORS:
+            trace = []
+            _, plain = self.run_arm(op, net, None)
+            p, traced = self.run_arm(op, net, trace)
+            np.testing.assert_array_equal(plain, traced, err_msg=op)
+            self.assertEqual([c["executed"] for c in trace], [16, 16, 8], op)
+            self.assertIs(p._traced, trace[-1])
+
+    def test_an_entry_holds_the_fused_chunk_its_cost_and_each_primitive_alone(self):
+        from synergy import executor_policy, pilot_b
+
+        net, s = tiny_net(), distinct_state()
+        for op in ce.OPERATORS:
+            trace = []
+            p, _ = self.run_arm(op, net, trace, steps=1)
+            (c,) = trace
+            np.testing.assert_array_equal(c["fused"], p.chunk)
+            self.assertEqual(c["operator"], op)
+            self.assertEqual(c["weights"], pilot_b.WEIGHTS[op])
+            self.assertEqual(c["network_calls"] * c["rows_per_call"], pilot_b.PASSES[op])
+            self.assertEqual(c["network_calls"], pilot_b.EULER_STEPS)
+            self.assertEqual(set(c["alone"]), {"press", "tilt"})
+            self.assertEqual(c["alone"]["press"].shape, (16, 7))
+            self.assertGreater(float(np.abs(c["alone"]["press"] - c["alone"]["tilt"]).max()), 1e-4)
+            if op == "F3":  # the sum of the two mean actions, in the arm's axes
+                both = c["alone"]["press"] + c["alone"]["tilt"]
+                np.testing.assert_allclose(c["fused"][:, :6], both[:, :6], atol=1e-5)
+                continue
+            # F1 / F2 draw one noise chunk: the one a single stage draws from the same stream
+            for name in ("press", "tilt"):
+                alone = executor_policy.ExecutorPolicy(net, None, 7, SIZE, BOUND)
+                alone.start_stage(ce._stage(("press",), held_start(0).task), s)
+                [alone.act(s) for _ in range(20)]  # the same two draws as before the fused stage
+                alone.start_stage(ce._stage((name,), held_start(0).task), s)
+                alone.act(s)
+                np.testing.assert_allclose(c["alone"][name], alone.chunk, atol=1e-6, err_msg=name)
+
+    def test_f1_at_equal_weights_is_the_mean_and_a_single_stage_is_not_traced(self):
+        from synergy import executor_policy
+
+        net, s = tiny_net(), distinct_state()
+        trace = []
+        p = executor_policy.ExecutorPolicy(net, "F2", 7, SIZE, BOUND, trace=trace)
+        p.start_stage(ce._stage(("press",), held_start(0).task), s)
+        [p.act(s) for _ in range(20)]
+        self.assertEqual(trace, [])
+        # F2 with weights that sum to 1 is F1 (why D61 gives F2 the weights 1, 1)
+        half = {"press": 0.5, "tilt": 0.5}
+        one, two = [], []
+        self.run_arm("F1", net, one, steps=1, weights=half)
+        self.run_arm("F2", net, two, steps=1, weights=half)
+        np.testing.assert_allclose(one[0]["fused"], two[0]["fused"], atol=1e-5)
+        three = []
+        self.run_arm("F2", net, three, steps=1)
+        self.assertGreater(float(np.abs(three[0]["fused"] - two[0]["fused"]).max()), 1e-4)
+
+    def test_the_factories_trace_the_operators_arms_only(self):
+        from synergy import executor_policy, pilot_b
+
+        arms = ("F1", "F2", "F3", "sequencing", "press_only", "tilt_only")
+        traces = {}
+        made = executor_policy.factories(
+            tiny_net(), arms, SIZE, BOUND, weights=pilot_b.WEIGHTS, traces=traces
+        )
+        start = held_start(5)
+        got = {arm: made[arm](start, 0.02) for arm in arms}
+        self.assertEqual(set(traces), {(start.id, op) for op in ce.OPERATORS})
+        for arm in arms:
+            self.assertIs(got[arm].trace, traces.get((start.id, arm)), arm)
+            self.assertEqual(got[arm].weights, pilot_b.WEIGHTS.get(arm), arm)
+        plain = executor_policy.factories(tiny_net(), arms, SIZE, BOUND)
+        self.assertIsNone(plain["F2"](start, 0.02).trace)
+
+    def test_three_runs_on_the_fake_give_a_pilot_b_report(self):
+        from synergy import compound_policy_run as cpr
+        from synergy import executor_policy, pilot_b
+
+        class Sim(FakeStampSim):
+            seen: dict = {}
+
+            def restore(self, s):
+                self.seen[s.seed] = self.seen.get(s.seed, 0) + 1
+                if (s.seed, self.seen[s.seed]) == (5, 4):  # F1, F2, F3 ran; sequencing is refused
+                    raise start_states.SettledElsewhere(s.id)
+                return super().restore(s)
+
+        arms = cpr.parse_arms(cpr.DEFAULT_ARMS)
+        commit = {**PROVENANCE, "git_commit": "abc123abc123"}
+        with tempfile.TemporaryDirectory() as d:
+            made = compound_run.paths(d, "s", "train")
+            compound_run.save_starts(FakeStampSim(), made, "train", 20, 0, log=lambda m: None)
+            dirs = {}
+            for null in pilot_b.EXECUTORS:
+                out = cpr.paths(d, "s", null, "train")
+                ids = cpr.load_ids(out["ids"], "train")
+                traces = {}
+                policies = executor_policy.factories(
+                    tiny_net(null_target=null), arms, SIZE, BOUND, pilot_b.WEIGHTS, traces
+                )
+                prov = {**commit, "policy": f"executor null={null} sha256=ff"}
+                sim = Sim() if null == "idle" else FakeStampSim()
+                # an untrained net never ends the approach: here the operators' arms start fused
+                fused = dict.fromkeys(ce.OPERATORS, (("press", "tilt"),))
+                with unittest.mock.patch.dict(ce.ARMS, fused):
+                    summary = cpr.run(
+                        sim, out, ids, "train", policies, prov, lambda m: None, traces,
+                        {"weights": pilot_b.WEIGHTS},
+                    )  # fmt: skip
+                self.assertEqual(summary["traced_chunks"], 3 * 10 * len(summary["start_state_ids"]))
+                dirs[null] = out["rows"]
+                (out["rows"] / "summary.json").write_text(json.dumps(summary))
+                packed = dict(np.load(out["rows"] / "fusion.npz"))
+                self.assertEqual(summary["traced_chunks"], len(packed["chunk"]))
+                self.assertEqual(summary["weights"], pilot_b.WEIGHTS)
+                self.assertEqual(set(packed["start_state_id"]), set(summary["start_state_ids"]))
+                self.assertEqual(set(packed["arm"]), set(ce.OPERATORS))
+                self.assertEqual(packed["fused"].shape[1:], (16, 7))
+                self.assertEqual(packed["weights"].shape[1], 2)
+                self.assertTrue(np.all(packed["executed"] >= 1))
+            out = cpr.paths(d, "s", "script", "train")
+            policies = dict.fromkeys(cpr.SCRIPTED_ARMS, compound_run.scripted_policy)
+            prov = {**commit, "policy": compound_run.POLICY_NAME}
+            summary = cpr.run(FakeStampSim(), out, ids, "train", policies, prov, lambda m: None)
+            self.assertFalse((out["rows"] / "fusion.npz").exists())
+            self.assertNotIn("weights", summary)
+            (out["rows"] / "summary.json").write_text(json.dumps(summary))
+            dirs["scripted"] = out["rows"]
+            rep = pilot_b.report(dirs, "train")
+        self.assertEqual((rep["starts_asked"], rep["starts_used"]), (20, 19))
+        self.assertEqual(len(rep["dropped"]["idle"]), 1)
+        self.assertEqual([r["arm"] for r in rep["table"]], list(pilot_b.ARMS))
+        self.assertEqual({r["episodes"] for r in rep["table"]}, {19})
+        self.assertEqual(rep["dropped"]["dropout"], [])
+        for name in pilot_b.CANDIDATES:  # the dropped start's chunks are not in the idle file
+            chunks = rep["overlap"][name]["chunks"]
+            self.assertGreater(chunks, 0, name)
+            self.assertLessEqual(chunks, rep["traced_chunks"][name], name)
+        self.assertEqual(rep["overlap"]["F2@idle"]["chunks"], rep["traced_chunks"]["F2@idle"])
+        self.assertLess(rep["overlap"]["F2@idle"]["chunks"], rep["traced_chunks"]["F2@dropout"])
+        self.assertLess(rep["overlap"]["F3@dropout"]["gap_weighted"]["z"], 1e-5)
+
+
 @unittest.skipUnless(POLICY_WRAPPER.is_file(), "scripts/ is not mounted")
 class PolicyWrapper(unittest.TestCase):
     OK = ("--split", "train", "--starts", "s", "--name", "n",
@@ -1151,9 +1310,30 @@ class PolicyWrapper(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         for part in ("compound_policy_run.py", "--limit 2", "/checkpoints:ro"):
             self.assertIn(part, r.stdout)
+        self.assertNotIn("--pilot-b", r.stdout)
+        self.assertNotIn("--scripted", r.stdout)
         for extra in (("--split", "test_compound"), ("--split", "calib"), ("--sha256", "x"),
-                      ("--executor", "e.pt"), ("--limit", "0"), ("--nope",)):  # fmt: skip
+                      ("--executor", "e.pt"), ("--limit", "0"), ("--nope",),
+                      ("--scripted",), ("--scripted", "--pilot-b")):  # fmt: skip
             self.assertEqual(self.sh(*self.OK, *extra).returncode, 2, extra)
+
+    def test_pilot_b_and_scripted_modes(self):
+        r = self.sh(*self.OK, "--pilot-b")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(
+            "--arms F1\\,F2\\,F3\\,sequencing\\,press_only\\,tilt_only --pilot-b", r.stdout
+        )
+        r = self.sh(*self.OK[:6], "--scripted", "--limit", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--name n --scripted --first 0", r.stdout)
+        for part in ("--executor", "--sha256", "--arms", "--pilot-b"):
+            self.assertNotIn(part, r.stdout)
+        self.assertIn("arms=scripted", r.stdout)
+        self.assertEqual(self.sh(*self.OK[:6], "--scripted", "--pilot-b").returncode, 2)
+        self.assertEqual(self.sh(*self.OK[:6]).returncode, 2)  # neither an executor nor --scripted
+        for target in ("synergy.pilotb", "synergy.pilotb.test"):
+            m = subprocess.run(["make", "-n", target], capture_output=True, text=True, cwd=REPO)
+            self.assertIn("synergy/", m.stdout, target)
 
 
 class Hygiene(unittest.TestCase):

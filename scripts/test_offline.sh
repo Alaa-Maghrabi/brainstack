@@ -44,7 +44,9 @@
 #               post-conditions, wrapper, tracking) + in brainstack-isaaclab on the TREE
 #               (torch, the scene config: no force band, no env)
 #   compound    synergy/test_compound_offline.py on the host (T7 family, held starts, compound
-#               evaluator) + in brainstack-isaaclab (the runner's dataset half)
+#               evaluator) + in brainstack-isaaclab (the runner's dataset half, the executor
+#               policy and its trace); synergy/test_pilot_b_offline.py on the host (Pilot B's
+#               paired table and choice rule, D61)
 #   stamp       isaaclab/test_stamp_offline.py on the host (T7 press + tilt: both
 #               post-conditions together, the known-load gate, range rule, wrapper) + in
 #               brainstack-isaaclab on the TREE (torch, the scene config)
@@ -655,6 +657,13 @@ if co_out="$(timeout 300 python3 synergy/test_compound_offline.py 2>&1)"; then
 else
     fail "compound: test_compound_offline.py (host) failed"
     printf '%s\n' "$co_out" | sed 's/^/    /' | tail -25
+fi
+# Pilot B's paired table and choice rule (synergy/pilot_b.py, D61): host, numpy, fixture rows
+if pb_out="$(timeout 300 python3 synergy/test_pilot_b_offline.py 2>&1)"; then
+    pass "compound: test_pilot_b_offline.py (host) ok — $(suite_summary "$pb_out")"
+else
+    fail "compound: test_pilot_b_offline.py (host) failed"
+    printf '%s\n' "$pb_out" | sed 's/^/    /' | tail -25
 fi
 if ! timeout 60 docker image inspect "$ISAACLAB_IMAGE" >/dev/null 2>&1; then
     skip "compound: $ISAACLAB_IMAGE not built yet (make isaaclab.build) — dataset half of the runner"

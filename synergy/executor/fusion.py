@@ -27,6 +27,7 @@ from synergy.executor.model import OPERATORS, ExecutorNet
 from synergy.executor.sample import euler_integrate, make_noise
 
 SUM_TOL = 1e-5
+MEAN_SAMPLES = 16  # F3: noise draws averaged into each primitive's mean action
 
 
 # --------------------------------------------------------------------------- the operators
@@ -97,7 +98,7 @@ def fuse(
     n_steps: int | None = None,
     noise: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
-    mean_samples: int = 16,
+    mean_samples: int = MEAN_SAMPLES,
 ) -> Fused:
     """One fused action chunk per observation.
 

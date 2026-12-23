@@ -18,6 +18,14 @@ Noise comes from a generator seeded by the start state, so every arm of one star
 same stream. Weights: the stage's own (1 / number of primitives) unless ``weights`` names the
 arm's; F1 needs a sum of 1, F2 and F3 only weights >= 0. This module chooses neither an operator
 nor a weight.
+
+TRACE (D61). With ``trace=[]`` every chunk of a co-active stage appends one entry: the fused chunk
+and, from the SAME observation and the SAME noise, the chunk of each primitive alone (for F3 the
+mean over its noise draws), all in command units before the bound; plus what the fused chunk cost
+(``network_calls`` x ``rows_per_call``) and how many of its steps were executed. The noise is
+drawn exactly as ``fusion.fuse`` draws it and the single chunks draw none, so the actions with and
+without a trace are the same. The single chunks are a measurement: their network calls are not
+part of the arm's cost.
 """
 
 from __future__ import annotations
@@ -36,7 +44,7 @@ class ExecutorPolicy:
     kind = "executor"
     action_frame = "held"  # chunks are deltas of the arm term's held target, sent as they are
 
-    def __init__(self, net, operator, seed: int, object_size, max_delta, weights=None):
+    def __init__(self, net, operator, seed: int, object_size, max_delta, weights=None, trace=None):
         if operator is not None and operator not in OPERATORS:
             raise ValueError(f"operator must be one of {OPERATORS} or None, got {operator!r}")
         if net.cfg.obs_dim != observation.OBS_DIM:
@@ -48,6 +56,7 @@ class ExecutorPolicy:
         self.last = np.array(observation.RESET_COMMAND, np.float32)
         self.ref = self.names = self.chunk = None
         self.pos = 0
+        self.trace, self._traced = trace, None
 
     def start_stage(self, stage, state) -> None:
         names = tuple(p for p in primitives.VOCAB if p in stage.params)
@@ -62,7 +71,7 @@ class ExecutorPolicy:
             np.stack([primitives.pack_params({p: stage.params[p]}) for p in names])
         )
         self.ref = (np.array(state.obj_pos, float), np.array(state.obj_quat, float))
-        self.chunk = None
+        self.chunk = self._traced = None
 
     def observe(self, s) -> np.ndarray:
         """(1, OBS_DIM). The adapter's state is in the env's own frame = the robot root's."""
@@ -95,17 +104,54 @@ class ExecutorPolicy:
         if len(self.names) == 1:
             k = self.net.cfg.index(self.names[0])
             out = sample.sample(self.net, obs, k, theta, generator=self.generator)
-        else:
+        elif self.trace is None:
             out = fusion.fuse(
                 self.net, self.operator, obs, self.names, theta, self.w, generator=self.generator
             ).action
+        else:
+            out = self._plan_traced(obs, theta)
         return out[0].detach().cpu().numpy().astype(np.float32)
+
+    def _plan_traced(self, obs, theta):
+        """The fused chunk from noise drawn as ``fusion.fuse`` draws it, and each primitive's own
+        chunk from that same noise -> the fused chunk; one entry is appended to the trace."""
+        draws = fusion.MEAN_SAMPLES if self.operator == "F3" else 1
+        noise = sample.make_noise(self.net, draws, self.generator)
+        fused = fusion.fuse(
+            self.net,
+            self.operator,
+            obs,
+            self.names,
+            theta,
+            self.w,
+            noise=noise[None] if self.operator == "F3" else noise,
+        )
+        alone = {}
+        for i, name in enumerate(self.names):
+            own = sample.sample(
+                self.net, obs.expand(draws, -1), self.net.cfg.index(name), theta[i], noise=noise
+            )
+            alone[name] = own.mean(0).detach().cpu().numpy().astype(np.float32)
+        self._traced = {
+            "operator": self.operator,
+            "weights": dict(zip(self.names, self.w)),
+            "fused": fused.action[0].detach().cpu().numpy().astype(np.float32),
+            "alone": alone,
+            "network_calls": int(fused.network_calls),
+            "rows_per_call": int(fused.rows_per_call),
+            "executed": 0,
+        }
+        self.trace.append(self._traced)
+        return fused.action
 
     def act(self, state) -> np.ndarray:
         if self.ref is None:
             raise RuntimeError("act() before start_stage()")
         if self.chunk is None or self.pos >= len(self.chunk):
+            self._traced = None
             self.chunk, self.pos = self._plan(state), 0
+        if self._traced is not None:
+            self._traced["executed"] += 1
         a = self.chunk[self.pos].copy()
         self.pos += 1
         a[:6] = np.clip(a[:6], -self.bound, self.bound)
@@ -114,15 +160,23 @@ class ExecutorPolicy:
         return a
 
 
-def factories(net, arms, object_size, max_delta, weights=None) -> dict:
+def factories(net, arms, object_size, max_delta, weights=None, traces=None) -> dict:
     """{arm: factory(start, dt)} for ``compound_eval.evaluate``. ``weights``: {arm: {primitive:
-    weight}} for the co-active stage; an arm it does not name keeps the stage's own."""
+    weight}} for the co-active stage; an arm it does not name keeps the stage's own. ``traces``: a
+    dict to fill, {(start state id, arm): the policy's trace}, for the fusion operators' arms."""
 
     def make(arm):
         operator = arm if arm in OPERATORS else None
         own = (weights or {}).get(arm)
-        return lambda start, dt: ExecutorPolicy(
-            net, operator, start.seed, object_size, max_delta, own
-        )
+
+        def factory(start, dt):
+            trace = None
+            if traces is not None and operator is not None:
+                trace = traces[(start.id, arm)] = []
+            return ExecutorPolicy(
+                net, operator, start.seed, object_size, max_delta, own, trace=trace
+            )
+
+        return factory
 
     return {arm: make(arm) for arm in arms}
