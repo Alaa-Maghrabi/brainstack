@@ -325,6 +325,45 @@ class AdapterRestore(unittest.TestCase):
             a.restore(s)
         self.assertEqual(len(calls), 1)
 
+    def test_the_saved_start_is_set_then_held_still_with_a_closed_hand(self):
+        s = held_start(0)
+        a, calls = self.adapter(s, lambda n: s.object_pos)
+        order, steps = [], []
+        a.mdp.set_start_states = lambda env, states: order.append(("set", [x.id for x in states]))
+        a.mdp.clean_reset = lambda env, first: order.append(("reset", first))
+        a._step_env = lambda action: steps.append(np.array(action))
+        a.restore(s)
+        self.assertEqual(order, [("set", [s.id]), ("reset", 1.0)])
+        self.assertEqual(len(steps), stamp_lab.SETTLE_STEPS)
+        np.testing.assert_array_equal(steps, [[0, 0, 0, 0, 0, 0, 1]] * stamp_lab.SETTLE_STEPS)
+
+    def test_a_stamp_already_pressing_on_the_surface_is_no_start(self):
+        s = held_start(0)
+        a, _ = self.adapter(s, lambda n: s.object_pos)
+        state = a.observe()
+        self.assertEqual(state.press_force, 0.0)
+        a.observe = lambda: replace(state, press_force=0.5)
+        with self.assertRaises(start_states.InvalidHeldStart):
+            a.restore(s)
+        self.assertEqual(a.restore_log, [])
+
+    def test_a_stamp_that_moved_in_the_hand_is_no_start(self):
+        s = held_start(0)
+        for moved, refused in (
+            (stamp_lab.HELD_DRIFT_MAX + 1e-4, True),
+            (stamp_lab.HELD_DRIFT_MAX - 1e-4, False),
+        ):
+            a, _ = self.adapter(s, lambda n: s.object_pos)
+            seen = iter([np.zeros(3), np.array([0, 0, moved])])
+            a._in_hand = lambda pos, seen=seen: next(seen)
+            if refused:
+                with self.assertRaises(start_states.InvalidHeldStart):
+                    a.restore(s)
+                self.assertEqual(a.restore_log, [])
+            else:
+                a.restore(s)
+                self.assertAlmostEqual(a.restore_log[0]["in_hand_drift_m"], moved)
+
 
 class Evaluator(unittest.TestCase):
     def setUp(self):
@@ -524,6 +563,26 @@ class Evaluator(unittest.TestCase):
         dropped = []
         with self.assertRaises(ZeroDivisionError):
             ce.evaluate(Broken(), self.store, ids, arms, "train", PROVENANCE, dropped=dropped)
+        self.assertEqual(dropped, [])
+
+    def test_a_failed_read_back_never_drops_a_start(self):
+        """`assert_held_restored` raises a plain RuntimeError, the base of the two refusals."""
+        self.assertEqual(
+            ce.RESTORE_REFUSALS, (start_states.SettledElsewhere, start_states.InvalidHeldStart)
+        )
+
+        class Wrong(FakeStampSim):
+            def restore(self, s):
+                start_states.assert_held_restored(
+                    s, {**readback_of(s), "object_mass": s.object_mass * 2}
+                )
+
+        ids = self.ids + [self.store.save(held_start(k)) for k in range(4, 20)]
+        arms = {"scripted": compound_run.scripted_policy}
+        dropped = []
+        with self.assertRaises(RuntimeError) as caught:
+            ce.evaluate(Wrong(), self.store, ids, arms, "train", PROVENANCE, dropped=dropped)
+        self.assertNotIsInstance(caught.exception, (*ce.RESTORE_REFUSALS, ce.TooManyDropped))
         self.assertEqual(dropped, [])
 
     def test_bad_calls(self):
@@ -904,6 +963,103 @@ class PolicyFrames(unittest.TestCase):
             np.testing.assert_allclose(
                 first[:6], np.clip(p.chunk[0][:6], -p.bound, p.bound), atol=1e-7
             )
+
+    def seen(self, p, s):
+        from synergy.executor import observation
+
+        return {k: v[0] for k, v in observation.split(p.observe(s)).items()}
+
+    def started(self, name):
+        s = FakeStampSim().restore(held_start(0))[0]
+        p = self.policy()
+        p.start_stage(self.stage(name), s)
+        return p, s
+
+    def test_the_motion_since_the_stage_started_is_observed(self):
+        p, s = self.started("tilt")
+        a, step = 0.3, np.array([0.01, -0.02, 0.03])
+        turn = np.array([np.sin(a / 2), 0, 0, np.cos(a / 2)])  # about the root's x
+        now = replace(s, obj_pos=s.obj_pos + step, obj_quat=primitives.quat_mul(turn, s.obj_quat))
+        got = self.seen(p, now)
+        np.testing.assert_allclose(got["obj_rotvec"], [a, 0, 0], atol=1e-6)
+        np.testing.assert_allclose(got["obj_disp"], step, atol=1e-6)
+
+    def test_a_chunk_is_executed_whole(self):
+        from synergy.executor import sample
+
+        p, s = self.started("press")
+        with unittest.mock.patch.object(sample, "sample", wraps=sample.sample) as call:
+            calls = []
+            for _ in range(33):
+                p.act(s)
+                calls.append(call.call_count)
+        self.assertEqual(calls, [1] * 16 + [2] * 16 + [3])
+
+    def test_the_seed_decides_the_noise_of_single_and_fused_stages(self):
+        from synergy import executor_policy
+
+        s, net = distinct_state(), tiny_net()
+
+        def chunk(seed, op, *names):
+            p = executor_policy.ExecutorPolicy(net, op, seed, SIZE, BOUND)
+            p.start_stage(self.stage(*names), s)
+            p.act(s)
+            return p.chunk
+
+        for op, names in ((None, ("press",)), ("F2", ("press", "tilt")), ("F3", ("press", "tilt"))):
+            np.testing.assert_array_equal(chunk(3, op, *names), chunk(3, op, *names))
+            self.assertGreater(
+                float(np.abs(chunk(3, op, *names) - chunk(4, op, *names)).max()), 1e-6
+            )
+
+    def test_the_factories_hand_each_arm_its_operator_seed_and_weights(self):
+        from synergy import executor_policy
+
+        own = {"press": 0.25, "tilt": 0.75}
+        arms = ("F1", "F2", "F3", "sequencing", "press_only", "tilt_only")
+        made = executor_policy.factories(tiny_net(), arms, SIZE, BOUND, weights={"F2": own})
+        self.assertEqual(tuple(made), arms)
+        for start in (held_start(5), held_start(6)):
+            want = torch.Generator().manual_seed(start.seed).get_state()
+            for arm in arms:
+                p = made[arm](start, 0.02)
+                self.assertEqual(p.operator, arm if arm in ce.OPERATORS else None, arm)
+                self.assertEqual(p.weights, own if arm == "F2" else None, arm)
+                self.assertTrue(torch.equal(p.generator.get_state(), want), arm)
+                np.testing.assert_allclose(p.size, SIZE)
+                np.testing.assert_allclose(p.bound, BOUND)
+        other = torch.Generator().manual_seed(held_start(6).seed).get_state()
+        self.assertFalse(torch.equal(made["F1"](held_start(5), 0.02).generator.get_state(), other))
+
+    def test_what_the_policy_cannot_run_is_refused(self):
+        from synergy import executor_policy
+        from synergy.executor import model, observation
+
+        s, task = distinct_state(), held_start(0).task
+        unknown = generator.Stage(
+            params={"press": dict(task["press"]), "dance": {}}, weights={"press": 0.5, "dance": 0.5}
+        )
+        for op in (None, "F2"):
+            with self.assertRaises(ValueError):
+                self.policy_of(op).start_stage(unknown, s)
+        with self.assertRaises(ValueError):
+            self.policy().start_stage(generator.Stage(params={}, weights={}), s)
+        torch.manual_seed(0)
+        wide = model.ExecutorNet(model.ExecutorConfig(obs_dim=observation.OBS_DIM + 1))
+        with self.assertRaises(ValueError):
+            executor_policy.ExecutorPolicy(wide, None, 0, SIZE, BOUND)
+
+    def policy_of(self, op):
+        from synergy import executor_policy
+
+        return executor_policy.ExecutorPolicy(tiny_net(), op, 0, SIZE, BOUND)
+
+    def test_the_observed_gripper_command_is_the_applied_one(self):
+        for raw, applied in ((0.6, 1.0), (0.4, 0.0)):
+            p, s = self.started("press")
+            p.chunk, p.pos = np.array([[0, 0, 0, 0, 0, 0, raw]] * 2, np.float32), 0
+            self.assertEqual(float(p.act(s)[6]), applied)
+            self.assertEqual(float(self.seen(p, s)["last_command"][6]), applied)
 
 
 @unittest.skipUnless(POLICY_WRAPPER.is_file(), "scripts/ is not mounted")
