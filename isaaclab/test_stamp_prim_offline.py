@@ -547,6 +547,34 @@ class ExecutorTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sl.counts(d, primitives.VOCAB)
 
+    def test_a_coactive_row_of_any_primitive_is_refused(self):
+        """Also a row that is neither a press nor a tilt row (t_52ecb418, D56(g))."""
+        import stamp_exec_lib as sl
+        from synergy.executor import dagger
+
+        d = dagger.Dataset()
+        theta = torch.as_tensor(theta_row(press=PRESS, tilt=TILT), dtype=torch.float32)[None]
+        transport = torch.tensor([primitives.VOCAB.index("transport")])
+        d.add(torch.zeros(1, 56), transport, theta, torch.zeros(1, 16, 7))
+        with self.assertRaises(RuntimeError):
+            sl.counts(d, primitives.VOCAB)
+
+    def test_collection_stops_before_the_first_step_of_a_coactive_command(self):
+        import stamp_exec_lib as sl
+        from synergy.executor import dagger
+
+        class Both(_Scene):
+            def theta(self):
+                out = super().theta()
+                out[3] = torch.as_tensor(theta_row(press=PRESS, tilt=TILT), dtype=torch.float32)
+                return out
+
+        cfg = dagger.DaggerConfig(n_envs=8, chunks_per_episode=3)
+        scene, data = Both(8), dagger.Dataset()
+        with self.assertRaises(RuntimeError):
+            sl.collect_takeover(scene, _tiny(), cfg, 1.0, torch.Generator().manual_seed(1), data)
+        self.assertEqual((len(scene.log), len(data)), (0, 0))
+
     def test_chunk_policy_replans_per_env(self):
         import stamp_exec_lib as sl
 
