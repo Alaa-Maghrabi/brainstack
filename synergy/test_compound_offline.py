@@ -227,6 +227,21 @@ class HeldStarts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, self.assertRaises(ValueError):
             start_states.HeldStartStore(d).save(replace(s, settled=None))
 
+    def test_a_settled_pose_that_is_not_a_number_is_refused(self):
+        """Proposed by t_52ecb418 (D60, mutant S1)."""
+        s = held_start(0)
+        good = {
+            "object_pos": list(s.object_pos),
+            "object_quat": list(s.object_quat),
+            "gripper_width": 0.02,
+        }
+        s = replace(s, settled=good)
+        start_states.assert_held_settled(s, good)
+        nan = float("nan")
+        for bad in ({"object_pos": [nan] * 3}, {"object_quat": [nan] * 4}, {"gripper_width": nan}):
+            with self.assertRaises(start_states.SettledElsewhere):
+                start_states.assert_held_settled(s, {**good, **bad})
+
     def test_mixed_friction_is_refused(self):
         with self.assertRaises(ValueError):
             held_start(0, object_friction=[[1.0, 1.0], [1.0, 0.9]])
@@ -584,6 +599,40 @@ class Evaluator(unittest.TestCase):
             ce.evaluate(Wrong(), self.store, ids, arms, "train", PROVENANCE, dropped=dropped)
         self.assertNotIsInstance(caught.exception, (*ce.RESTORE_REFUSALS, ce.TooManyDropped))
         self.assertEqual(dropped, [])
+
+    def test_nothing_after_the_restore_drops_a_start(self):
+        """Proposed by t_52ecb418 (D60, mutant E5): a bad action or an aborted episode stops the
+        run, even under the cap; it never removes the start."""
+
+        class Bad:
+            kind, action_frame = "executor", "held"
+
+            def start_stage(self, stage, state):
+                pass
+
+            def act(self, state):
+                return np.full(7, np.nan)
+
+        class Aborts(FakeStampSim):
+            def step(self, action):
+                raise franka_adapter.EpisodeAborted("the env ended the episode")
+
+        ids = self.ids + [self.store.save(held_start(k)) for k in range(4, 20)]
+        for sim, make, error in (
+            (FakeStampSim(), lambda start, dt: Bad(), ValueError),
+            (Aborts(), compound_run.scripted_policy, franka_adapter.EpisodeAborted),
+        ):
+            dropped, n = [], []
+
+            def once(start, dt, make=make, n=n):  # only the first start fails
+                n.append(start)
+                return make(start, dt) if len(n) == 1 else compound_run.scripted_policy(start, dt)
+
+            with self.assertRaises(error):
+                ce.evaluate(
+                    sim, self.store, ids, {"press_only": once}, "train", PROVENANCE, dropped=dropped
+                )
+            self.assertEqual(dropped, [])
 
     def test_bad_calls(self):
         for kw in (
@@ -994,6 +1043,31 @@ class PolicyFrames(unittest.TestCase):
                 p.act(s)
                 calls.append(call.call_count)
         self.assertEqual(calls, [1] * 16 + [2] * 16 + [3])
+
+    def test_the_reference_stays_the_stage_start_over_many_chunks(self):
+        """Proposed by t_52ecb418 (D60, mutant Q3)."""
+        p, s = self.started("tilt")
+        step = np.array([0.001, -0.002, 0.003])
+        for i in range(40):  # three chunks of 16
+            now = replace(s, obj_pos=s.obj_pos + i * step)
+            p.act(now)
+            np.testing.assert_allclose(self.seen(p, now)["obj_disp"], i * step, atol=1e-6)
+
+    def test_every_chunk_continues_the_noise_stream(self):
+        """Proposed by t_52ecb418 (D60, mutant Q7)."""
+        from synergy.executor import sample
+
+        p, s = self.started("tilt")
+        seen, real = [], sample.sample
+
+        def spy(*a, generator=None, **kw):
+            seen.append(generator.get_state().numpy().tobytes())
+            return real(*a, generator=generator, **kw)
+
+        with unittest.mock.patch.object(sample, "sample", spy):
+            for _ in range(33):
+                p.act(s)
+        self.assertEqual((len(seen), len(set(seen))), (3, 3))
 
     def test_the_seed_decides_the_noise_of_single_and_fused_stages(self):
         from synergy import executor_policy
