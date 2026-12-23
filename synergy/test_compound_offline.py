@@ -1297,6 +1297,19 @@ class Trace(unittest.TestCase):
         self.assertLess(rep["overlap"]["F2@idle"]["chunks"], rep["traced_chunks"]["F2@dropout"])
         self.assertLess(rep["overlap"]["F3@dropout"]["gap_weighted"]["z"], 1e-5)
 
+    def test_the_file_keeps_press_and_tilt_apart(self):  # D62: T7
+        from synergy import compound_policy_run as cpr
+
+        full = lambda x: np.full((16, 7), x, np.float32)  # noqa: E731
+        chunk = {"executed": 3, "network_calls": 8, "rows_per_call": 3, "fused": full(3.0),
+                 "weights": {"tilt": 0.75, "press": 0.25}, "alone": {"tilt": full(2.0), "press": full(1.0)}}  # fmt: skip
+        got = cpr.pack_traces({("a", "F2"): [chunk], ("b", "F2"): [chunk]}, ["a"])
+        self.assertEqual(
+            [float(got[k][0, 0, 0]) for k in ("press", "tilt", "fused")], [1.0, 2.0, 3.0]
+        )
+        self.assertEqual(got["weights"].tolist(), [[0.25, 0.75]])
+        self.assertEqual(got["start_state_id"].tolist(), ["a"])
+
 
 @unittest.skipUnless(POLICY_WRAPPER.is_file(), "scripts/ is not mounted")
 class PolicyWrapper(unittest.TestCase):
